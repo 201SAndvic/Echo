@@ -55,7 +55,7 @@ internal fun OfficialError.toLlmException(): LlmException {
         OfficialError.DailyLimit -> "已达到官方整理服务每日用量上限"
         OfficialError.WalletMoved -> "官方整理服务钱包已转移到其他设备"
         OfficialError.ProcessorsChanged -> "请确认官方整理服务的处理方名单"
-        OfficialError.UpdateRequired -> "请更新涛声后再使用官方服务"
+        OfficialError.UpdateRequired -> "请更新Echo后再使用官方服务"
         OfficialError.WalletFrozen -> "官方整理服务钱包暂时暂停使用，请稍后再试"
         OfficialError.FeatureDisabled -> "官方整理服务当前未开放这项服务"
         OfficialError.Concurrency, OfficialError.ServiceBusy -> "官方整理服务服务繁忙，请稍后再试"
@@ -108,9 +108,16 @@ class LlmClient(
         is NetLlmException -> error(e, official)
         else -> e
     }
+    internal suspend fun anthropicModels(url: String, key: String, headers: List<HeaderEntry>) = withContext(Dispatchers.IO) {
+        val preset = LlmPreset("models", "", url, "list")
+        AnthropicMessages.models(network(preset), url, key, headers)
+    }
+
     internal suspend fun testConnection(preset: LlmPreset, key: String, headers: List<HeaderEntry>) = withContext(Dispatchers.IO) {
         try {
-            core(network(preset), preset).probe(preset, key, headers, "", "你好",
+            if (AnthropicMessages.matches(preset.baseUrl)) {
+                AnthropicMessages.json(network(preset), preset, key, headers, "", "你好", true, null)
+            } else core(network(preset), preset).probe(preset, key, headers, "", "你好",
                 thinking = false, trace = null, connectionOnly = true)
         } catch (e: NetLlmException) {
             throw error(e)
@@ -141,7 +148,9 @@ class LlmClient(
                 reasoningChars = reasoning; outer?.update(reasoning, content)
             }) {
                 if (preset.id == OfficialLlmProvider.ID) official().json(system, user, trace(t))
-                else {
+                else if (AnthropicMessages.matches(preset.baseUrl)) {
+                    AnthropicMessages.json(network(preset), preset, key, requestHeaders(preset), system, user, probe, trace(t))
+                } else {
                     val client = core(network(preset, json = !probe), preset)
                     if (probe) client.probe(preset, key, requestHeaders(preset), system, user, thinking, trace(t))
                     else client.chat(preset, key, requestHeaders(preset), system, user, thinking, trace(t))
@@ -168,6 +177,9 @@ class LlmClient(
         try {
             val r = if (preset.id == OfficialLlmProvider.ID) {
                 official().stream(messages.toString(), onText, { _, _ -> }, trace(t))
+            } else if (AnthropicMessages.matches(preset.baseUrl)) {
+                AnthropicMessages.stream(network(preset), preset, key, requestHeaders(preset), messages,
+                    if (allowTools) tools else JSONArray(), onText, onUsage, trace(t, onCached))
             } else {
                 core(network(preset), preset).stream(preset, key, requestHeaders(preset), messages.toString(), tools.toString(), onText, onUsage, allowTools, trace(t, onCached))
             }

@@ -34,13 +34,50 @@ class LocalLanguage093Test {
 
     @Test fun unknownStoredLanguageFallsBackAndDoesNotAffectCloudIdentity() {
         val context = RuntimeEnvironment.getApplication()
-        // 测的是云端转写的标识（卡 223 起没存过时默认本机识别，这里明确选豆包）
-        context.getSharedPreferences("transcribe", 0).edit().putString("localLanguage", "unknown").putString("source", "Doubao").commit()
+        // 测的是云端转写的标识（卡 223 起没存过时默认本机识别，这里明确选自定义服务）
+        context.getSharedPreferences("transcribe", 0).edit().putString("localLanguage", "unknown").putString("source", "Custom").commit()
         val settings = AndroidTranscribeSettings(context)
         assertEquals(LocalAsrLanguage.Auto, settings.language.value)
         val before = settings.identity()
         settings.setLanguage(LocalAsrLanguage.English)
         assertEquals(before, settings.identity())
+    }
+
+    @Test fun selectingXAsrWithoutDownloadUsesIndependentCpuModel() {
+        val context = RuntimeEnvironment.getApplication()
+        val settings = AndroidTranscribeSettings(context)
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val before = settings.identity()
+        settings.setLocalModel(LocalModel.XAsr)
+        assertNotEquals(before, settings.identity())
+        assertEquals(LocalModel.XAsr, AndroidTranscribeSettings(context).localModel.value)
+        assertEquals(LocalBackend.Cpu, settings.localFacts().wish)
+        assertFalse(settings.ready.value)
+        val work = androidx.work.WorkManager.getInstance(context)
+        assertTrue(work.getWorkInfosForUniqueWork(LocalModels.workName(LocalBackend.Cpu, LocalModel.XAsr)).get().isEmpty())
+        val config = localRecognizerConfig(LocalBackend.Cpu, LocalAsrLanguage.Auto, LocalModels.xAsr, context.cacheDir, "").modelConfig
+        assertEquals("transducer", config.modelType)
+        assertTrue(config.transducer.encoder.endsWith(LocalModels.xAsr.modelName))
+        assertTrue(config.transducer.decoder.endsWith(LocalModels.xDecoder))
+        assertTrue(config.transducer.joiner.endsWith(LocalModels.xJoiner))
+        assertEquals("昨天是 Monday。", alignedXAsrTokens("昨天是 Monday。", arrayOf(" 昨", " 天", " 是", " ", "M", "onday", " 。")).joinToString(""))
+    }
+
+    @Test fun verificationIncludesEveryTransducerFile() {
+        val dir = File(RuntimeEnvironment.getApplication().cacheDir, "verify-extra").also { it.mkdirs() }
+        val main = File(dir, "encoder").apply { writeText("encoder") }
+        val decoder = File(dir, "decoder").apply { writeText("decoder") }
+        val spec = ModelSpec("test", "", 0, "", main.name, main.length(), LocalModels.hash(main), false,
+            extraFiles = listOf(ModelFile(decoder.name, decoder.length(), LocalModels.hash(decoder))))
+        assertTrue(ModelVerification.verifyExtras(dir, spec))
+        ModelVerification.record(dir, spec)
+        assertTrue(ModelVerification.ensure(dir, spec))
+        decoder.writeText("damaged")
+        decoder.setLastModified(decoder.lastModified() + 5000)
+        assertFalse(ModelVerification.verifyExtras(dir, spec))
+        assertFalse(ModelVerification.ensure(dir, spec))
+        decoder.delete()
+        assertFalse(ModelVerification.matches(dir, spec))
     }
 
     @Test fun bothBackendsReceiveSelectedLanguageAndInvalidateModelCacheOnChange() {

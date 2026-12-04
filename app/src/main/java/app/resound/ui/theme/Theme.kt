@@ -13,11 +13,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-/**
- * 涛声的配色：日间浅灰白底 + 白卡片 + 暖橙点缀。
- * 夜间（11-12 重做）：纯黑底（OLED 不发光）+ 中性深灰卡片加极细白边；文字只用一种白，按透明度分三档；
- * 橙色只做小面积点缀。越“浮”起来的东西越亮：底 < 卡片 < 面板。
- */
+/** 回音贝主题，浅色使用靛蓝文字和雾蓝底，深色使用浅丁香与蓝黑底。 */
 @Immutable
 data class RsColors(
     val background: Color,
@@ -35,21 +31,21 @@ data class RsColors(
     val shadow: Color,
     /** 弹出面板、提示条的底色（比卡片再亮一级）；日间同卡片 */
     val elevated: Color,
-    /** 按钮、输入框、小胶囊的填充色（放在卡片或面板上）；日间同页面底色，夜间是半透明白，在任何深色层上都稍亮一点 */
+    /** 按钮、输入框和标签的底色 */
     val fill: Color,
-    /** 铺在主题色上的文字 / 图标颜色：日间主题色是橙，配白字；夜间主题色是近白，配深色字 */
+    /** 主题色上的前景色 */
     val onAccent: Color,
-    /** 选中状态的底色（筛选胶囊、分段、日历选中日等）：日间同主题橙；夜间浅灰，把白色留给主要按钮 */
+    /** 选中状态的底色 */
     val selected: Color,
     /** 选中状态上的文字 */
     val onSelected: Color,
-    /** 分段切换器的底条；日间是浅灰，夜间是半透明白（不能用分隔线色改透明度，夜间分隔线本身就是半透明的） */
+    /** 分段切换器底色 */
     val track: Color,
-    /** 分段切换器选中的那一格；日间白色，夜间比底条亮一级 */
+    /** 分段切换器选中项底色 */
     val trackThumb: Color,
-    /** 卡片描边；日间透明（靠阴影），夜间是极细的白边 */
+    /** 卡片描边 */
     val hairline: Color,
-    /** 主要按钮（整行大按钮）的底色：日间同主题橙；夜间是略灰的白，大块橙色在纯黑屏上太抢 */
+    /** 主要按钮底色 */
     val primary: Color,
     /** 主要按钮上的文字 */
     val onPrimary: Color,
@@ -57,59 +53,56 @@ data class RsColors(
 )
 
 val LightRs = RsColors(
-    background = Color(0xFFF4F2EF),
+    background = Color(0xFFF4F5FB),
     card = Color(0xFFFFFFFF),
-    cardPressed = Color(0xFFF7F4F0),
-    text = Color(0xFF1D1B19),
-    textSecondary = Color(0xFF7D7770),
-    textTertiary = Color(0xFF8A847C),
-    separator = Color(0xFFECE8E3),
-    accent = Color(0xFFF07B2E),
-    accentSoft = Color(0xFFFDEBDD),
-    good = Color(0xFF34A853),
-    warning = Color(0xFFE6A23C),
-    critical = Color(0xFFE5484D),
-    shadow = Color(0x14583A1C),
+    cardPressed = Color(0xFFEBECF7),
+    text = Color(0xFF202337),
+    textSecondary = Color(0xFF515970),
+    textTertiary = Color(0xFF626A81),
+    separator = Color(0xFFDBDFED),
+    accent = Color(0xFF555CA8),
+    accentSoft = Color(0xFFE7E8FB),
+    good = Color(0xFF247253),
+    warning = Color(0xFF8C5A14),
+    critical = Color(0xFFB63850),
+    shadow = Color(0x1A34386B),
     elevated = Color(0xFFFFFFFF),
-    fill = Color(0xFFF4F2EF),
+    fill = Color(0xFFEFF0F8),
     onAccent = Color(0xFFFFFFFF),
-    selected = Color(0xFFF07B2E),
+    selected = Color(0xFF565DA9),
     onSelected = Color(0xFFFFFFFF),
-    track = Color(0xB3ECE8E3),
+    track = Color(0xFFE4E6F2),
     trackThumb = Color(0xFFFFFFFF),
     hairline = Color(0x00000000),
-    primary = Color(0xFFF07B2E),
+    primary = Color(0xFF555CA8),
     onPrimary = Color(0xFFFFFFFF),
     isDark = false,
 )
 
 val DarkRs = RsColors(
-    background = Color(0xFF000000),
-    card = Color(0xFF1C1C1E),
-    cardPressed = Color(0xFF2C2C2E),
-    text = Color(0xEBFFFFFF),          // 白 92%
-    textSecondary = Color(0x99FFFFFF), // 白 60%
-    textTertiary = Color(0x7AFFFFFF),  // 白 48%（深灰卡片上对比度约 4.9）
-    separator = Color(0x14FFFFFF),     // 白 8%
-    // 夜间（11-13 调整）：底、卡片、主要按钮仍是黑白灰；主题橙回到“小面积点缀”——链接字、进度、指示点、
-    // 滑动操作、快速定位滑块等。橙色比日间略亮略淡，在纯黑上清楚又不刺眼。
-    accent = Color(0xFFF08A4B),
-    accentSoft = Color(0xFF3A2A20),   // 橙色约 16% 压在深灰卡片上的实色（不用半透明，避免再改透明度时出错）
-    // 状态色保留但调暗调淡，只用在小圆点和文字上
-    good = Color(0xFF55A86F),
-    warning = Color(0xFFD4A65E),
-    critical = Color(0xFFE0686C),
+    background = Color(0xFF0E101A),
+    card = Color(0xFF191C2B),
+    cardPressed = Color(0xFF272B40),
+    text = Color(0xFFF0F1FA),
+    textSecondary = Color(0xFFBCC3D9),
+    textTertiary = Color(0xFF9BA4BE),
+    separator = Color(0xFF34394E),
+    accent = Color(0xFFBEBDFF),
+    accentSoft = Color(0xFF323453),
+    good = Color(0xFF81CEAA),
+    warning = Color(0xFFE9BF7A),
+    critical = Color(0xFFFF9EAE),
     shadow = Color(0x00000000),
-    elevated = Color(0xFF2C2C2E),
-    fill = Color(0x1FFFFFFF),          // 白 12%
-    onAccent = Color(0xFF1C1C1E),     // 橙底上的字用深色，对比度约 7
-    selected = Color(0xFF48484A),
-    onSelected = Color(0xEBFFFFFF),
-    track = Color(0x1FFFFFFF),
-    trackThumb = Color(0xFF48484A),
-    hairline = Color(0x12FFFFFF),      // 白 7%
-    primary = Color(0xFFE3E3E6),       // 略灰的白：纯黑 OLED 上大块纯白会发光刺眼
-    onPrimary = Color(0xFF1C1C1E),
+    elevated = Color(0xFF24283B),
+    fill = Color(0xFF31354A),
+    onAccent = Color(0xFF22243D),
+    selected = Color(0xFF484B77),
+    onSelected = Color(0xFFEEEEFF),
+    track = Color(0xFF303448),
+    trackThumb = Color(0xFF434862),
+    hairline = Color(0xFF2B3044),
+    primary = Color(0xFFBEBDFF),
+    onPrimary = Color(0xFF22243D),
     isDark = true,
 )
 
@@ -142,11 +135,24 @@ fun ResoundTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () -> 
         ThemeMode.Dark -> true
     }
     val hx = if (dark) DarkRs else LightRs
-    val material = if (dark) {
-        darkColorScheme(primary = hx.accent, background = hx.background, surface = hx.card, onSurface = hx.text)
-    } else {
-        lightColorScheme(primary = hx.accent, background = hx.background, surface = hx.card, onSurface = hx.text)
-    }
+    val material = (if (dark) darkColorScheme() else lightColorScheme()).copy(
+        primary = hx.primary, onPrimary = hx.onPrimary,
+        primaryContainer = hx.accentSoft, onPrimaryContainer = hx.accent,
+        secondary = hx.accent, onSecondary = hx.onAccent,
+        secondaryContainer = hx.selected, onSecondaryContainer = hx.onSelected,
+        tertiary = hx.accent, onTertiary = hx.onAccent,
+        tertiaryContainer = hx.accentSoft, onTertiaryContainer = hx.accent,
+        background = hx.background, onBackground = hx.text,
+        surface = hx.card, onSurface = hx.text, surfaceTint = hx.accent,
+        surfaceVariant = hx.fill, onSurfaceVariant = hx.textSecondary,
+        surfaceContainerLowest = hx.background, surfaceContainerLow = hx.card,
+        surfaceContainer = hx.elevated, surfaceContainerHigh = hx.fill, surfaceContainerHighest = hx.track,
+        outline = hx.textTertiary, outlineVariant = hx.separator,
+        error = hx.critical, onError = if (dark) DarkRs.background else Color.White,
+        inverseSurface = if (dark) LightRs.card else DarkRs.elevated,
+        inverseOnSurface = if (dark) LightRs.text else DarkRs.text,
+        inversePrimary = if (dark) LightRs.accent else DarkRs.accent,
+    )
     CompositionLocalProvider(LocalRs provides hx) {
         MaterialTheme(colorScheme = material, content = content)
     }

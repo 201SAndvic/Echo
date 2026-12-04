@@ -115,12 +115,12 @@ internal class DownloadsBackupFiles(private val context: Context) : VolumeStore 
             .map { VolumeFile("$directory/${it.name}", it.bytes, it.modified) }
     }
     companion object {
-        /** 卡 223：新装的存到 Download/TaoSheng/<开始日期>/，在文件管理器里一眼认得出 */
-        const val ROOT = "Download/TaoSheng/"
+        /** 卡 223：新装的存到 Download/Echo/<开始日期>/，在文件管理器里一眼认得出 */
+        const val ROOT = "Download/Echo/"
         /** 卡 123 起已经选了“下载/备份”的安装继续用原来的位置，不搬文件 */
         const val LEGACY_ROOT = "Download/备份/"
         /** 给人看的位置；系统里真实文件夹叫 Download，中文文件管理器常显示成“下载”，两个都写 */
-        fun label(context: Context): String = if (legacyFile(context).exists()) "Download（下载）/备份" else "Download（下载）/TaoSheng"
+        fun label(context: Context): String = if (legacyFile(context).exists()) "Download（下载）/备份" else "Download（下载）/Echo"
         private fun legacyFile(context: Context) = File(context.noBackupFilesDir, "downloads-backup-installation")
         @Synchronized private fun installationRoot(context: Context): String {
             val legacy = legacyFile(context)

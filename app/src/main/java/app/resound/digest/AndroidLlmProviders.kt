@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
 /** 单独注入密钥存储，迁移只查存在性，不解密、不重写历史密文。 */
@@ -79,9 +80,18 @@ class AndroidLlmProviders internal constructor(
         // 损坏时拒绝覆盖，以免把仍在的密钥变成无法找到的孤儿。
         val stored = decode(requireNotNull(prefs.getString("saved", null)))
         require(stored.isNotEmpty() && stored.map { it.id }.distinct().size == stored.size) { "服务商配置损坏，请保留数据后恢复备份" }
-        val list = if (officialLlm != null && stored.none { it.id == OfficialLlmProvider.ID }) stored + OfficialLlmProvider.entry else stored
-        _saved = MutableStateFlow(list)
-        _activeId = MutableStateFlow(prefs.getString("activeId", null)?.takeIf { id -> list.any { it.id == id } } ?: list.first().id)
+        val list = stored.filterNot { it.id == OfficialLlmProvider.ID }.toMutableList()
+        val previous = prefs.getString("activeId", null)
+        // Restoring an old account must not silently redirect transcripts to another provider.
+        val reset = previous == OfficialLlmProvider.ID || list.isEmpty()
+        val active = if (reset) {
+            val draft = SavedProvider(UUID.randomUUID().toString(), null, "待配置的供应商", "", "", false)
+            list.add(0, draft)
+            draft.id
+        } else previous?.takeIf { id -> list.any { it.id == id } } ?: list.first().id
+        _saved = MutableStateFlow(list.toList())
+        _activeId = MutableStateFlow(active)
+        if (stored != list) persist(list, active, placeholder = reset)
     }
     override val saved = _saved.asStateFlow()
     override val activeId = _activeId.asStateFlow()
@@ -119,12 +129,12 @@ class AndroidLlmProviders internal constructor(
         val o = a.getJSONObject(i); val id = o.getString("id")
         if (id == OfficialLlmProvider.ID) OfficialLlmProvider.entry else
             SavedProvider(id, o.nullString("templateId"), o.getString("name"), o.getString("baseUrl"), o.getString("model"), keys.has(id),
-            o.optString("balanceUrl"), o.optString("balancePath"))
+            o.optString("balanceUrl"), o.optString("balancePath"), o.optBoolean("allowEmptyKey"))
     } }
     private fun persist(list: List<SavedProvider>, active: String, placeholder: Boolean = prefs.getBoolean("placeholder", false)) {
         val data = JSONArray(list.map { p -> JSONObject().put("id", p.id).put("templateId", p.templateId ?: JSONObject.NULL)
             .put("name", p.name).put("baseUrl", p.baseUrl).put("model", p.model)
-            .put("balanceUrl", p.balanceUrl).put("balancePath", p.balancePath) })
+            .put("balanceUrl", p.balanceUrl).put("balancePath", p.balancePath).put("allowEmptyKey", p.allowEmptyKey) })
         check(prefs.edit().putString("saved", data.toString()).putString("activeId", active).putBoolean("placeholder", placeholder).commit()) { "服务商保存失败，请重试" }
     }
     internal fun listen(listener: (String?) -> Unit) = synchronized(guard) { listeners += listener }
@@ -148,10 +158,10 @@ class AndroidLlmProviders internal constructor(
     }
 
     override suspend fun save(id: String?, templateId: String?, name: String, baseUrl: String, model: String, key: String?,
-        balanceUrl: String, balancePath: String): String = saveNow(id, templateId, name, baseUrl, model, key, balanceUrl, balancePath)
+        balanceUrl: String, balancePath: String, allowEmptyKey: Boolean): String = saveNow(id, templateId, name, baseUrl, model, key, balanceUrl, balancePath, allowEmptyKey)
 
     internal fun saveNow(id: String?, templateId: String?, name: String, baseUrl: String, model: String, key: String?,
-        balanceUrl: String, balancePath: String): String = synchronized(guard) {
+        balanceUrl: String, balancePath: String, allowEmptyKey: Boolean = false): String = synchronized(guard) {
         require(id != OfficialLlmProvider.ID) { "官方整理服务由服务端配置" }
         require(id == null || saved.value.any { it.id == id }) { "服务商已删除，请重新添加" }
         require(templateId == null || templates.any { it.id == templateId }) { "服务商模板不存在" }
@@ -159,7 +169,13 @@ class AndroidLlmProviders internal constructor(
         validateBase(baseUrl); validateBalance(balanceUrl, balancePath)
         val value = key?.trim(); validateKey(value)
         val target = id ?: UUID.randomUUID().toString()
-        val p = SavedProvider(target, templateId, name.trim(), baseUrl.trim().trimEnd('/'), model.trim(), keys.has(target), balanceUrl.trim(), balancePath.trim())
+        val old = saved.value.firstOrNull { it.id == target }
+        if (old != null && old.baseUrl.providerOrigin() != baseUrl.providerOrigin()) {
+            // 先解绑旧站点的凭据，避免写入新配置中途失败时沿用旧密钥。
+            keys.remove(target)
+            headerStore.save(target, emptyList())
+        }
+        val p = SavedProvider(target, templateId, name.trim(), baseUrl.trim().trimEnd('/'), model.trim(), keys.has(target), balanceUrl.trim(), balancePath.trim(), allowEmptyKey)
         val list = saved.value.filterNot { it.id == target }.toMutableList().apply {
             val index = saved.value.indexOfFirst { it.id == target }
             if (index < 0) add(p) else add(index, p)
@@ -178,8 +194,10 @@ class AndroidLlmProviders internal constructor(
         require(index >= 0) { "服务商不存在" }
         val item = list.removeAt(index)
         list.add(toIndex.coerceIn(0, list.size), item)
-        persist(list, activeId.value)
-        publish(list, activeId.value, null)
+        if (list != saved.value) {
+            persist(list, activeId.value)
+            _saved.value = list
+        }
     }
     internal var onTestSuccess: (String) -> Unit = {}
 
@@ -231,7 +249,7 @@ class AndroidLlmProviders internal constructor(
             require(saved.value.any { it.id == id }) { "服务商已删除" }; readKey(id)
         }
     }
-    override suspend fun test(id: String?, baseUrl: String, model: String, key: String?): Result<String> = try {
+    override suspend fun test(id: String?, baseUrl: String, model: String, key: String?, headers: List<HeaderEntry>?): Result<String> = try {
         if (id == OfficialLlmProvider.ID) {
             val reply = client.probeJson(OfficialLlmProvider.entry.preset(), "",
                 BuiltinPromptTemplates.render("probe.json_system"), BuiltinPromptTemplates.render("probe.provider_user"))
@@ -242,23 +260,20 @@ class AndroidLlmProviders internal constructor(
             validateBase(baseUrl)
             require(model.isNotBlank())
             val draft = LlmPreset(id ?: "draft", "测试服务", baseUrl.trim().trimEnd('/'), model.trim())
-            val secret = draftKey(id, key)
-            if (secret.isBlank() && !draft.allowsEmptyKey() && !hasHeaderAuth(draft.id)) {
-                Result.failure(IllegalStateException("还没填写大模型密钥"))
-            } else {
-                val stored = saved.value.firstOrNull { it.id == id }
-                val headers = requestHeaders(draft)
-                connectionResult(onResult = { failure ->
-                    synchronized(guard) {
-                        if (stored != null && stored in saved.value && stored.baseUrl == draft.baseUrl &&
-                            stored.model == draft.model && secret == draftKey(id, null) &&
-                            runCatching { headers == requestHeaders(draft) }.getOrDefault(false)) {
-                            serviceDiagnostics.record(DiagnosticService.llm(stored.id), failure)
-                            if (failure == null) onTestSuccess(stored.id)
-                        }
+            val stored = saved.value.firstOrNull { it.id == id }
+            val credentialId = stored?.takeIf { it.baseUrl.providerOrigin() == baseUrl.providerOrigin() }?.id
+            val secret = draftKey(credentialId, key)
+            val effectiveHeaders = headerStore.forService(draft.id, baseUrl, headers ?: credentialId?.let(this::headers).orEmpty())
+            connectionResult(onResult = { failure ->
+                synchronized(guard) {
+                    if (stored != null && stored in saved.value && stored.baseUrl == draft.baseUrl &&
+                        stored.model == draft.model && secret == draftKey(id, null) &&
+                        runCatching { effectiveHeaders == requestHeaders(draft) }.getOrDefault(false)) {
+                        serviceDiagnostics.record(DiagnosticService.llm(stored.id), failure)
+                        if (failure == null) onTestSuccess(stored.id)
                     }
-                }) { client.testConnection(draft, secret, headers) }
-            }
+                }
+            }) { client.testConnection(draft, secret, effectiveHeaders) }
         }
     } catch (e: CancellationException) { throw e }
     catch (e: LlmException) { Result.failure(IllegalStateException(e.type.human)) }
@@ -267,10 +282,15 @@ class AndroidLlmProviders internal constructor(
         Result.failure(IllegalStateException("测试失败，请检查地址、模型和密钥"))
     }
 
-    override suspend fun models(id: String?, baseUrl: String, key: String?): List<String> = try {
+    override suspend fun models(id: String?, baseUrl: String, key: String?, headers: List<HeaderEntry>?): List<String> = try {
         if (id == OfficialLlmProvider.ID) emptyList() else {
             validateBase(baseUrl)
-            fetchRemoteModels(ServiceHeaders.modelsEndpoint(baseUrl), draftKey(id, key), headers = headerStore.forService(id ?: "draft", baseUrl)).ids
+            val selected = id ?: "draft"
+            val credentialId = saved.value.firstOrNull { it.id == id && it.baseUrl.providerOrigin() == baseUrl.providerOrigin() }?.id
+            val effective = headerStore.forService(selected, baseUrl, headers ?: credentialId?.let(this::headers).orEmpty())
+            val secret = draftKey(credentialId, key)
+            if (AnthropicMessages.matches(baseUrl)) client.anthropicModels(baseUrl, secret, effective)
+            else fetchRemoteModels(ServiceHeaders.modelsEndpoint(baseUrl), secret, headers = effective).ids
         }
     } catch (e: CancellationException) { throw e }
     catch (caught: Exception) {
@@ -297,6 +317,7 @@ class AndroidLlmProviders internal constructor(
 }
 
 private fun JSONObject.nullString(key: String) = if (isNull(key)) null else getString(key)
-internal fun SavedProvider.preset() = LlmInputBudget.bind(LlmPreset(id, name, baseUrl, model), templateId)
+internal fun String.providerOrigin() = toHttpUrlOrNull()?.let { Triple(it.scheme, it.host, it.port) }
+internal fun SavedProvider.preset() = LlmInputBudget.bind(LlmPreset(id, name, baseUrl, model, allowEmptyKey), templateId)
 /** 保留旧自定义无密钥语义，新建的局域网服务也可不鉴权。 */
-fun LlmPreset.allowsEmptyKey() = id == OfficialLlmProvider.ID || id == "custom" || OpenAiEndpoint.kind(baseUrl) == EndpointKind.LocalHttp
+fun LlmPreset.allowsEmptyKey() = allowEmptyKey || id == OfficialLlmProvider.ID || id == "custom" || OpenAiEndpoint.kind(baseUrl) == EndpointKind.LocalHttp

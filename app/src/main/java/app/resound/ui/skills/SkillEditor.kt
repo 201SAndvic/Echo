@@ -86,7 +86,7 @@ private class FieldDraft(f: SkillField) {
 
 /**
  * 编辑“我的版本”：名字、图标、什么时候运行、用哪些话、卡片上有什么、给大模型的要求。
- * isNew 时是新建（保存即创建）。官方技能先复制成我的版本再进来。
+ * isNew 时是新建（保存即创建）。内置技能先复制成我的版本再进来。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

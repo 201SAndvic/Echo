@@ -30,7 +30,7 @@ internal class TopicGenerator(
     request: suspend (String, String) -> LlmReply,
     hotwords: () -> List<String> = { emptyList() },
     now: () -> Long = System::currentTimeMillis,
-    appName: String = "涛声",
+    appName: String = "Echo",
     private val marks: (suspend (Long, Long) -> List<app.resound.marks.MarkRow>)? = null,
 ) {
     val blocks = app.resound.topic.core.TopicBlockGenerator(template, { importTemplate(ImportKind.valueOf(it.name)) },

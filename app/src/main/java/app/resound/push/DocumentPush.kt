@@ -141,7 +141,7 @@ internal class ImaAppend(val hashes: Map<String, String>, val markdown: String?)
             val sent = previous?.optJSONObject("records") ?: JSONObject()
             val kept = if (summariesOnly) sent.keys().asSequence().filterNot { it.startsWith("card:") || it.startsWith("review:") }.associateWith { sent.optString(it) } else emptyMap()
             val hashes = kept + selected.mapValues { sha256(canonical(it.value)) }
-            // shortcut: 只追加新增和有变化的记录，涛声里删掉的不会从笔记里消失（ima 接口没有修改和删除）；ima 提供修改接口后再改成整篇替换。
+            // shortcut: 只追加新增和有变化的记录，Echo里删掉的不会从笔记里消失（ima 接口没有修改和删除）；ima 提供修改接口后再改成整篇替换。
             val changed = selected.keys.filter { sent.optString(it) != hashes[it] }.toSet()
             if (changed.isEmpty()) return ImaAppend(hashes, null)
             val part = data.copy(events = data.events.filter { "event:${it.id}" in changed }, items = data.items.filter { "item:${it.id}" in changed },

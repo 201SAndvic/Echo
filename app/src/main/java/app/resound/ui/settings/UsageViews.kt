@@ -60,14 +60,15 @@ private fun cost(rows: List<LlmUsageRow>, p: UsagePrice): Double? {
 private fun money(v: Double) = if (v < 0.01) "不到 1 分钱" else "约 ¥%.2f".format(v)
 
 /** 用途配色 */
+@Composable
 private fun purposeColor(p: UsagePurpose): Color = when (p) {
-    UsagePurpose.Digest -> Color(0xFFF07B2E)
+    UsagePurpose.Digest -> Rs.colors.accent
     UsagePurpose.Ask -> Color(0xFF4F86C6)
-    UsagePurpose.Review -> Color(0xFFC8624A)
+    UsagePurpose.Review -> Color(0xFF9675A3)
     UsagePurpose.Skill -> Color(0xFF6E5FA6)
     UsagePurpose.Draft -> Color(0xFF3F8F6F)
     UsagePurpose.Things -> Color(0xFF3A8FB7)
-    UsagePurpose.Other -> Color(0xFFB0A89E)
+    UsagePurpose.Other -> Color(0xFF81899B)
 }
 
 /**
@@ -76,7 +77,7 @@ private fun purposeColor(p: UsagePurpose): Color = when (p) {
  * [officialActive]：当前用的是官方服务。近 30 天又没有按 token 计费的用量时，整张卡换成一行去官方服务页的入口。
  */
 @Composable
-fun LlmUsageCard(repo: UsageRepository, officialActive: Boolean = false) {
+fun LlmUsageCard(repo: UsageRepository) {
     val c = Rs.colors
     val today = remember { LocalDate.now() }
     val rows by remember { repo.llm(today.minusDays(29).toKotlinLocalDate(), today.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -87,16 +88,6 @@ fun LlmUsageCard(repo: UsageRepository, officialActive: Boolean = false) {
     val picked = rows.filter { !it.date.toJavaLocalDate().isBefore(from) }
     val prompt = picked.sumOf { it.promptTokens }
     val completion = picked.sumOf { it.completionTokens }
-
-    if (officialActive && rows.none { it.promptTokens + it.completionTokens > 0 }) {
-        RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
-            Text("用量", style = RsType.body.copy(fontWeight = FontWeight.SemiBold), color = c.text)
-            Text("官方服务按点数计费，每一笔扣点都在官方服务里。", style = RsType.subhead, color = c.textSecondary, modifier = Modifier.padding(top = 6.dp))
-            Text("查看点数明细 ›", style = RsType.subhead, color = c.accent, modifier = Modifier.padding(top = 6.dp)
-                .springClick { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Credits) })
-        }
-        return
-    }
 
     RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -146,9 +137,7 @@ fun LlmUsageCard(repo: UsageRepository, officialActive: Boolean = false) {
                     .clip(RoundedCornerShape(2.dp)).background(if (v == 0L) c.separator else if (i == 29) c.accent else c.accent.copy(alpha = 0.35f)))
             }
         }
-        Text("只统计用自己密钥的调用；官方服务按点数计费，不计入这里。自动寻物与时间线共用一次整理，用量计入“整理”。", style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(top = 8.dp))
-        if (officialActive) Text("查看官方服务点数明细 ›", style = RsType.caption, color = c.accent, modifier = Modifier.padding(top = 4.dp)
-            .springClick { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Credits) })
+        Text("只统计用自己密钥的调用。自动寻物与时间线共用一次整理，用量计入“整理”。", style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(top = 8.dp))
     }
     if (editing) PriceSheet(repo, price) { editing = false }
 }
@@ -156,31 +145,8 @@ fun LlmUsageCard(repo: UsageRepository, officialActive: Boolean = false) {
 /** 原话与转写页状态卡里的一行：近 30 天没用过云端就不显示；点开看完整用量和单价 */
 @Composable
 fun AsrUsageRow(repo: UsageRepository) {
-    // 官方服务只显示点数：开了官方转写就换成官方点数这一行，不显示 token、单价和花费
-    if (app.resound.AppGraph.officialSettings?.cloudAsrEnabled?.collectAsStateWithLifecycle()?.value == true) {
-        OfficialAsrUsageRow()
-        return
-    }
-    OwnKeyAsrUsageRow(repo)
 }
 
-/** 官方转写用掉的点数：今天、近 30 天（按北京时间，和点数明细一致）。点开到官方服务页。 */
-@Composable
-private fun OfficialAsrUsageRow() {
-    val service = app.resound.AppGraph.official ?: return
-    var days by remember { mutableStateOf<List<app.resound.official.DailyUsage>?>(null) }
-    androidx.compose.runtime.LaunchedEffect(service) { days = runCatching { service.dailyUsage(30) }.getOrNull() }
-    val asr = app.resound.official.OfficialFeature.Asr
-    val list = days
-    val detail = if (list == null) "查看点数明细" else {
-        val today = list.firstOrNull()?.byFeature?.get(asr) ?: 0L
-        val month = list.sumOf { it.byFeature[asr] ?: 0L }
-        "今天 ${app.resound.ui.official.points(today)} 点 · 近 30 天 ${app.resound.ui.official.points(month)} 点"
-    }
-    app.resound.ui.transcript.SettingLine("官方转写", detail) {
-        app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Credits)
-    }
-}
 
 /** 用自己密钥的云端转写：分钟、token、估算花费 */
 @Composable
@@ -254,7 +220,7 @@ private fun PriceSheet(repo: UsageRepository, price: UsagePrice, onDismiss: () -
     var p by remember { mutableStateOf(fmt(price.promptPerMillion)) }
     var o by remember { mutableStateOf(fmt(price.completionPerMillion)) }
     var a by remember { mutableStateOf(fmt(price.asrPerHour)) }
-    RsSheet("单价", "已按官网价格预填（DeepSeek 白天高峰价、豆包流式识别），夜间半价时实际更便宜。只用来估算花费，留空就不显示。", onDismiss = onDismiss) {
+    RsSheet("单价", "按所用服务填写单价，用于估算花费。留空就不显示。", onDismiss = onDismiss) {
         Text("大模型 输入（元 / 百万 token）", style = RsType.caption, color = c.textSecondary)
         SheetInput(p, "例如 1") { p = it.filter { ch -> ch.isDigit() || ch == '.' } }
         Text("大模型 输出（元 / 百万 token）", style = RsType.caption, color = c.textSecondary)

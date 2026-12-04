@@ -32,7 +32,7 @@ class CustomHttp055Test {
         digest.saveCustomAll("http://192.168.1.5:11434", "qwen", "")
         assertTrue(digest.hasKey.value)
         assertTrue(AndroidDigestSettings(context, LlmClient()).hasKey.value)
-        digest.setPreset("deepseek"); asr.setSource(TranscribeSource.Doubao)
+        digest.setPreset("deepseek"); asr.setSource(TranscribeSource.Local)
         assertFalse(digest.hasKey.value); assertFalse(asr.ready.value)
     }
     @Test fun digestOmitsAuthorization() = runBlocking {

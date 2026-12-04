@@ -38,7 +38,7 @@ import java.time.ZoneId
         listOf(if (live) "当前专题" else "开始专题", "专题记录").forEachIndexed { i, label ->
             val on = history == (i == 1)
             // 夜间滑块要比底条亮得明显一些，否则看不出选的是哪一格
-            val bg by animateColorAsState(if (on) (if (c.isDark) Color(0xFF636366) else c.trackThumb) else Color.Transparent, label = "topicTab")
+            val bg by animateColorAsState(if (on) (c.trackThumb) else Color.Transparent, label = "topicTab")
             Row(Modifier.weight(1f).clip(CircleShape).background(bg).springClick { select(i == 1) }.padding(vertical = 9.dp),
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Text(label, style = RsType.subhead.copy(fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium), color = if (on) c.text else c.textSecondary)
@@ -139,7 +139,7 @@ import java.time.ZoneId
     val duration = if (minutes >= 60) "${minutes / 60} 小时" + (if (minutes % 60 > 0) " ${minutes % 60} 分" else "") else "$minutes 分钟"
     val live = t.status == TopicStatus.Running || t.status == TopicStatus.Paused
     // 灰色状态不用半透明的文字色做底（夜间文字色本身半透明）
-    val gray = if (c.isDark) Color(0xFF9A9AA0) else Color(0xFF7D7770)
+    val gray = c.textSecondary
     val (label, tone) = when (t.status) {
         TopicStatus.Done -> "已完成" to c.good
         TopicStatus.Failed -> (if (progress.notes.isNotEmpty()) "整理了一部分" else "没整理完") to c.accent

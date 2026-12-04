@@ -14,6 +14,7 @@ import app.resound.transcribe.local.LocalAsrLanguage
 import app.resound.transcribe.local.LocalBackend
 import app.resound.transcribe.local.LocalEngine
 import app.resound.transcribe.local.LocalFacts
+import app.resound.transcribe.local.LocalModel
 import app.resound.transcribe.local.LocalModels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -152,13 +153,22 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         { key, value -> prefs.edit().putInt(key, value).commit() }, localPrefs::getString,
         { key, value -> localPrefs.edit().putString(key, value).apply() },
         { localPrefs.edit().remove("npuCheck").apply() },
-        ::sourceChanged, ::refreshReady, { prefs.contains("encryptedKey") || prefs.contains("planEncryptedKey") })
+        ::sourceChanged, ::refreshReady)
     val source get() = preferences.source
     internal var cloudAsrEnabled: () -> Boolean = { false }
     internal var hasQueuedOfficialAsr: () -> Boolean = { false }
     internal val queueSource get() = if (cloudAsrEnabled()) TranscribeSource.OfficialCloud else source.value
     internal val queueReady get() = queueSource == TranscribeSource.OfficialCloud || ready.value || hasQueuedOfficialAsr()
     internal val queueCanRunOffline get() = queueSource.canRunOffline || hasQueuedOfficialAsr()
+    private val selectedModel = MutableStateFlow(LocalModel.entries.find { it.name == localPrefs.getString("model", null) } ?: LocalModel.SenseVoice)
+    val localModel = selectedModel.asStateFlow()
+    fun setLocalModel(value: LocalModel) {
+        if (value == selectedModel.value) return
+        localPrefs.edit().putString("model", value.name).apply()
+        selectedModel.value = value
+        refreshReady()
+        onChanged()
+    }
     val backend get() = preferences.backend
     val language get() = preferences.language
     val modelRevision get() = preferences.modelRevision
@@ -197,10 +207,11 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         if (localPrefs.contains("actual")) localPrefs.edit().remove("actual").apply()
         localPrefs.registerOnSharedPreferenceChangeListener(listener)
     }
-    fun downloadStatus(backend: LocalBackend) = localPrefs.getString("download-${backend.name}", "未下载")!!
-    fun modelReady(backend: LocalBackend) = LocalModels.ready(context, LocalModels.spec(backend))
-    fun download(backend: LocalBackend, retry: Boolean = false) = LocalModels.enqueue(context, backend, retry)
-    internal fun localFacts(checkKey: String = LocalModels.npuCheckKey(context)): LocalFacts {
+    fun downloadStatus(backend: LocalBackend, model: LocalModel) = localPrefs.getString("download-${LocalModels.downloadKey(backend, model)}", "未下载")!!
+    fun modelReady(backend: LocalBackend, model: LocalModel = LocalModel.SenseVoice) = LocalModels.ready(context, LocalModels.spec(backend, model))
+    fun download(backend: LocalBackend, model: LocalModel, retry: Boolean = false) = LocalModels.enqueue(context, backend, retry, model)
+    internal fun localFacts(checkKey: String = LocalModels.npuCheckKey(context), model: LocalModel = localModel.value): LocalFacts {
+        if (model == LocalModel.XAsr) return LocalFacts(LocalBackend.Cpu, false, false, modelReady(LocalBackend.Cpu, model), null)
         val supported = LocalModels.npuSupported()
         return LocalFacts(
             wish = backend.value,
@@ -242,15 +253,13 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     internal fun queueIdentity() = if (queueSource == TranscribeSource.OfficialCloud) queueSource.name else identity()
     fun identity() = "${customApi.value}:${customSpeakerFormat.value}:${source.value}:${backend.value}:${endpointMode.value.storedValue}:$customEndpoint:$customModel:${keyFingerprint(if(source.value==TranscribeSource
         .Local) "" else readKey())}:${keyFingerprint(org.json.JSONArray(headers(source.value.name).map { listOf(it.name, it.value) }).toString())}" +
-        (if (source.value == TranscribeSource.Local) ":${language.value.code}" else "") +
+        (if (source.value == TranscribeSource.Local) ":${localModel.value.name}:${language.value.code}" else "") +
         if (source.value == TranscribeSource.Doubao && _plan.value) ":plan" else ""
     internal fun credential(source: TranscribeSource) = if (source == TranscribeSource.Local) "local-model" else readKey(source)
     internal fun ready(source: TranscribeSource): Boolean = when (source) {
         TranscribeSource.Local -> LocalEngine.choose(localFacts()) != null
         TranscribeSource.OfficialCloud -> true
-        TranscribeSource.Doubao -> runCatching { readKey(source).isNotBlank() || headers(source.name).any { it.value.isNotBlank() } }.onFailure {
-            FailureNotes.record("transcribe/AndroidTranscribeSettings.kt:88", it)
-        }.getOrDefault(false)
+        TranscribeSource.Doubao -> false
         TranscribeSource.Custom -> customModel.isNotBlank() && runCatching { validateEndpoint(customEndpoint, endpointMode.value); true }.onFailure {
             FailureNotes.record("transcribe/AndroidTranscribeSettings.kt:89", it)
         }.getOrDefault(false)
@@ -269,7 +278,7 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         customSettings.refresh()
     }
     private fun usable(): Boolean {
-        if (source.value == TranscribeSource.OfficialCloud) return false
+        if (source.value != TranscribeSource.Custom) return false
         return (source.value == TranscribeSource.Custom && customEndpoint.isNotBlank() && customModel.isNotBlank()) || runCatching {
             readKey().isNotBlank() || headers(source.value.name).any { it.value.isNotBlank() }
         }.onFailure {
@@ -300,7 +309,7 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     @Synchronized
     internal fun readKey(): String = readKey(source.value)
     @Synchronized internal fun readKey(source: TranscribeSource): String {
-        if (source == TranscribeSource.OfficialCloud) return ""
+        if (source != TranscribeSource.Custom) return ""
         val encoded = prefs.getString(keyFieldFor(source), null) ?: return ""
         val bytes = Base64.decode(encoded, Base64.NO_WRAP)
         require(bytes.size > 12)

@@ -151,7 +151,7 @@ internal class S3Client(
         require(count > 0); val files = backups(); val keep = BackupRetention.names(files, count)
         files.filter { it.name !in keep }.forEach { delete(it.name) }; return files.count { it.name in keep }
     }
-    override fun uploadDiary(date: LocalDate, markdown: String) = putText("Resound-Diary/$date.md", markdown)
+    override fun uploadDiary(date: LocalDate, markdown: String) = putText("Echo-Diary/$date.md", markdown)
     override fun testWrite() {
         checkBucket(); val key = backup + ".probe-${UUID.randomUUID()}.part"
         try { putText(key, ""); objects(backup) } finally { deleteObject(key) }

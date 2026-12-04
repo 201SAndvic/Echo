@@ -44,7 +44,7 @@ internal class AndroidUpdatePlatform(
     override fun install(apk: File, requireUserAction: Boolean, rememberSession: (Int) -> Unit) {
         val installer = manager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-            setAppPackageName("app.resound")
+            setAppPackageName(context.packageName)
             setSize(apk.length())
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(if (requireUserAction) PackageInstaller.SessionParams.USER_ACTION_REQUIRED
                 else PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
@@ -85,8 +85,8 @@ internal class AndroidUpdatePlatform(
     companion object {
         internal fun validateIdentity(packageName: String?, version: Long, installed: Long, expected: Int,
             newSigners: Set<String>, currentSigners: Set<String>) {
-            if (packageName != "app.resound" || version <= installed || version != expected.toLong())
-                throw UpdateFailure("安装包不适用于涛声，已删除", "package_or_version")
+            if (packageName != app.resound.BuildConfig.APPLICATION_ID || version <= installed || version != expected.toLong())
+                throw UpdateFailure("安装包不适用于Echo，已删除", "package_or_version")
             if (newSigners.isEmpty() || currentSigners.isEmpty() || newSigners != currentSigners)
                 throw UpdateFailure("安装包签名不对，已删除", "signature")
         }

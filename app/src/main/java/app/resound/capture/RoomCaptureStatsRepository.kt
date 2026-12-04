@@ -39,12 +39,9 @@ class RoomCaptureStatsRepository(private val context: Context, private val dao: 
             it.killedCount, it.recoveredCount, it.gapMillis, it.dischargePerHour, it.storageBytes, it.appPowerPerHour) }
     }
     override suspend fun exportDiagnostics(includeUpdate: Boolean): File = withContext(Dispatchers.IO) {
-        val file = File(context.cacheDir, "resound-diagnostics-${System.currentTimeMillis()}.txt")
+        val file = File(context.cacheDir, "Echo-diagnostics-${System.currentTimeMillis()}.txt")
         file.bufferedWriter().use { out ->
             out.appendLine("${context.appName}运行记录；最近3个自然日（本地时区）；${Instant.now()}")
-            (context.applicationContext as? app.resound.ResoundApp)?.let { app ->
-                out.appendLine(app.officialStrategies.diagnosticVersions())
-            }
             out.appendLine(transcribeDiagnostics())
             out.appendLine("业务失败记录（当前进程最近 200 条，仅位置和类别）")
             out.appendLine(FailureNotes.dump())

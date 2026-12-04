@@ -41,6 +41,7 @@ class DoubaoFallbackTest {
         override suspend fun recognize(source: TranscribeSource, audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult {
             calls += source
             audios += audio
+            if (source == TranscribeSource.Local) return primary
             beforeAudio()
             return when (source) {
                 TranscribeSource.Doubao -> { assertEquals("doubao-key", key); doubao() }
@@ -138,13 +139,11 @@ class DoubaoFallbackTest {
         assertEquals(listOf(TranscribeSource.Doubao, TranscribeSource.Doubao), calls)
     }
 
-    @Test fun manualDoubaoAndSettingsTestEachMakeOnlyTheirOwnRequest() = runBlocking {
+    @Test fun queuedLegacyDoubaoUsesLocalWithoutUploading() = runBlocking {
         val id = insert(TranscribeSource.Doubao)
-        val runner = runner()
-        assertFalse(runner.run())
-        assertTrue(runner.test(AsrAudio(file, "ogg", 3000), "doubao-key").isSuccess)
-        assertEquals(listOf(TranscribeSource.Doubao, TranscribeSource.Doubao), calls)
-        assertEquals(listOf(null, id), dao.recentAttempts().map { it.segmentId })
+        assertFalse(runner().run())
+        assertEquals(listOf(TranscribeSource.Local), calls)
+        assertEquals(0L, dao.segment(id).sentMillis)
     }
 
     @Test fun redoAndMeteredNetworkSkipFallback() = runBlocking {
@@ -161,7 +160,7 @@ class DoubaoFallbackTest {
         val values = mutableMapOf<String, String>()
         val headers = ServiceHeaders({ values[it].orEmpty() }, { k, v -> values[k] = v }, { values.remove(it) })
         val settings = AndroidTranscribeSettings(context, headers)
-        settings.setSource(TranscribeSource.Doubao)
+        assertTrue(runCatching { settings.setSource(TranscribeSource.Doubao) }.isFailure)
         assertFalse(settings.doubaoFallback.value)
         settings.setDoubaoFallback(true)
         assertTrue(AndroidTranscribeSettings(context, headers).doubaoFallback.value)

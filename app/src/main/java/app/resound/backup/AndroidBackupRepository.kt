@@ -81,7 +81,7 @@ class AndroidBackupRepository internal constructor(
     init { defaultLocalBackup(); schedule() }
     /**
      * 卡 223：小白不会选文件夹，默认就备份。新装的、以及从没设过任何备份（云端没填、本机没选文件夹）的老用户，
-     * 自动存到 Download（下载）/TaoSheng、每晚一次；第一次备份成功后首页提示一次。设过备份的一律不动。只做一次。
+     * 自动存到 Download（下载）/Echo、每晚一次；第一次备份成功后首页提示一次。设过备份的一律不动。只做一次。
      */
     private fun defaultLocalBackup() {
         if (prefs.getBoolean(DEFAULT_DONE, false)) return
@@ -399,7 +399,7 @@ class AndroidBackupRepository internal constructor(
     internal companion object {
         private val gate = Mutex()
         const val DEFAULT_DONE = "localDefault223"
-        /** 首页提示“已自动备份到 Download/TaoSheng”：自动打开的才提示，第一次备份成功后显示 */
+        /** 首页提示“已自动备份到 Download/Echo”：自动打开的才提示，第一次备份成功后显示 */
         const val DEFAULT_NOTICE = "localDefaultNotice"
     }
 }

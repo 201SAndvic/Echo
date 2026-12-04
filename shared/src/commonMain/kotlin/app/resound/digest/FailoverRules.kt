@@ -14,7 +14,7 @@ data class FailoverFailure(val reason: String, val capacity: Boolean = false, va
     val rejected: Boolean = false, val longCooling: Boolean = false, val cool: Boolean = true,
     val needsUser: Boolean = false, val continueAfterNeedsUser: Boolean = false)
 
-/** 选择、容量递增、冷却、最多三次与错误优先级；I/O、凭据及异常类型映射均由安卓插口提供。 */
+/** 按列表顺序选择、容量递增、冷却与错误优先级；I/O、凭据及异常类型映射均由安卓插口提供。 */
 class FailoverRules(private val store: FailoverStore, private val now: NowMillis,
     private val capacity: (LlmPreset) -> Int,
     private val classify: (Exception) -> FailoverFailure?,
@@ -32,16 +32,14 @@ class FailoverRules(private val store: FailoverStore, private val now: NowMillis
             val cooling = store.coolingSnapshot(list.map { it.preset.id })
             return list.sortedBy { (cooling[it.preset.id]?.until ?: 0) > now.now() }
         }
-        var remaining = ordered(candidates.filter(eligible).take(3)).toMutableList()
-        var attempts = 0
+        var remaining = ordered(candidates.filter(eligible)).toMutableList()
         val errors = linkedMapOf<String, Exception>()
         var minimumCapacity = -1
         val initialReason = store.cooling(primary.id)?.reason
-        while (remaining.isNotEmpty() && attempts < 3) {
+        while (remaining.isNotEmpty()) {
             val candidate = remaining.removeAt(0)
             val preset = candidate.preset
             if (!eligible(candidate) || capacity(preset) <= minimumCapacity) continue
-            attempts++
             try {
                 val result = call(candidate)
                 if (preset.id != primary.id) switched(preset, errors.values.firstOrNull()?.let { classify(it)?.reason } ?: initialReason ?: "主模型暂不可用")

@@ -106,6 +106,7 @@ import app.resound.ui.settings.SettingsInput
 import app.resound.transcribe.AndroidTranscribeSettings
 import app.resound.transcribe.TranscribeSource
 import app.resound.transcribe.local.LocalBackend
+import app.resound.transcribe.local.LocalModel
 import app.resound.transcribe.local.LocalModels
 import app.resound.transcribe.TranscribeSettings
 import app.resound.transcribe.MIN_INTERVAL
@@ -210,7 +211,7 @@ fun TranscriptScreen(
                 // 卡 210：原声保留、录音包挪到“录音管理 → 录音存放”
             }) { settingsOpen = !settingsOpen }
         }
-        item(key = "settings") { Box(Modifier.settingsAnchor("asr", "local-model", "asr-interval", "retry", "speakers")) { SettingsCard(settings, onSaved = {}) } }
+        item(key = "settings") { Box(Modifier.settingsAnchor("asr", "local-model", "asr-interval", "retry", "speakers")) { SettingsCard(settings) } }
         // 热词并进本页（原来是设置首页单独一行）
         if (app.resound.AppGraph.isHotwordsReady) item(key = "hotwords") { Box(Modifier.settingsAnchor("hotwords")) { HotwordCard(app.resound.AppGraph.hotwords) } }
         item {
@@ -438,35 +439,26 @@ private fun ProgressSweep(modifier: Modifier) {
 
 /** 11-20 改版：按“做什么”拆成四张卡片——转写服务 / 什么时候转 / 外放的声音 / 说话人；测试紧挨着各服务的保存，保存后自动测一次 */
 @Composable
-private fun SettingsCard(settings: TranscribeSettings, onSaved: () -> Unit) {
+private fun SettingsCard(settings: TranscribeSettings) {
     val c = Rs.colors
     val scope = rememberCoroutineScope()
     val hasKey by settings.hasKey.collectAsStateWithLifecycle()
     val ready by settings.ready.collectAsStateWithLifecycle()
     val advanced = settings as? AndroidTranscribeSettings
-    val official = AppGraph.officialSettings
-    val cloudOn = official?.cloudAsrEnabled?.collectAsStateWithLifecycle()?.value == true
-    // 卡 U5：开了官方转写服务，排队就走云端（AndroidTranscribeSettings.queueSource），这里也显示成云端
-    val source = if (cloudOn) TranscribeSource.OfficialCloud else advanced?.source?.collectAsStateWithLifecycle()?.value ?: TranscribeSource.Doubao
-    val cloud = source == TranscribeSource.OfficialCloud
+    val source = advanced?.source?.collectAsStateWithLifecycle()?.value ?: TranscribeSource.Local
     val local = source == TranscribeSource.Local
-    var enabling by remember { mutableStateOf(false) }
     val interval by settings.intervalMinutes.collectAsStateWithLifecycle()
     val wifiOnly by settings.wifiOnly.collectAsStateWithLifecycle()
-    val plan = advanced?.doubaoPlan?.collectAsStateWithLifecycle()?.value == true && source == TranscribeSource.Doubao
-    var editing by remember(source, plan) { mutableStateOf(false) }
-    var input by remember(source, plan) { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
-    var testResult by remember(source, plan) { mutableStateOf<Result<String>?>(null) }
+    var testResult by remember(source) { mutableStateOf<Result<String>?>(null) }
     val runTest: () -> Unit = {
         if (!testing) {
             testing = true; testResult = null
             scope.launch { testResult = runCatching { settings.test().getOrThrow() }; testing = false }
         }
     }
-    // 卡 244：豆包、自定义近 24 小时失败过时，写出原因和处理办法；测试中或刚测过时以测试结果为准
     val customApi = advanced?.customApi?.collectAsStateWithLifecycle()?.value
-    val hint = remember(advanced, source, plan, customApi) { advanced?.observeConclusion(source, plan, customApi ?: advanced.customApi.value) }
+    val hint = remember(advanced, source, customApi) { advanced?.observeConclusion(source, api = customApi ?: advanced.customApi.value) }
         ?.collectAsStateWithLifecycle(null)?.value
     val status: @Composable () -> Unit = {
         TestStatusLine(testing, testResult, local)
@@ -478,15 +470,9 @@ private fun SettingsCard(settings: TranscribeSettings, onSaved: () -> Unit) {
     RsCard(Modifier.animateContentSize(), padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
         CardTitle("转写服务")
         if (advanced != null) {
-            // 排列：官方、本地、豆包、自定义（没装官方服务时不显示官方）
             val sources = TranscribeSource.displayOrder
-                .filter { it != TranscribeSource.OfficialCloud || app.resound.ui.official.officialCloudAvailable }
-            Choice(sources, source, { if (it == TranscribeSource.OfficialCloud) "官方" else it.title }, fill = true) {
-                if (it == TranscribeSource.OfficialCloud) { if (!cloudOn) enabling = true }
-                else { official?.setCloudAsrEnabled(false); advanced.setSource(it) }
-            }
+            Choice(sources, source, { it.title }, fill = true) { advanced.setSource(it) }
             Divider()
-            if (cloud) app.resound.ui.official.CloudAsrDetails { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Credits) }
             if (local) {
                 LocalModelOptions(advanced)
                 if (ready) {
@@ -500,81 +486,8 @@ private fun SettingsCard(settings: TranscribeSettings, onSaved: () -> Unit) {
             }
             if (source == TranscribeSource.Custom) CustomTranscribeForm(advanced, hasKey, runTest, testing, status)
         }
-        // #52：豆包接入方式。Agent Plan 走火山方舟套餐专属地址与 Key，两种 Key 分开存，切换不用重填
-        if (advanced != null && source == TranscribeSource.Doubao) {
-            Text("接入方式", style = RsType.body, color = c.text)
-            Spacer(Modifier.height(8.dp))
-            Choice(listOf(false, true), plan, { if (it) "Agent Plan" else "普通 API" }) { advanced.setDoubaoPlan(it) }
-            Spacer(Modifier.height(6.dp))
-            Text(if (plan) "用火山方舟 Agent Plan 套餐里的豆包语音识别 2.0，填订阅页的专属 API Key。只连套餐地址，失败不会改走按量计费；" +
-                    "套餐额度用完后，若开了超额后付费会自动按量计费，实际扣费以方舟控制台为准。"
-                else "火山引擎豆包语音控制台的 API Key，按用量计费。", style = RsType.caption, color = c.textTertiary)
-            Divider()
-        }
-        if (!local && !cloud && source != TranscribeSource.Custom) {
-            Text(if (plan) "Agent Plan 专属 API Key" else "豆包语音密钥", style = RsType.body, color = c.text)
-            Spacer(Modifier.height(8.dp))
-            if (hasKey && !editing) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Dot(c.good, 7.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("已填写", style = RsType.subhead, color = c.textSecondary, modifier = Modifier.weight(1f))
-                    Pill(if (testing) "测试中…" else "测试连接", filled = false) { runTest() }
-                    Spacer(Modifier.width(8.dp))
-                    Pill("更换", filled = false) { editing = true }
-                    Spacer(Modifier.width(8.dp))
-                    Pill("清除", filled = false) {
-                        settings.clearKey()
-                        testResult = null
-                    }
-                }
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsInput(input, { input=it.trim() }, "粘贴 API Key", Modifier.weight(1f), secret=true)
-                    Spacer(Modifier.width(10.dp))
-                    Pill("保存", filled = input.isNotEmpty()) {
-                        if (input.isEmpty()) return@Pill
-                        settings.saveKey(input)
-                        input = ""
-                        editing = false
-                        if(source == TranscribeSource.Doubao) onSaved()
-                        runTest() // 保存后顺带测一次
-                    }
-                }
-                if (editing) {
-                    Text(
-                        "取消",
-                        style = RsType.subhead,
-                        color = c.textSecondary,
-                        modifier = Modifier.padding(top = 8.dp).springClick { editing = false; input = "" },
-                    )
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            if (testing || testResult != null || hint != null) status()
-            Text("只存在这台手机的安全区里，填好后任何地方都不再显示。", style = RsType.caption, color = c.textTertiary)
-        }
-        // 卡 116：豆包和自定义转写服务各存一组请求头；本地转写不联网，不需要
-        if (advanced != null && !local && !cloud) app.resound.ui.settings.TranscribeHeaders(source)
-        if (advanced != null && source == TranscribeSource.Doubao) {
-            val enabled by advanced.doubaoFallback.collectAsStateWithLifecycle()
-            val description = when {
-                !enabled -> "远处、小声的话豆包常整段不出字。开着就把这段交给「自定义」里配好的服务（如千问）再转一次，补的那次另算费用"
-                advanced.hasCustomFallbackTarget() -> "已开：豆包没出字的段会再交给自定义服务转一次，补的那次另算费用"
-                else -> "已开，但「自定义」还没填好地址和模型，暂时不会补"
-            }
-            Divider()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("豆包没听出字时用自定义服务补", style = RsType.body, color = c.text)
-                    Text(description, style = RsType.caption, color = c.textSecondary)
-                }
-                Toggle(enabled, advanced::setDoubaoFallback)
-            }
-        }
+        if (advanced != null && source == TranscribeSource.Custom) app.resound.ui.settings.TranscribeHeaders(source)
     }
-
-    if (enabling) app.resound.ui.official.CloudAsrEnableSheet(onEnabled = { enabling = false }, onDismiss = { enabling = false })
 
     // ② 什么时候转
     RsCard(padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
@@ -638,39 +551,63 @@ private fun TestStatusLine(testing: Boolean, result: Result<String>?, local: Boo
 }
 
 @Composable
-private fun LocalModelOptions(settings: AndroidTranscribeSettings) {
-    val c=Rs.colors
+internal fun LocalModelOptions(settings: AndroidTranscribeSettings) {
+    val c = Rs.colors
+    val selected by settings.localModel.collectAsStateWithLifecycle()
     val backend by settings.backend.collectAsStateWithLifecycle()
     val language by settings.language.collectAsStateWithLifecycle()
     val actual by settings.localStatus.collectAsStateWithLifecycle()
+    val supported = LocalModels.npuSupported()
+    Text("本地转写模型", style = RsType.body, color = c.text)
+    Text("在手机上离线识别。点「下载」获取模型，点「选用」切换。", style = RsType.caption, color = c.textSecondary)
+    LocalModel.entries.forEach { model ->
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(model.title, style = RsType.body, color = c.text)
+                Text(if (model == LocalModel.XAsr) "中文、英语及中英混说，自带标点" else "普通话、粤语、英、日、韩语",
+                    style = RsType.caption, color = c.textSecondary)
+            }
+            if (selected == model) Text("已选用", style = RsType.subhead, color = c.accent)
+            else Pill("选用", filled = false) { settings.setLocalModel(model) }
+        }
+        val modes = if (supported && model == LocalModel.SenseVoice) LocalBackend.entries.toList() else listOf(LocalBackend.Cpu)
+        modes.forEach { mode -> DownloadModelRow(settings, model, mode) }
+    }
+    Spacer(Modifier.height(12.dp))
+    Text("下载来源 · ${LocalModels.releaseSource}", style = RsType.caption, color = c.textTertiary)
+    if (selected == LocalModel.SenseVoice) {
+        LocalLanguageChoice(language, settings::setLanguage)
+        if (supported) Choice(LocalBackend.entries.toList(), backend, { it.title }, onSelect = settings::setBackend)
+    }
+    Text(actual, style = RsType.caption, color = c.accent)
+}
+
+@Composable
+private fun DownloadModelRow(settings: AndroidTranscribeSettings, model: LocalModel, backend: LocalBackend) {
+    val c = Rs.colors
+    val context = LocalContext.current
     val revision by settings.modelRevision.collectAsStateWithLifecycle()
-    val supported=LocalModels.npuSupported()
-    Text("SenseVoice · 离线识别", style=RsType.body,color=c.text)
-    Text("录音不出手机。按下面“多久转写一次”识别；说话期间模型常驻，安静 6 分钟后释放内存。", style=RsType.caption,color=c.textSecondary)
-    LocalLanguageChoice(language, settings::setLanguage)
-    Spacer(Modifier.height(10.dp))
-    // 不支持 NPU 的手机不给选项，免得看到了却用不了
-    if(supported) Choice(LocalBackend.entries.toList(),backend,{it.title}){settings.setBackend(it)}
-    Text(if(supported) "您的手机（${LocalModels.soc()}）支持 NPU 识别，更快、更省电；不成功时自动改用 CPU。" else LocalModels.npuUnsupportedReason(),style=RsType.caption,color=c.textSecondary)
-    Text(actual,style=RsType.caption,color=c.accent)
-    val context=androidx.compose.ui.platform.LocalContext.current
-    LocalBackend.entries.filter { it==LocalBackend.Cpu || supported }.forEach { mode ->
-        val downloaded=remember(revision,mode){settings.modelReady(mode)}
-        val work by remember(mode){LocalModels.downloadActive(context,LocalModels.workName(mode))}.collectAsStateWithLifecycle(null)
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("${mode.title}模型 · 下载约 ${LocalModels.spec(mode).archiveBytes/1_000_000} MB",style=RsType.subhead,color=c.text)
-                Text(if(downloaded) "已下载并校验" else downloadLine(settings.downloadStatus(mode),work),style=RsType.caption,color=c.textSecondary)
+    val work by remember(context, model, backend) {
+        LocalModels.downloadActive(context, LocalModels.workName(backend, model))
+    }.collectAsStateWithLifecycle(null)
+    val downloaded = remember(settings, model, backend, revision, work) { settings.modelReady(backend, model) }
+    val status = remember(settings, model, backend, revision) { settings.downloadStatus(backend, model) }
+    val size = LocalModels.spec(backend, model).archiveBytes / 1_000_000
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text("${backend.title} · 约 $size MB", style = RsType.subhead, color = c.text)
+            val progress = when {
+                downloaded -> "已下载并校验"
+                work == null && status == "已下载并校验" -> "模型文件缺失或已更改，请重新下载"
+                else -> downloadLine(status, work)
             }
-            // 有任务在跑或排队时也给“重试”：换新任务从断点接着下，不会被卡住的旧任务挡住
-            val active=work!=null
-            if(!downloaded) Pill(if(active || settings.downloadStatus(mode)!="未下载") "重试" else "下载",filled=false){
-                settings.download(mode,retry=active)
-            }
+            Text(progress, style = RsType.caption, color = c.textSecondary)
+        }
+        if (!downloaded) Pill(if (work != null || status != "未下载") "重试" else "下载", filled = false) {
+            settings.download(backend, model, retry = work != null)
         }
     }
-    Text(if(supported) "从官方 GitHub 下载，建议连 WiFi。CPU 模型作备用，NPU 识别不可用时自动改用。" else "从官方 GitHub 下载，建议连 WiFi。",style=RsType.caption,color=c.textTertiary)
 }
 
 /** 进度文字只在任务真的在跑时才可信；排队时说明在等什么，没任务时把过时的“下载 45%”改成可重试 */

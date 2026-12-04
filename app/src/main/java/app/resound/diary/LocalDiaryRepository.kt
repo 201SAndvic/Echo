@@ -46,7 +46,7 @@ class LocalDiaryRepository(
         val content = markdown(from, to, includeLines)
         val directory = File(context.cacheDir, "diary").apply { check(isDirectory || mkdirs()) }
         val range = if (from == to) "$from" else "${from}至${to}"
-        val file = File(directory, "resound-diary_$range.md")
+        val file = File(directory, "Echo-diary_$range.md")
         file.writeText(content, Charsets.UTF_8)
         FileProvider.getUriForFile(context, "${context.packageName}.files", file)
     }

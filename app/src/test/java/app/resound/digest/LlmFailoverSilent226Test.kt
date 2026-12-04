@@ -38,6 +38,7 @@ class LlmFailoverSilent226Test {
         primary = providers.credentials(providers.saveNow(null, null, "主", "https://fixture.invalid/v1", "primary", "fixture", "", "")).first
         backup = providers.credentials(providers.saveNow(null, null, "备", "https://fixture.invalid/v1", "backup", "fixture", "", "")).first
         failover = LlmFailover(context, providers) { time }
+        failover.setEnabled(true)
     }
     private fun call(silent: Boolean, type: LlmError = LlmError.TooSlow): suspend (LlmPreset, String, String, String) -> LlmReply = { p, _, _, _ ->
         seen += p.model

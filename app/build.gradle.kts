@@ -1,6 +1,5 @@
 import com.android.build.gradle.api.ApkVariantOutput
 import java.util.Properties
-import java.net.URI
 
 plugins {
     id("com.android.application")
@@ -25,12 +24,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = when {
-            project.hasProperty("localAsrValidation") -> "app.resound.validation"
-            // 官方额度真机联调：独立包名与正式版并装，不动用户数据（只在 debug 配合 -PofficialApi 使用）
-            project.hasProperty("officialE2E") -> "app.resound.e2e"
-            else -> "app.resound"
-        }
+        applicationId = if (project.hasProperty("localAsrValidation")) "app.echo.memory.validation" else "app.echo.memory"
         buildConfigField("String", "APP_CHANNEL", "\"$appChannel\"")
         buildConfigField("String", "OFFICIAL_API", "\"\"")
         // 使用 Room 导出的当前实体名，失效统计随 schema 自动更新。
@@ -43,11 +37,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 113
-        versionName = "0.7.3" + (providers.gradleProperty("previewNumber").orNull?.let {
-            require(it.matches(Regex("[1-9][0-9]*"))) { "previewNumber 必须为正整数" }
-            "-preview.$it"
-        } ?: "")
+        versionCode = 116
+        versionName = "2026.12.02-r3"
         // 只给小米 14 Pro 用：只打包 64 位 ARM 的原生库
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -57,9 +48,9 @@ android {
         jniLibs { useLegacyPackaging = true }
     }
 
-    // 正式签名只放在负责人电脑上（~/.config/taosheng/signing.properties），不进仓库；
+    // 正式签名只放在负责人电脑上（~/.config/echo/signing.properties），不进仓库；
     // 其他人编译时找不到就退回调试签名，不影响编译
-    val releaseSigning = File(System.getProperty("user.home"), ".config/taosheng/signing.properties")
+    val releaseSigning = File(System.getProperty("user.home"), ".config/echo/signing.properties")
         .takeIf { !providers.gradleProperty("skipSigningSecrets").map(String::toBoolean).getOrElse(false) && it.isFile }
         ?.let { file -> Properties().apply { file.inputStream().use { load(it) } } }
     signingConfigs {
@@ -77,13 +68,6 @@ android {
     buildTypes {
         debug {
             buildConfigField("String", "STRATEGY_PUBLIC_KEY", strategyKey("strategyDebugPublicKey"))
-            val api = providers.gradleProperty("officialApi").orNull
-            if (api != null) {
-                val uri = URI(api)
-                require(uri.scheme in setOf("http", "https") && uri.host != null && uri.userInfo == null &&
-                    uri.rawQuery == null && uri.rawFragment == null) { "officialApi 需要提供接口根地址" }
-                buildConfigField("String", "OFFICIAL_API", "\"$api\"")
-            }
         }
         release {
             buildConfigField("String", "STRATEGY_PUBLIC_KEY", strategyKey("strategyReleasePublicKey"))
@@ -103,11 +87,14 @@ android {
     }
     testOptions.unitTests.isIncludeAndroidResources = true
 
-    if (storeBuild) {
-        applicationVariants.all {
-            val type = buildType.name
-            outputs.all { (this as ApkVariantOutput).outputFileName = "app-$type-store.apk" }
+    applicationVariants.all {
+        val type = buildType.name
+        val filename = when {
+            type == "release" -> "Echo-For-L7-${versionName}.apk"
+            storeBuild -> "app-$type-store.apk"
+            else -> "app-$type.apk"
         }
+        outputs.all { (this as ApkVariantOutput).outputFileName = filename }
     }
 }
 
@@ -175,14 +162,18 @@ configurations.configureEach {
 // 更新日志：打包时把仓库根目录的 CHANGELOG.md 复制进安装包，App 里“版本更新 → 更新日志”和更新后的“这次更新了什么”都读它，只维护一份
 abstract class ChangelogAsset : DefaultTask() {
     @get:InputFile abstract val source: RegularFileProperty
+    @get:InputFiles abstract val licenses: ConfigurableFileCollection
     @get:OutputDirectory abstract val output: DirectoryProperty
     @TaskAction fun copy() {
         val dir = output.get().asFile.apply { deleteRecursively(); mkdirs() }
         source.get().asFile.copyTo(File(dir, "CHANGELOG.md"), overwrite = true)
+        val legal = File(dir, "licenses/project").apply { mkdirs() }
+        licenses.forEach { it.copyTo(File(legal, it.name), overwrite = true) }
     }
 }
 val changelogAsset = tasks.register<ChangelogAsset>("changelogAsset") {
-    source.set(rootProject.layout.projectDirectory.file("CHANGELOG.md"))
+    licenses.from(rootProject.file("LICENSE.md"), rootProject.file("NOTICE.md"))
+    source.set(rootProject.layout.projectDirectory.file("docs/Echo更新.md"))
 }
 androidComponents {
     onVariants { variant ->

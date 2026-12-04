@@ -66,11 +66,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** 夜间整个应用只用黑白灰，品牌橙只留在首页主卡：暖光、圆点、声波、“现在整理”、★ */
-private val BrandOrange = Color(0xFFD47A44)
-private val BrandOrangeSoft = Color(0xFF3A2618)
-
-/** 主卡用色：日间是暖橙渐变上的白字；夜间是深灰卡片 + 左上角一束淡淡暖光，橙色只做点缀 */
+/** 主卡用色：浅色模式使用蓝紫渐变与白字，深色模式使用卡片底色和丁香色波形 */
 private class CardInk(
     val text: Color, val soft: Color, val faint: Color,
     val pill: Color, val pillText: Color,
@@ -84,12 +80,12 @@ private fun cardInk(): CardInk {
     return if (c.isDark) CardInk(
         text = c.text, soft = c.textSecondary, faint = c.textTertiary,
         pill = c.elevated, pillText = c.text,
-        primary = BrandOrange, primaryText = Color.White,
-        wave = BrandOrange, dot = BrandOrange, divider = c.separator,
+        primary = c.primary, primaryText = c.onPrimary,
+        wave = c.accent, dot = c.accent, divider = c.separator,
     ) else CardInk(
-        text = Color.White, soft = Color.White.copy(alpha = 0.85f), faint = Color.White.copy(alpha = 0.7f),
-        pill = Color.White.copy(alpha = 0.2f), pillText = Color.White,
-        primary = Color.White, primaryText = Color(0xFFD2511F),
+        text = Color.White, soft = Color.White.copy(alpha = 0.85f), faint = Color.White.copy(alpha = 0.90f),
+        pill = Color.White.copy(alpha = 0.10f), pillText = Color.White,
+        primary = Color.White, primaryText = c.accent,
         wave = Color.White, dot = Color.White, divider = Color.White.copy(alpha = 0.3f),
     )
 }
@@ -129,17 +125,17 @@ internal fun OverviewCard(
     val background = if (c.isDark) Modifier
         .clip(shape)
         .background(c.card)
-        .background(Brush.radialGradient(listOf(BrandOrange.copy(alpha = 0.22f), BrandOrange.copy(alpha = 0.06f), Color.Transparent),
+        .background(Brush.radialGradient(listOf(c.accent.copy(alpha = 0.14f), c.accent.copy(alpha = 0.04f), Color.Transparent),
             center = Offset(0f, 0f), radius = 900f))
         .border(0.5.dp, c.hairline, shape)
     else Modifier
-        .shadow(14.dp, shape, ambientColor = Color(0xFFE2632A), spotColor = Color(0xFFE2632A))
+        .shadow(14.dp, shape, ambientColor = c.shadow, spotColor = c.shadow)
         .clip(shape)
         // 底色保持偏深，保证白字清楚；质感靠三层：左上角柔光、右下角微暗、顶边一圈细亮边（玻璃反光）
-        .background(Brush.linearGradient(listOf(Color(0xFFF59048), Color(0xFFE5672C), Color(0xFFCF4A1E))))
-        .background(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0.08f), Color.Transparent),
+        .background(Brush.linearGradient(listOf(Color(0xFF4D528D), c.accent, Color(0xFF414D8B))))
+        .background(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.02f), Color.Transparent),
             center = Offset(0f, 0f), radius = 760f))
-        .background(Brush.radialGradient(listOf(Color.Transparent, Color(0x1A7A1E00)), center = Offset(260f, 60f), radius = 1400f))
+        .background(Brush.radialGradient(listOf(Color.Transparent, Color(0x1A191E4E)), center = Offset(260f, 60f), radius = 1400f))
         .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.05f))), shape)
 
     Column(Modifier.fillMaxWidth().then(background).padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 12.dp).animateContentSize()) {
@@ -382,7 +378,7 @@ private fun ColumnScope.LiveCard(
                     .springClick { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Model) }
                     .padding(horizontal = 12.dp, vertical = 5.dp))
             if (model.alertDot) Box(Modifier.align(Alignment.TopEnd).offset(x = 1.dp, y = (-1).dp).size(8.dp).clip(CircleShape)
-                .background(Rs.colors.critical).border(1.5.dp, if (Rs.colors.isDark) Rs.colors.card else Color(0xFFE2632A), CircleShape))
+                .background(Rs.colors.critical).border(1.5.dp, if (Rs.colors.isDark) Rs.colors.card else Rs.colors.accent, CircleShape))
         }
     }
     // 整理因余额不足 / 密钥无效失败时，直接给出处理入口（DeepSeek 直达充值页，其他去模型设置）
@@ -464,12 +460,12 @@ private fun RoundKey(ink: CardInk, filled: Boolean, glyph: Glyph, label: String,
     val c = Rs.colors
     val bg = when {
         filled -> ink.primary
-        accent && c.isDark -> BrandOrangeSoft
+        accent && c.isDark -> c.accentSoft
         else -> ink.pill
     }
     val fg = when {
         filled -> ink.primaryText
-        accent && c.isDark -> BrandOrange
+        accent && c.isDark -> c.accent
         else -> ink.pillText
     }
     Box(Modifier.size(44.dp).springClick(onClick).semanticsLabel(label), contentAlignment = Alignment.Center) {
@@ -499,8 +495,8 @@ private fun RoundKey(ink: CardInk, filled: Boolean, glyph: Glyph, label: String,
         }
         // 记下了几处重点：右上角小数字，不另占一行
         if (badge > 0) Text(if (badge > 9) "9+" else "$badge", style = RsType.caption.copy(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold),
-            color = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 3.dp)
-                .clip(CircleShape).background(if (Rs.colors.isDark) BrandOrange else Rs.colors.accent).padding(horizontal = 4.dp, vertical = 1.dp))
+            color = c.onAccent, modifier = Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 3.dp)
+                .clip(CircleShape).background(c.accent).padding(horizontal = 4.dp, vertical = 1.dp))
     }
 }
 

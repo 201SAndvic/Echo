@@ -29,36 +29,24 @@ class EnvSoundModel(private val context: Context) {
         state.value = EnvModelState.Downloading(0f)
         try {
             dir.mkdirs()
-            try {
-                files.entries.forEachIndexed { index, (name, info) ->
-                    val spec = ModelSpec(name, "$mirror/$name", info.first, info.second, name, info.first, info.second, false)
-                    val part = File(dir, "$name.part")
-                    downloadModelFile(spec, part, status = {
-                        val percent = Regex("下载 ([0-9]+)%").find(it)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
-                        state.value = EnvModelState.Downloading((index + percent / 100) / files.size)
-                    })
-                    check(part.renameTo(File(dir, name)))
+            val archive = File(dir, "upstream.part")
+            val spec = ModelSpec("env-sound", upstream, 111034072, "07e2fafcdcbc461f2816188d9b0bbafced12584030cf67d5652e549ef256a2c6", "model.int8.onnx", 27038066,
+                files.getValue("model.int8.onnx").second, false)
+            downloadModelFile(spec, archive, status = {
+                val percent = Regex("下载 ([0-9]+)%").find(it)?.groupValues?.get(1)?.toFloatOrNull()
+                if(percent != null) state.value = EnvModelState.Downloading(percent/100)
+            })
+            TarArchiveInputStream(BZip2CompressorInputStream(archive.inputStream().buffered())).use { tar ->
+                while(true) {
+                    currentCoroutineContext().ensureActive()
+                    val entry = tar.nextTarEntry ?: break
+                    val name = entry.name.substringAfterLast('/')
+                    if(!entry.isFile || name !in files) continue
+                    check(entry.size == files.getValue(name).first)
+                    File(dir, name).outputStream().use { tar.copyTo(it) }
                 }
-            } catch(e: java.io.IOException) {
-                val archive = File(dir, "upstream.part")
-                val spec = ModelSpec("env-sound", upstream, 111034072, "07e2fafcdcbc461f2816188d9b0bbafced12584030cf67d5652e549ef256a2c6", "model.int8.onnx", 27038066,
-                    files.getValue("model.int8.onnx").second, false)
-                downloadModelFile(spec, archive, status = {
-                    val percent = Regex("下载 ([0-9]+)%").find(it)?.groupValues?.get(1)?.toFloatOrNull()
-                    if(percent != null) state.value = EnvModelState.Downloading(percent/100)
-                })
-                TarArchiveInputStream(BZip2CompressorInputStream(archive.inputStream().buffered())).use { tar ->
-                    while(true) {
-                        currentCoroutineContext().ensureActive()
-                        val entry = tar.nextTarEntry ?: break
-                        val name = entry.name.substringAfterLast('/')
-                        if(!entry.isFile || name !in files) continue
-                        check(entry.size == files.getValue(name).first)
-                        File(dir, name).outputStream().use { tar.copyTo(it) }
-                    }
-                }
-                archive.delete()
             }
+            archive.delete()
             check(checkReady()) { "模型校验失败" }
         } catch(e: CancellationException) { state.value = EnvModelState.NotDownloaded; throw e }
         catch(caught: Exception) {
@@ -102,7 +90,6 @@ class EnvSoundModel(private val context: Context) {
         }
     }
     companion object {
-        const val mirror = "https://modelscope.cn/models/OpenRecode/TaoSheng-models/resolve/master/audio-tagging/zipformer-small-2024-04-15"
         const val upstream = "https://github.com/k2-fsa/sherpa-onnx/releases/download/audio-tagging-models/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15.tar.bz2"
         val files = linkedMapOf("model.int8.onnx" to (27038066L to "69304b8a1b96bbe6b7d16c24079f0732c65faf3568a14cb82a8238c709afe76c"),
             "class_labels_indices.csv" to (14675L to "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429"))

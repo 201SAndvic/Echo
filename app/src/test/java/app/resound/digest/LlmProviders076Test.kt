@@ -51,8 +51,9 @@ class LlmProviders076Test {
 
     @Test fun assetsContainDocumentedTemplatesAndBalanceContracts() {
         val list = providers().templates
-        assertEquals(13, list.size); assertEquals(13, list.map { it.id }.toSet().size)
-        assertTrue(list.all { it.models.size in 2..4 && it.name.isNotBlank() && it.keyUrl?.startsWith("https://") == true })
+        assertTrue(list.map { it.id }.containsAll(listOf("deepseek", "anthropic", "gemini")))
+        assertEquals(list.size, list.map { it.id }.toSet().size)
+        assertTrue(list.all { it.models.isNotEmpty() && it.name.isNotBlank() && (it.keyUrl == null || it.keyUrl!!.startsWith("https://")) })
         assertEquals(setOf("deepseek", "kimi"), list.filter { it.balance != null }.map { it.id }.toSet())
         assertNull(LlmBalanceChecker.suggest("https://api.siliconflow.cn/v1"))
         assertFalse(LlmBalanceChecker.isDeepSeek("https://evil-deepseek.com"))
@@ -96,7 +97,7 @@ class LlmProviders076Test {
         val a = add(p, name = "甲", key = "key-a"); val b = add(p, name = "乙", key = "key-b")
         assertNotEquals(a, b)
         p.activate(b); assertEquals(b, settings.presetId.value); assertEquals("key-b", settings.readKey())
-        p.save(b, null, "乙修改", "https://other.example/v1", "new-model", null, "", "")
+        p.save(b, null, "乙修改", "https://example.com/relay/v1", "new-model", null, "", "")
         assertEquals("key-b", providers().credentials(b).second)
         assertEquals("new-model", settings.presets.first { it.id == b }.model)
         assertEquals("key-a", settings.skillCredentials(a).second)
@@ -108,6 +109,7 @@ class LlmProviders076Test {
         settings.clearKey(); assertEquals("", settings.readKey()); assertFalse(settings.hasKey.value)
     }
 
+    @Config(sdk = [29])
     @Test fun deletionRejectsActiveAndResetsSkillReferenceOnDisk() = runBlocking {
         val p = providers(); val a = add(p, key = "key-a"); val b = add(p, key = "key-b")
         val root = File(context.filesDir, "skills")
@@ -140,6 +142,25 @@ class LlmProviders076Test {
             server.enqueue(MockResponse().setResponseCode(401).setBody("never expose server detail"))
             assertEquals(emptyList<String>(), p.models(id, server.url("/v1").toString(), null))
             assertEquals(before, prefs("llm-providers").all); assertEquals(secretBefore, keys.values)
+        }
+    }
+
+    @Test fun changingOriginDoesNotReuseStoredCredentials() = runBlocking {
+        MockWebServer().use { server ->
+            val values = mutableMapOf<String, String>()
+            val headers = ServiceHeaders({ values[it].orEmpty() }, { k, v -> values[k] = v }, { values.remove(it) })
+            val providers = AndroidLlmProviders(context, LlmClient(), keys, headers)
+            val id = add(providers)
+            providers.saveHeaders(id, listOf(HeaderEntry("x-api-key", "old-gateway")))
+            val newUrl = server.url("/v1").toString()
+            server.enqueue(MockResponse().setBody("""{"data":[{"id":"local"}]}"""))
+            assertEquals(listOf("local"), providers.models(id, newUrl, null))
+            val request = server.takeRequest()
+            assertNull(request.getHeader("Authorization"))
+            assertNull(request.getHeader("x-api-key"))
+            providers.save(id, null, "本机", newUrl, "local", null, "", "", allowEmptyKey = true)
+            assertFalse(keys.has(id))
+            assertTrue(providers.headers(id).isEmpty())
         }
     }
 

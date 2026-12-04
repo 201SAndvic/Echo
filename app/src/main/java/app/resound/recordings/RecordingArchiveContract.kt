@@ -30,7 +30,7 @@ data class RecordingPackEstimate(val days: Int, val segments: Int, val bytes: Lo
 
 sealed interface RecordingPackState {
     data class Running(val fraction: Float, val done: Int, val total: Int) : RecordingPackState
-    /** 已保存到 下载/Resound/录音包/ 下；name 为文件名 */
+    /** 已保存到 下载/Echo/录音包/ 下；name 为文件名 */
     data class Done(val name: String, val bytes: Long, val segments: Int) : RecordingPackState
     data class Failed(val message: String) : RecordingPackState
     data object Cancelled : RecordingPackState

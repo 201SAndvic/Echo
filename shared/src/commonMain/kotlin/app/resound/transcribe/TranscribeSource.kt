@@ -5,8 +5,11 @@ enum class TranscribeSource(val title: String) {
 
     val canRunOffline: Boolean get() = this == Local || this == OfficialCloud
 
+    fun queuedSource() = if (this == Doubao) Local else this
+
+    fun availableSource() = if (this == Doubao || this == OfficialCloud) Local else this
+
     companion object {
-        /** 界面上的排列：官方、本地、豆包、自定义（存储按名字，不依赖枚举顺序） */
-        val displayOrder: List<TranscribeSource> get() = listOf(OfficialCloud, Local, Doubao, Custom)
+        val displayOrder: List<TranscribeSource> get() = listOf(Local, Custom)
     }
 }

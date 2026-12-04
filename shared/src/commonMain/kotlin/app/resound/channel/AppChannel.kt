@@ -11,7 +11,7 @@ enum class AppChannel(
     val selfUpdateEnabled: Boolean,
     val paymentChannels: PaymentChannels,
 ) {
-    DIRECT("direct", true, PaymentChannels(redemptionCode = true, wechat = true, alipay = true)),
+    DIRECT("direct", false, PaymentChannels(redemptionCode = false, wechat = false, alipay = false)),
     STORE("store", false, PaymentChannels(redemptionCode = false, wechat = false, alipay = false));
 
     companion object {

@@ -70,7 +70,7 @@ internal fun supportFailureReason(error: Throwable): String = when (error) {
         OfficialError.RecoveryInvalid -> "恢复码不对"
         OfficialError.RecoveryLimit -> "最近转移太频繁"
         OfficialError.OrderInvalid -> "订单有问题，请重新下单"
-        OfficialError.UpdateRequired -> "请更新涛声"
+        OfficialError.UpdateRequired -> "请更新Echo"
         OfficialError.ClockSkew -> "手机时间不准"
         OfficialError.Network -> LlmError.Network.human
         else -> "官方服务暂时不可用"
@@ -100,7 +100,7 @@ internal fun supportContactText(
     supportId: String?, version: String, device: String, android: String, digest: String, transcribe: String,
     problems: List<SupportProblem>, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(),
 ): String = buildList {
-    add(validSupportId(supportId)?.let { "涛声支持编号 $it" } ?: "涛声 · $NO_OFFICIAL_SUPPORT")
+    add(validSupportId(supportId)?.let { "Echo支持编号 $it" } ?: "Echo · $NO_OFFICIAL_SUPPORT")
     add("版本 $version · $device · Android $android")
     add("整理：$digest · 转写：$transcribe")
     val cutoff = now.minusSeconds(7 * 24 * 60 * 60).toEpochMilli()

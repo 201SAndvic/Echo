@@ -4,7 +4,7 @@ import app.resound.devices.*
 
 /** 给审核者看的完整要点；不联网、不访问设备，也不执行命令。 */
 fun describeCard(card: DeviceCard): String = buildString {
-    appendLine("${card.name}（${card.id}），卡版本 ${card.version}，最低涛声 ${card.minApp}，${if (card.status == CardStatus.Trial) "试用" else "已验证"}，蓝牙。")
+    appendLine("${card.name}（${card.id}），卡版本 ${card.version}，最低Echo ${card.minApp}，${if (card.status == CardStatus.Trial) "试用" else "已验证"}，蓝牙。")
     appendLine("识别规则（满足任一条）：")
     if (card.match.namePrefix.isNotEmpty()) appendLine("  广播名前缀：${card.match.namePrefix.joinToString()}")
     if (card.match.serviceUuid.isNotEmpty()) appendLine("  广播服务：${card.match.serviceUuid.joinToString()}")

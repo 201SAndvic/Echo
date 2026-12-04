@@ -22,7 +22,7 @@ internal object DriverCatalog {
             val first = ByteArray(160); source.readFully(first); source.seek(0)
             val channels = if (first[0].toInt() and 4 != 0) 2 else 1
             val head = "OpusHead".encodeToByteArray() + byteArrayOf(1,channels.toByte(),0,0,0x80.toByte(),0xbb.toByte(),0,0,0,0,0)
-            val vendor = "TaoSheng D3200".encodeToByteArray()
+            val vendor = "Echo D3200".encodeToByteArray()
             fun le(n: Int) = ByteArray(4) { (n ushr (8*it)).toByte() }
             val tags = "OpusTags".encodeToByteArray() + le(vendor.size) + vendor + le(0)
             val serial = 0x44333230; var sequence = 0; var granule = 0L

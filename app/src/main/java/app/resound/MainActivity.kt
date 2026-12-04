@@ -214,8 +214,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                         // 余额已并入服务商卡片；没有服务商列表时仍用单独的余额卡
                                         if (!AppGraph.isLlmProvidersReady && AppGraph.isLlmBalanceReady) (digestSettings as? app.resound.digest.AndroidDigestSettings)?.let { app.resound.ui.settings.BalanceCard(AppGraph.llmBalance, it) }
-                                        if (AppGraph.isUsageReady) app.resound.ui.settings.LlmUsageCard(AppGraph.usage,
-                                            officialActive = digestSettings.presetId.collectAsStateWithLifecycle().value == app.resound.digest.OfficialLlmProvider.ID)
+                                        if (AppGraph.isUsageReady) app.resound.ui.settings.LlmUsageCard(AppGraph.usage)
                                     }
                                     // 底部要给底栏留空，否则内容长了最后几行被挡住
                                     SettingsPage.Voiceprint -> LocalVoiceprint.current?.let { Box(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom + 24.dp)) { VoiceprintCard(it) } }
@@ -231,9 +230,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                     SettingsPage.Night -> if (AppGraph.isNightReady) app.resound.ui.night.NightSettingsPage(bottom)
                                     SettingsPage.Push -> if (AppGraph.isPushReady) app.resound.ui.settings.PushPage(AppGraph.push, bottom)
-                                    SettingsPage.Credits -> { val svc = AppGraph.official; val st = AppGraph.officialSettings
-                                        if (svc != null && st != null) app.resound.ui.official.CreditsPage(svc, st, AppGraph.paymentLaunchers, AppGraph.channelPayments, bottom,
-                                            onOpenTranscript = { app.resound.ui.ShellNav.openSettings(SettingsPage.Transcript) }) }
                                     SettingsPage.Review -> if (AppGraph.isReviewReady) ReviewSettingsPage(AppGraph.review, bottom)
                                     SettingsPage.Backup -> if (AppGraph.isBackupReady) BackupPage(AppGraph.backup, bottom)
                                         else ComingSoon("坚果云备份", "每晚充电且连 WiFi 时，自动把数据备份到你的坚果云")

@@ -25,16 +25,15 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+enum class LocalModel(val title: String) {
+    SenseVoice("SenseVoice Small INT8"), XAsr("X-ASR 中英标点版")
+}
+
+data class ModelFile(val name: String, val bytes: Long, val sha256: String)
+
 data class ModelSpec(val id: String, val url: String, val archiveBytes: Long, val archiveHash: String,
     val modelName: String, val modelBytes: Long, val modelHash: String, val needsTokens: Boolean = true,
-    val fallbackUrls: List<String> = emptyList())
-// 镜像保留上游原始压缩包；固定提交，跨源续传后仍校验完整 SHA-256。
-private const val MODEL_MIRROR = "https://modelscope.cn/models/OpenRecode/TaoSheng-models/resolve/8c9fb74a04920e12bf1d43f49649a841469ad5ef"
-private fun ModelSpec.withDomesticMirror(mirror: String = MODEL_MIRROR) = copy(
-    url = "$mirror/${url.substringAfterLast('/')}", fallbackUrls = listOf(url))
-// 卡 221 新增的各芯片 NPU 模型在镜像的后一个提交里；原有三个模型仍指向上面的固定提交，已下载的不用重下。
-private const val NPU_MIRROR = "https://modelscope.cn/models/OpenRecode/TaoSheng-models/resolve/c4a9a6b086d0d9b93d551244b03577dccdcef15f"
-
+    val fallbackUrls: List<String> = emptyList(), val extraFiles: List<ModelFile> = emptyList())
 /**
  * 骁龙芯片 → NPU 模型。全部取自 sherpa-onnx asr-models-qnn-binary 同一批预编译（2025-12-09），
  * 与 App 打包的 1.13.8 QNN 运行库配套；htp 是该芯片的 NPU 代际，APK 里要带对应的 Stub/Skel。
@@ -42,10 +41,9 @@ private const val NPU_MIRROR = "https://modelscope.cn/models/OpenRecode/TaoSheng
 internal data class NpuModel(val soc: String, val htp: String, val archiveBytes: Long, val archiveHash: String,
     val modelBytes: Long, val modelHash: String) {
     fun spec(): ModelSpec {
-        val upstream = ModelSpec("sense-${soc.lowercase()}-v1",
+        return ModelSpec("sense-${soc.lowercase()}-v1",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models-qnn-binary/sherpa-onnx-qnn-$soc-binary-30-seconds-sense-voice-zh-en-ja-ko-yue-2024-07-17-int8.tar.bz2",
             archiveBytes, archiveHash, "model.bin", modelBytes, modelHash)
-        return if (soc == "SM8650") upstream.withDomesticMirror() else upstream.withDomesticMirror(NPU_MIRROR)
     }
 }
 
@@ -70,19 +68,31 @@ internal object NpuModels {
 }
 
 object LocalModels {
+    const val xDecoder = "decoder-epoch-99-avg-1.onnx"
+    const val xJoiner = "joiner-epoch-99-avg-1.int8.onnx"
+    val xAsr = ModelSpec("x-asr-zh-en-punct-20260603",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2",
+        136396739, "5d02c36d7b44e886b7c8f0d8e051f8713acab96c264bb6ef9e718be39a6a2224",
+        "encoder-epoch-99-avg-1.int8.onnx", 161015713, "7f6aa62056efd8af9da13e0faa81cd3f284d2fb2e3b63de56fd2dfd3450910dc",
+        extraFiles = listOf(
+            ModelFile(xDecoder, 11309084, "72f47405d3c1033bebccbef82f90071e7b4ba3e71b9c986f2b74244b25723aed"),
+            ModelFile(xJoiner, 2581422, "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3"),
+            ModelFile("tokens.txt", 58806, "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c"),
+        ))
+    const val releaseSource = "GitHub · k2-fsa/sherpa-onnx"
     val cpu = ModelSpec("sense-cpu-v1", "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",163002883,
-        "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e", "model.int8.onnx",239233841,"c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51").withDomesticMirror()
+        "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e", "model.int8.onnx",239233841,"c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51")
     /** 本机芯片对应的 NPU 模型；芯片不在表里时给 SM8650 的（只作占位，npuSupported() 为假时不会下载或使用） */
     val npu: ModelSpec by lazy { (NpuModels.forSoc(soc()) ?: NpuModels.forSoc("SM8650")!!).spec() }
     /** 系统报的芯片型号；安卓 12 以前拿不到，返回空 */
     fun soc(): String = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL.orEmpty() else ""
     val speakers = ModelSpec("speakers-v2", "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2", 6958444,
         "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488", "model.onnx", 5992913,
-        "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079", false).withDomesticMirror()
+        "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079", false)
     fun speakersEnabled(context: Context) = ready(context, speakers) && context.getSharedPreferences("local-asr",0).getBoolean("speakers-enabled", true)
     /** retry=true：不管原来的下载卡在哪（排队、龟速、早已无响应），都换一个新任务从断点接着下 */
     fun enqueueSpeakers(context: Context, retry: Boolean = false) =
-        enqueueDownload(context, SPEAKERS_WORK, workDataOf("speakers" to true), retry)
+        enqueueDownload(context, SPEAKERS_WORK, workDataOf("speakers" to true, "manual" to true), retry)
     private fun enqueueDownload(context: Context, name: String, data: Data, retry: Boolean) {
         WorkManager.getInstance(context).enqueueUniqueWork(name, if (retry) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<ModelDownloadWork>().setInputData(data)
@@ -90,11 +100,15 @@ object LocalModels {
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
     }
     const val SPEAKERS_WORK = "speaker-model"
-    fun workName(backend: LocalBackend) = "local-model-${backend.name}"
+    fun downloadKey(backend: LocalBackend, model: LocalModel) = if (model == LocalModel.XAsr) model.name else backend.name
+    fun workName(backend: LocalBackend, model: LocalModel = LocalModel.SenseVoice) = "local-model-${downloadKey(backend, model)}"
     /** 下载任务的真实状态（RUNNING/ENQUEUED 才算在下载）；界面不能只看上次写下的进度文字，进程被杀后那段文字会一直停着 */
     fun downloadActive(context: Context, name: String) = WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(name)
         .map { infos -> infos.firstOrNull { !it.state.isFinished }?.state }
-    fun spec(backend: LocalBackend) = if (backend == LocalBackend.Npu) npu else cpu
+    fun spec(backend: LocalBackend, model: LocalModel = LocalModel.SenseVoice) = when (model) {
+        LocalModel.XAsr -> { require(backend == LocalBackend.Cpu); xAsr }
+        LocalModel.SenseVoice -> if (backend == LocalBackend.Npu) npu else cpu
+    }
     fun directory(context: Context, spec: ModelSpec) = File(context.noBackupFilesDir, "asr-models/${spec.id}")
     /** NPU 检查结果的有效范围：App 版本或 NPU 模型文件变了就要重查 */
     fun npuCheckKey(context: Context): String {
@@ -121,24 +135,28 @@ object LocalModels {
         file.inputStream().buffered().use { input -> val b = ByteArray(128 * 1024); while (true) { val n=input.read(b);if(n<0)break;digest.update(b,0,n) } }
         digest.digest().joinToString("") { "%02x".format(it) }
     }
-    fun enqueue(context: Context, backend: LocalBackend, retry: Boolean = false) {
+    fun enqueue(context: Context, backend: LocalBackend, retry: Boolean = false, model: LocalModel = LocalModel.SenseVoice) {
+        if (model == LocalModel.XAsr && backend != LocalBackend.Cpu) return
         if (backend == LocalBackend.Npu && !npuSupported()) return
-        enqueueDownload(context, workName(backend), workDataOf("backend" to backend.name), retry)
+        enqueueDownload(context, workName(backend, model), workDataOf("backend" to backend.name, "model" to model.name, "manual" to true), retry)
     }
 }
 
 class ModelDownloadWork(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     private val prefs = context.getSharedPreferences("local-asr", Context.MODE_PRIVATE)
     private lateinit var backend: LocalBackend
+    private val model = LocalModel.valueOf(inputData.getString("model") ?: LocalModel.SenseVoice.name)
     private var speakers = false
-    private fun status(text: String) { prefs.edit().putString("download-${if (speakers) "Speakers" else backend.name}",text).apply() }
+    private fun status(text: String) { prefs.edit().putString("download-${if (speakers) "Speakers" else LocalModels.downloadKey(backend, model)}",text).apply() }
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        // 旧版在授权时排队的任务没有用户主动下载标记。保留断点，等用户点击下载。
+        if (!inputData.getBoolean("manual", false)) return@withContext Result.success()
         speakers = inputData.getBoolean("speakers", false)
         backend = if (speakers) LocalBackend.Cpu else runCatching { LocalBackend.valueOf(inputData.getString("backend") ?: "") }.onFailure {
             FailureNotes.record("transcribe/local/LocalModels.kt:88", it)
         }.getOrElse { return@withContext Result.failure() }
         if (backend == LocalBackend.Npu && !LocalModels.npuSupported()) { status("您的手机暂不支持 NPU 识别，请下载 CPU 模型");return@withContext Result.failure() }
-        val spec=if(speakers) LocalModels.speakers else LocalModels.spec(backend);val dir=LocalModels.directory(applicationContext,spec)
+        val spec=if(speakers) LocalModels.speakers else LocalModels.spec(backend, model);val dir=LocalModels.directory(applicationContext,spec)
         if(LocalModels.ready(applicationContext,spec)){status("已下载并校验");return@withContext Result.success()}
         val archive=File(applicationContext.noBackupFilesDir,"${spec.id}.part")
         val staging=File(dir.parentFile,"${spec.id}.staging")
@@ -148,7 +166,7 @@ class ModelDownloadWork(context: Context, params: WorkerParameters) : CoroutineW
         try {
             setForeground(getForegroundInfo())
             if(applicationContext.noBackupFilesDir.usableSpace < (if(speakers) 30_000_000L else 650_000_000L)) {status("空间不足，请预留至少 650 MB");return@withContext Result.failure()}
-            status("连接国内模型源…")
+            status("连接 ${LocalModels.releaseSource}…")
             try { downloadModelFile(spec,archive,::status) }
             catch(e: java.io.IOException) {
                 // 断网、龟速：保留已下载的部分，自动再试几次；用尽后等用户点“重试”
@@ -162,14 +180,19 @@ class ModelDownloadWork(context: Context, params: WorkerParameters) : CoroutineW
                     kotlin.coroutines.coroutineContext.ensureActive()
                     val entry=tar.nextTarEntry ?: break
                     val name=entry.name.substringAfterLast('/')
-                    if(!entry.isFile || name !in setOf(spec.modelName,"tokens.txt","LICENSE"))continue
-                    val max=if(name==spec.modelName)spec.modelBytes else 1_000_000L
+                    if (!entry.isFile) continue
+                    val max = when (name) {
+                        spec.modelName -> spec.modelBytes
+                        "tokens.txt", "LICENSE" -> 1_000_000L
+                        else -> spec.extraFiles.find { it.name == name }?.bytes ?: continue
+                    }
                     check(entry.size in 1..max)
                     File(staging,name).outputStream().use { tar.copyTo(it) }
                 }
             }
             check(File(staging,spec.modelName).length()==spec.modelBytes && LocalModels.hash(File(staging,spec.modelName))==spec.modelHash)
             if(spec.needsTokens)check(File(staging,"tokens.txt").length() in 1..1_000_000)
+            check(ModelVerification.verifyExtras(staging, spec))
             ModelVerification.record(staging,spec)
             dir.parentFile?.mkdirs();dir.deleteRecursively();check(staging.renameTo(dir))
             archive.delete();status("已下载并校验")
@@ -186,9 +209,9 @@ class ModelDownloadWork(context: Context, params: WorkerParameters) : CoroutineW
     }
     override suspend fun getForegroundInfo(): ForegroundInfo {
         applicationContext.getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("local-model","本地模型下载",NotificationManager.IMPORTANCE_LOW))
-        return ForegroundInfo(3010+if(speakers)2 else if(::backend.isInitialized && backend==LocalBackend.Npu)1 else 0,
+        return ForegroundInfo(3010+if(speakers)2 else if(model == LocalModel.XAsr)3 else if(::backend.isInitialized && backend==LocalBackend.Npu)1 else 0,
             NotificationCompat.Builder(applicationContext,"local-model").setSmallIcon(R.drawable.ic_notify).setContentTitle(if(
-                speakers) "正在下载说话人分段模型" else "正在下载 SenseVoice 本地模型").setOngoing(true).build(),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                speakers) "正在下载说话人分段模型" else "正在下载 ${model.title}").setOngoing(true).build(),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
 }
 

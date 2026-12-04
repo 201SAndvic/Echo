@@ -9,7 +9,8 @@
         <item name="android:windowNoTitle">true</item>
     </style>
     <style name="Theme.Resound" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:colorAccent">@color/echo_accent</item>
+        <item name="android:windowBackground">@color/echo_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>

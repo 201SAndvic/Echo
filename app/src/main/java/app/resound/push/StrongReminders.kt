@@ -92,7 +92,7 @@ internal object StrongReminders {
                 .putExtra(EXTRA_ID, id).putExtra(EXTRA_TEXT, text),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(context, LocalNotifier.TODO_CHANNEL)
-            .setSmallIcon(R.drawable.ic_notify).setColor(0xFFE8582A.toInt())
+            .setSmallIcon(R.drawable.ic_notify).setColor(context.getColor(R.color.echo_accent))
             .setContentTitle(if (repeat == 0) "到点了" else "到点了 · 第 ${repeat + 1} 次提醒")
             .setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -179,7 +179,7 @@ internal object StrongReminders {
                     else ring(context, id, body, intent.getIntExtra(EXTRA_REPEAT, 0))
                 } catch (caught: Exception) {
                     FailureNotes.record("push/StrongReminders.kt:172", caught)
-                    /* 再响失败只是少响一次，不能让涛声崩掉 */
+                    /* 再响失败只是少响一次，不能让Echo崩掉 */
                 } finally { finished() }
             }
             else -> finished()

@@ -29,7 +29,7 @@ class S3Client114Test {
         assertEquals("f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41", result.header("Authorization")!!.substringAfter("Signature="))
     }
     @Test fun pathsEncodeEachSegmentAndVirtualHostIncludesBucket() {
-        assertEquals("/test-bucket/%E5%89%8D%E7%BC%80%20%2B/Resound-Memory/a%20%2B%25.txt", s3.url("Resound-Memory/a +%.txt").encodedPath)
+        assertEquals("/test-bucket/%E5%89%8D%E7%BC%80%20%2B/Echo-Memory/a%20%2B%25.txt", s3.url("Echo-Memory/a +%.txt").encodedPath)
         val host = S3Client(S3Settings("aws", "https://s3.us-east-1.amazonaws.com", "us-east-1", "examplebucket", "", false), "a", "b")
         assertEquals("https://examplebucket.s3.us-east-1.amazonaws.com/a%2Bb", host.url("a+b").toString())
     }

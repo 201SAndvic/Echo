@@ -1,6 +1,5 @@
 package app.resound
 
-import app.resound.official.installOfficialModule
 import app.resound.data.open
 
 
@@ -48,7 +47,6 @@ import kotlinx.coroutines.flow.*
 class ResoundApp : Application() {
     private lateinit var watchdogPreferences: android.content.SharedPreferences.OnSharedPreferenceChangeListener
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    internal lateinit var officialStrategies: app.resound.official.strategy.AndroidStrategies
     internal val pipelineDiagnostics by lazy { app.resound.transcribe.PipelineDiagnostics(this) }
     internal val pipelineScheduler by lazy { app.resound.transcribe.PipelineScheduler(this) }
     val inputs by lazy { app.resound.audio.AndroidInputDevices(this) }
@@ -107,7 +105,6 @@ class ResoundApp : Application() {
         crashes.installHandler()
         appDisplayName = appName
         if (getProcessName().endsWith(":local_asr")) return
-        installOfficialModule()
         registerActivityLifecycleCallbacks(BackgroundTranscribeDiagnostics)
         app.resound.backup.BackupRestore.applyPending(this)
         val searchHistoryPrefs = getSharedPreferences("search-history", MODE_PRIVATE)
@@ -159,8 +156,6 @@ class ResoundApp : Application() {
         AppGraph.quietSchedule = quietSchedule
         AppGraph.voiceInput = AndroidVoiceInputCapture(this, database, scope)
         val settings = AndroidTranscribeSettings(this)
-        val cloudAsrEnabled = checkNotNull(AppGraph.officialSettings).cloudAsrEnabled
-        settings.cloudAsrEnabled = { cloudAsrEnabled.value }
         val queuedOfficialAsr = speechDao.observeQueuedSource(TranscribeSource.OfficialCloud.name)
             .stateIn(scope, SharingStarted.Eagerly, false)
         settings.hasQueuedOfficialAsr = { queuedOfficialAsr.value }
@@ -239,13 +234,10 @@ class ResoundApp : Application() {
             } == true
         }
         val sourceNetwork: (TranscribeSource) -> Boolean = { it.canRunOffline || uploadNetwork() }
-        val asrProvider = ConfiguredAsrProvider(this, settings, checkNotNull(AppGraph.officialCloudAsr), uploadNetwork, hotwords::merged)
-        val fallbackEnabled = settings.doubaoFallback
+        val asrProvider = ConfiguredAsrProvider(this, settings, hotwords = hotwords::merged)
         transcribeRunner = TranscribeRunner(speechDao, asrProvider,
             settings::credential, transcripts::updateState,
             sourceReady = settings::ready, sourceKey = settings::credential, sourceNetwork = sourceNetwork, recordSpeed = asrChooser::record,
-            doubaoFallback = { fallbackEnabled.value },
-            customFallbackCredential = settings::customFallbackCredential,
             localFallbackReady = { settings.ready(TranscribeSource.Local) },
             onLocalFallback = { source, reason -> app.resound.transcribe.LocalFallbackNotice.record(source, reason) },
             recordTiming = { PipelineTimes.recordSegment(this, it) },
@@ -274,8 +266,7 @@ class ResoundApp : Application() {
         }
         settings.onChanged = { scheduler.settingsChanged(scope) }
         scope.launch {
-            combine(cloudAsrEnabled, queuedOfficialAsr) { enabled, queued -> enabled || queued }
-                .distinctUntilChanged().drop(1).collect { scheduler.settingsChanged(scope) }
+            queuedOfficialAsr.drop(1).collect { scheduler.settingsChanged(scope) }
         }
         val serviceHeaders = app.resound.digest.ServiceHeaders(this)
         val jsonStreamSupport = app.resound.digest.AndroidJsonStreamSupport(this)
@@ -421,11 +412,7 @@ class ResoundApp : Application() {
             kotlinx.coroutines.flow.combine(settings.source, settings.modelRevision) { source, _ ->
                 source == TranscribeSource.Local && !app.resound.transcribe.local.LocalModels.speakersEnabled(this)
             }, transcripts.clock, scope)
-        val updater = if (AppGraph.channel.selfUpdateEnabled) {
-            app.resound.update.createUpdater(this, backupRepository)
-        } else {
-            app.resound.update.DisabledAppUpdater(BuildConfig.VERSION_NAME)
-        }
+        val updater = app.resound.update.DisabledAppUpdater(BuildConfig.VERSION_NAME)
         AppGraph.updater = updater
         AppGraph.problemReports = app.resound.diagnostics.LocalProblemReports(this, crashes, AppGraph.stats, updater,
             database.memory(), digestSettings.failover, supportId = { AppGraph.officialSupportId?.value })
@@ -435,17 +422,9 @@ class ResoundApp : Application() {
         AppGraph.devices = cards
         AppGraph.deviceScanError = cards.lastError
         inputs.attachCards(cards, AppGraph.deviceCards, scope)
-        app.resound.devices.DeviceCardsWork.schedule(this)
-        app.resound.notice.NoticeWork.schedule(this)
         pipelineScheduler
-        if (updater is app.resound.update.UpdateEngine) {
-            app.resound.update.UpdateWork.schedule(this, updater.autoCheck.value, updater.previewChannel.value)
-            registerActivityLifecycleCallbacks(app.resound.update.UpdateForegroundChecks(updater, scope))
-        } else {
-            // 同包名覆盖安装时，直装版的任务和通知可能还在。
-            app.resound.update.UpdateWork.cancelPending(this)
-            app.resound.update.UpdateNotifications.dismissAll(this)
-        }
+        app.resound.update.UpdateWork.cancelPending(this)
+        app.resound.update.UpdateNotifications.dismissAll(this)
         with(pushChannels) {
             val app = this@ResoundApp
             attachSubscriptions(app, database, backupRepository, scope)

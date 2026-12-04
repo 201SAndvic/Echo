@@ -76,7 +76,7 @@ class DownloadsBackup123Test {
     @Test fun downloadsBackupListsAndRestoresSelectedPointWithSettings() = runBlocking {
         val repo = repository()
         repo.useDownloadsFolder()
-        assertEquals("Download（下载）/TaoSheng", repo.local.value.folder)
+        assertEquals("Download（下载）/Echo", repo.local.value.folder)
         assertEquals(LocalFolderAccess.Ok, repo.local.value.folderAccess)
         assertFalse(repo.local.value.sessionOnly)
         repo.setLocalAuto(true)
@@ -93,7 +93,7 @@ class DownloadsBackup123Test {
         db.testSql.query("SELECT title FROM ask_conversations WHERE id=1").use {
             assertTrue(it.moveToFirst()); assertEquals("before", it.getString(0))
         }
-        assertEquals("Download（下载）/TaoSheng", repository().local.value.folder)
+        assertEquals("Download（下载）/Echo", repository().local.value.folder)
         assertTrue(repository().local.value.auto)
     }
     @Test fun retentionDeletesOnlyOwnedRecognizedFiles() = runBlocking {
@@ -138,8 +138,8 @@ class DownloadsBackup123Test {
     @Test fun defaultBackup223TurnsOnDownloadsForUnconfiguredUsersOnce() {
         val repo = repository()
         assertTrue(repo.local.value.downloads); assertTrue(repo.local.value.auto)
-        assertEquals("Download（下载）/TaoSheng", repo.local.value.folder)
-        assertTrue(store.rootPath.matches(Regex("Download/TaoSheng/\\d{8}-\\d{4}-[a-f0-9]{4}/")))
+        assertEquals("Download（下载）/Echo", repo.local.value.folder)
+        assertTrue(store.rootPath.matches(Regex("Download/Echo/\\d{8}-\\d{4}-[a-f0-9]{4}/")))
         val prefs = context.getSharedPreferences("backup", 0)
         assertTrue(prefs.getBoolean(AndroidBackupRepository.DEFAULT_NOTICE, false))
         // 用户自己关掉后，下次打开不会再被打开
@@ -227,7 +227,7 @@ class DownloadsBackup123Test {
         assertTrue(log.contains("resolve-directory IllegalStateException provider bridge rejected"))
         assertFalse(log.contains(address)); assertFalse(log.contains("short-key")); assertFalse(log.contains("abc123456"))
         assertFalse(log.contains("/storage")); assertTrue(BackupDiagnostics.safeReason(IllegalStateException(message)).length <= 200)
-        assertEquals("这个文件夹在本机用不了，可以改存到“Download（下载）/TaoSheng”", repo.local.value.lastError)
+        assertEquals("这个文件夹在本机用不了，可以改存到“Download（下载）/Echo”", repo.local.value.lastError)
     }
 }
 

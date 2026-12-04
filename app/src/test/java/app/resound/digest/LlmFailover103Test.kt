@@ -42,6 +42,7 @@ class LlmFailover103Test {
         val id = providers.saveNow(null, null, "主", "https://fixture.invalid/v1", "primary", "fixture", "", "")
         primary = providers.credentials(id).first
         failover = LlmFailover(context, providers) { time }
+        failover.setEnabled(true)
     }
     private fun backup(model: String = "backup", template: String? = null): LlmPreset {
         val id = providers.saveNow(null, template, model, "https://fixture.invalid/v1", model, "fixture", "", "")
@@ -63,6 +64,22 @@ class LlmFailover103Test {
         assertTrue(e.rejected)
         assertTrue(e.detail.startsWith("大模型服务认为内容不合规"))
         assertEquals("暂无", failover.coolingDiagnostics())
+    }
+
+    @Test fun reorderedBackupsPersistAndAreTriedInDisplayedOrder() = runBlocking {
+        val oldFirst = backup("old-first")
+        val newFirst = backup("new-first")
+        providers.move(newFirst.id, 0)
+        val restored = AndroidLlmProviders(context, LlmClient(), keys)
+        assertEquals(primary.id, restored.activeId.value)
+        assertEquals(providers.saved.value.map { it.id }, restored.saved.value.map { it.id })
+        val seen = mutableListOf<String>()
+        chat({ preset, _, _, _ ->
+            seen += preset.id
+            if (preset.id != oldFirst.id) throw LlmException(LlmError.Network)
+            reply
+        })
+        assertEquals(listOf(primary.id, newFirst.id, oldFirst.id), seen)
     }
 
     @Test fun serverFailureUsesFirstBackupAndCountsReturnedFailureUsage() = runBlocking {
@@ -114,7 +131,7 @@ class LlmFailover103Test {
             assertSame(error, caught); assertEquals(1, calls)
         }
     }
-    @Test fun onlyThreeAttemptsAndPrimaryErrorSurvivesCooldownOrder() = runBlocking {
+    @Test fun allOrderedBackupsAreTriedOnceAndPrimaryErrorSurvivesCooldownOrder() = runBlocking {
         backup("b"); backup("c"); backup("d")
         repeat(2) {
             val seen = mutableListOf<String>()
@@ -122,7 +139,8 @@ class LlmFailover103Test {
                 seen += p.model
                 throw LlmException(if (p.id == primary.id) LlmError.Auth else LlmError.Server, if (p.id == primary.id) 401 else 503)
             }) }.exceptionOrNull() as LlmException
-            assertEquals(3, seen.size); assertFalse("d" in seen); assertEquals(401, error.status)
+            assertEquals(if (it == 0) listOf("primary", "b", "c", "d") else listOf("b", "c", "d", "primary"), seen)
+            assertEquals(401, error.status)
             assertTrue(error.detail.endsWith("备用模型也没成功"))
             // 下轮只让主模型继续冷却。
             providers.saved.value.filter { it.id != primary.id }.forEach { p -> failover.clear(p.id) }

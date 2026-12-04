@@ -87,7 +87,7 @@ private fun median(xs: List<Int>): Int? = xs.sorted().let { if (it.isEmpty()) nu
 internal fun TrendHero(days: Int, valid: List<NightPoint>, previous: List<NightPoint>) {
     val c = Rs.colors
     val dark = c.background.luminance() < .5f
-    val brush = Brush.linearGradient(if (dark) listOf(Color(0xFF2E2347), Color(0xFF3B2B24)) else listOf(Color(0xFFF1E9FF), Color(0xFFFFEADB)))
+    val brush = Brush.linearGradient(if (dark) listOf(Color(0xFF2E2347), Color(0xFF243047)) else listOf(Color(0xFFF1E9FF), Color(0xFFE0EBFA)))
     val avg = valid.mapNotNull { it.sleepMillis }.average().toLong()
     val prevAvg = previous.mapNotNull { it.sleepMillis }.takeIf { it.size >= 3 }?.average()?.toLong()
     val onsets = valid.mapNotNull { it.onset }.map(::eveningMinutes)

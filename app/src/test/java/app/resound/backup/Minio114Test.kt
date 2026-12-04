@@ -50,7 +50,7 @@ class Minio114Test {
         volumes.put(objectPath, source); assertEquals(listOf(objectPath), volumes.files("objects").map { it.path })
         volumes.delete(day); assertFalse(volumes.read(day, target))
         s3.uploadDiary(LocalDate.parse("2026-11-09"), "# 日记")
-        assertEquals("# 日记", s3.readText("Resound-Diary/2026-11-09.md")!!.first)
+        assertEquals("# 日记", s3.readText("Echo-Diary/2026-11-09.md")!!.first)
         s3.testWrite()
     }
     @Test fun linkedS3PushPersistsOnlyFlagAndUploadsIntoSeparateFolder() = runBlocking {
@@ -63,7 +63,7 @@ class Minio114Test {
         }, PushTransport(http), {}, stateDirectory = root)
         channels.linkedCredentials = { mapOf("cloudKind" to "S3", "s3" to s3Json(settings).toString(), "url" to settings.endpoint,
             "account" to "resound-test", "password" to "resound-test-only-secret") }
-        val id = channels.saveWithSubscription(null, PushKind.MarkdownFolder, "S3 记忆", mapOf("folder" to "Resound-Memory"),
+        val id = channels.saveWithSubscription(null, PushKind.MarkdownFolder, "S3 记忆", mapOf("folder" to "Echo-Memory"),
             PushSubscription(), PushFormat.Markdown, true).getOrThrow()
         assertTrue(channels.channels.value.single().useLinkedNutstore)
         val stored = prefs.getString("channels", "")!!
@@ -72,10 +72,10 @@ class Minio114Test {
         val state = PushSyncState(File(root, "folder-state"))
         val batch = PushTransport(http).syncFolder(values, state, mapOf("README.md" to "# 测试文档"), false, 0)
         assertEquals(1, batch.updated)
-        assertEquals("# 测试文档", s3.readText("Resound-Memory/README.md")!!.first)
+        assertEquals("# 测试文档", s3.readText("Echo-Memory/README.md")!!.first)
         assertTrue(s3.objects("Resound-Backup/").isEmpty())
         assertNotEquals(folderIdentity(values), folderIdentity(values + ("s3" to s3Json(settings.copy(prefix = "elsewhere/")).toString())))
         val next = PushTransport(http).syncFolder(values, state, emptyMap(), false, 1)
-        assertEquals(1, next.deleted); assertNull(s3.readText("Resound-Memory/README.md"))
+        assertEquals(1, next.deleted); assertNull(s3.readText("Echo-Memory/README.md"))
     }
 }

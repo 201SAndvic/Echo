@@ -72,7 +72,7 @@ class TranscribeRunner(
             if (!ready() && dao.candidates(now()).none { it.asrSource != null }) { updateState(started, "转写未就绪，请配置服务或下载本地模型"); return false }
             updateState(started, null)
             val candidates = dao.candidates(now())
-            fun sourceOf(segment: SegmentEntity) = segment.asrSource?.let(TranscribeSource::valueOf) ?: queueSource
+            fun sourceOf(segment: SegmentEntity) = segment.asrSource?.let(TranscribeSource::valueOf)?.queuedSource() ?: queueSource
             val hasOfficial = candidates.any { sourceOf(it) == TranscribeSource.OfficialCloud }
             var done = 0
             val progress = Mutex()

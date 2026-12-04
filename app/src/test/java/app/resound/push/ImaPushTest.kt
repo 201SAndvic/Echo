@@ -31,7 +31,7 @@ class ImaPushTest {
     private val zone = ZoneId.of("Asia/Shanghai")
     private val date = LocalDate.of(2026, 10, 24)
     private val at = date.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
-    private val ima = mapOf("clientId" to "fake-client-id", "apiKey" to "fake-api-key", "folder" to "涛声")
+    private val ima = mapOf("clientId" to "fake-client-id", "apiKey" to "fake-api-key", "folder" to "Echo")
     private val message = PushMessage("每日记忆文档 · $date", "$date 的记忆文档", PushTopic.DailyMemory, null, at)
     private fun daily(markdown: String = "# 每日记忆文档 · $date\n\n正文", append: String? = null, noteId: String? = null): PushMessage {
         val memory = JSONObject().put("type", "daily_memory").put("date", "$date").put("markdown", markdown)
@@ -91,7 +91,7 @@ class ImaPushTest {
             assertEquals("import_doc", create.first)
             assertEquals(1, create.second.getInt("content_format"))
             assertEquals("# 测试推送\n\n## 内容\n**重点**", create.second.getString("content"))
-            assertEquals("涛声", create.second.getString("folder_name"))
+            assertEquals("Echo", create.second.getString("folder_name"))
             val request = f.originals.single()
             assertEquals("https://ima.qq.com/openapi/note/v1/import_doc", request.url.toString())
             assertEquals("POST", request.method)

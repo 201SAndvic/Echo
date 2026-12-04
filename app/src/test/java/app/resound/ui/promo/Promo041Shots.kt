@@ -179,7 +179,7 @@ class Promo041Shots {
                 Text("存到哪里", style = RsType.caption, color = c.textSecondary)
                 Text("用数据备份里的 坚果云（me@example.com），不用再填账号密码", style = RsType.caption, color = c.textSecondary)
                 Text("文件夹", style = RsType.caption, color = c.textSecondary)
-                SheetInput("Resound-Memory", "") {}
+                SheetInput("Echo-Memory", "") {}
                 Text("上次同步：今天 21:30 · 已同步 186 个文件", style = RsType.caption, color = c.good)
                 ActionButton("现在推一次", ActionKind.Secondary) {}
                 ActionButton("复制给智能体", ActionKind.Primary) {}

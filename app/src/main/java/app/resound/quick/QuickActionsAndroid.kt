@@ -84,7 +84,7 @@ internal fun attachQuickActionsAndroid(context: Context, scope: CoroutineScope, 
     }
 }
 
-/** 每个快捷功能一个图标：浅橙圆底 + 橙色图形 */
+/** 每个快捷功能一个图标：随系统主题着色的圆底图形 */
 private fun shortcutIcon(action: QuickAction): Int = when (action) {
     QuickAction.AddTodo -> R.drawable.ic_qa_todo
     QuickAction.StartTopic -> R.drawable.ic_qa_topic

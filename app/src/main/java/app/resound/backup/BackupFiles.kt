@@ -104,7 +104,7 @@ internal class LocalBackupFiles(
             step("list-directory") { check(directory.listFiles().any { it.uri == probe.uri }) { "Probe missing from directory listing" } }
         } finally { probe.delete() }
         selected[uri] = durable
-        directory.name ?: "Resound"
+        directory.name ?: "Echo"
     }
     private fun resolve(uri: Uri): BackupTreeDocument = step("resolve-directory") {
         val file = resolveTree(uri)?.let { BackupTreeDocument(context, it) }
@@ -250,7 +250,7 @@ internal class LocalBackupFiles(
                 else if (e is BackupFailure && e.human == UNSUPPORTED) e else BackupFailure(INACCESSIBLE)
         }
     companion object {
-        const val INACCESSIBLE = "这个文件夹在本机用不了，可以改存到“Download（下载）/TaoSheng”"
+        const val INACCESSIBLE = "这个文件夹在本机用不了，可以改存到“Download（下载）/Echo”"
         const val REAUTHORIZE = "备份文件夹的授权已失效，请重新授权"
         const val UNSUPPORTED = "这个位置不能写入，请在 Download 里新建一个文件夹再选"
     }

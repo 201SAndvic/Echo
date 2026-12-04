@@ -7,19 +7,9 @@ import java.security.MessageDigest
 
 /** 所有发布地址只在此处维护；正式和预览文件独立回退。 */
 internal object UpdateSources {
-    const val MODELSCOPE = "https://modelscope.cn/models/OpenRecode/TaoSheng-releases/resolve/master/"
-    const val GITHUB_LATEST = "https://github.com/0xCoach/TaoSheng/releases/latest/download/update.json"
-    const val GITHUB_RELEASE = "https://github.com/0xCoach/TaoSheng/releases/download/"
-    const val MODELSCOPE_PREVIEW = MODELSCOPE + "preview/"
-    const val GITHUB_PREVIEW = GITHUB_RELEASE + "preview-channel/update-preview.json"
-    val preview = listOf(
-        UpdateSource("modelscope-preview", MODELSCOPE_PREVIEW + "update-preview.json") { _, file -> MODELSCOPE_PREVIEW + file },
-        UpdateSource("github-preview", GITHUB_PREVIEW) { version, file -> "${GITHUB_RELEASE}v$version/$file" },
-    )
-    val official = listOf(
-        UpdateSource("modelscope", MODELSCOPE + "update.json") { _, file -> MODELSCOPE + file },
-        UpdateSource("github", GITHUB_LATEST) { version, file -> "${GITHUB_RELEASE}v$version/$file" },
-    )
+    val official = emptyList<UpdateSource>()
+    val preview = emptyList<UpdateSource>()
+
 }
 
 internal data class UpdateSource(val name: String, val manifestUrl: String, val artifactUrl: (String, String) -> String)

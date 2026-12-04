@@ -205,7 +205,7 @@ internal class AndroidRedoService(
             val j = json.getJSONObject(i)
             fun ids(key: String) = j.getJSONArray(key).let { a -> (0 until a.length()).map { a.getLong(it) } }
             val request = RedoRequest(ids("events"), ids("segments"), RedoScope.valueOf(j.getString("scope")),
-                j.optString("asr").takeIf { it.isNotEmpty() }?.let(TranscribeSource::valueOf), j.optString("llm").takeIf { it.isNotEmpty() })
+                j.optString("asr").takeIf { it.isNotEmpty() }?.let(TranscribeSource::valueOf)?.queuedSource(), j.optString("llm").takeIf { it.isNotEmpty() })
             val state = when (j.getString("state")) {
                 "done" -> RedoJobState.Done(j.getString("message"), j.optBoolean("undo"))
                 "failed" -> RedoJobState.Failed(j.getString("message"))

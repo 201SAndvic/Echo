@@ -18,7 +18,7 @@ interface DiaryRepository {
     /** 写成缓存里的 .md 文件并返回可分享的地址（FileProvider），供系统分享面板使用 */
     suspend fun exportFile(from: LocalDate, to: LocalDate, includeLines: Boolean): Uri
 
-    /** 每晚备份时，顺带把日记上传到坚果云“Resound-Diary/日期.md”（默认关） */
+    /** 每晚备份时，顺带把日记上传到坚果云“Echo-Diary/日期.md”（默认关） */
     val cloudSync: StateFlow<Boolean>
 
     fun setCloudSync(enabled: Boolean)

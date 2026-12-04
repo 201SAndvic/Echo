@@ -98,7 +98,7 @@ internal class AndroidRecordingPacker(
             check(rows.isNotEmpty()) { "所选时间没有可导出的原声" }
             val resolver = context.contentResolver
             val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            val relative = "Download/Resound/录音包/"
+            val relative = "Download/Echo/录音包/"
             var name = RecordingZip.name(range); val base = name.removeSuffix(".zip"); var suffix = 2
             synchronized(this@AndroidRecordingPacker) {
                 if (!running(id)) throw CancellationException()

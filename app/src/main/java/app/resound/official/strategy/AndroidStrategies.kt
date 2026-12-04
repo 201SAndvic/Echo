@@ -115,7 +115,6 @@ internal class AndroidStrategies(
 
 class StrategyWork(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        val strategies = (applicationContext as ResoundApp).officialStrategies
-        return if (strategies.sync(force = true)) Result.success() else Result.retry()
+        return Result.success()
     }
 }

@@ -78,8 +78,8 @@ internal fun exportTitle(events: List<MemoryEvent>, startAt: Long, endAt: Long):
 /** 去掉不能做文件名的字符，压掉多余空格，截到 60 字 */
 internal fun safeName(name: String) = name.replace(Regex("[/\\\\:*?\"<>|\\n\\r\\t]"), " ").replace(Regex(" +"), " ").trim().take(60)
 
-/** 保存到手机的总文件夹：下载/Resound/ */
-private const val EXPORT_DIR = "Resound"
+/** 保存到手机的总文件夹：下载/Echo/ */
+private const val EXPORT_DIR = "Echo"
 
 private fun prefs(context: android.content.Context) = context.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE)
 
@@ -184,7 +184,7 @@ fun ExportSheet(segmentIds: List<Long>, suggestedTitle: String, onDismiss: () ->
                 }
             }
         }
-        Text("录音将离开涛声，请注意他人隐私", style = RsType.caption, color = c.textTertiary,
+        Text("录音将离开Echo，请注意他人隐私", style = RsType.caption, color = c.textTertiary,
             modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }
@@ -353,7 +353,7 @@ internal fun SeekBar(fraction: Float, onDrag: (Float) -> Unit, onDone: (Float) -
 }
 
 /**
- * 保存到“下载/Resound/<名字>/”，每次一个文件夹，里面的文件同名（.m4a/.txt/.srt），播放器能自动认字幕。
+ * 保存到“下载/Echo/<名字>/”，每次一个文件夹，里面的文件同名（.m4a/.txt/.srt），播放器能自动认字幕。
  * 同名文件夹已存在时加“（2）”“（3）”。安卓 10+ 用 MediaStore，不需要存储权限。返回实际的文件夹名。
  */
 private suspend fun saveToDownloads(context: android.content.Context, files: List<java.io.File>, name: String): String =
@@ -439,7 +439,7 @@ internal fun durationWords(ms: Long): String {
     return if (sec >= 60) "${sec / 60} 分 ${sec % 60} 秒" else "$sec 秒"
 }
 
-/** 合成好的结果：试听、保存到 下载/Resound/、分享（选一个文件） */
+/** 合成好的结果：试听、保存到 下载/Echo/、分享（选一个文件） */
 @Composable
 internal fun ExportResult(files: List<java.io.File>, name: String, onUsed: () -> Unit = {}) {
     val c = Rs.colors
@@ -504,7 +504,7 @@ fun ExportJobSheet(jobId: String, onDismiss: () -> Unit) {
     fun close() { ExportUi.seen(jobId); onDismiss() }
     RsSheet(job.title, null, onDismiss = { close() }) {
         JobBody(job, onClose = { close() })
-        Text("录音将离开涛声，请注意他人隐私", style = RsType.caption, color = Rs.colors.textTertiary,
+        Text("录音将离开Echo，请注意他人隐私", style = RsType.caption, color = Rs.colors.textTertiary,
             modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }

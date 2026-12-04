@@ -56,22 +56,22 @@ import kotlinx.coroutines.withContext
 /*
  * 设置首页（11-12 改版）：
  * 顶部“体检”状态卡（一切正常时收成一行，有问题时列出并给“去处理”）+ 搜索；
- * 每行前加彩色小图标，图标按组用相近色系（记录偏暖、整理偏紫蓝、数据绿、通用灰）；
+ * 每行前加彩色小图标，图标按组用相近色系（记录偏蓝、整理偏紫蓝、数据绿、通用灰）；
  * 正常不放点，只有要处理的才亮黄点 / 红点；“通用”里的“高级诊断”收纳不常用的。
  */
 
 /** 各组图标色：同组相近色系，整体沉稳；组与组之间靠色相区分 */
 private object Tints {
-    // 记录：暖色系
-    val capture = Color(0xFFF07B2E); val devices = Color(0xFFF2994A); val transcript = Color(0xFFE0A030)
-    val voiceprint = Color(0xFFE06A50); val env = Color(0xFFD4A017); val location = Color(0xFFC9643A)
-    val screenTime = Color(0xFFB07048); val night = Color(0xFF6E6AD8)
+    // 记录：蓝紫与海蓝
+    val capture = Color(0xFF555CA8); val devices = Color(0xFF5278A8); val transcript = Color(0xFF5476A0)
+    val voiceprint = Color(0xFF7968AA); val env = Color(0xFF477D93); val location = Color(0xFF487E89)
+    val screenTime = Color(0xFF65769C); val night = Color(0xFF6E6AD8)
     // 整理：紫蓝系
-    val model = Color(0xFF7C5CC4); val credits = Color(0xFFE8A317); val skills = Color(0xFF5B5BD6); val push = Color(0xFF3B82C4)
+    val model = Color(0xFF7C5CC4); val credits = Color(0xFF676DA4); val skills = Color(0xFF5B5BD6); val push = Color(0xFF3B82C4)
     // 数据：绿
-    val backup = Color(0xFF34A853)
+    val backup = Color(0xFF357B70)
     // 通用：灰系
-    val look = Color(0xFF8E8E93); val update = Color(0xFF7A8794); val about = Color(0xFF9A8F86); val advanced = Color(0xFF636366)
+    val look = Color(0xFF71778D); val update = Color(0xFF7A8794); val about = Color(0xFF737A91); val advanced = Color(0xFF636366)
 }
 
 @Composable
@@ -93,17 +93,6 @@ internal fun SettingsList(
     var query by rememberSaveable { mutableStateOf("") }
     val report = if (AppGraph.isHealthReady) AppGraph.health.report.collectAsStateWithLifecycle().value else null
     LaunchedEffect(Unit) { if (AppGraph.isHealthReady) AppGraph.health.refresh() }
-    val officialService = AppGraph.official
-    LaunchedEffect(officialService) {
-        val service = officialService ?: return@LaunchedEffect
-        try {
-            if (withContext(Dispatchers.IO) { service.registered }) service.refreshWallet()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // 首页继续显示已有余额，失败详情由额度页处理。
-        }
-    }
 
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     app.resound.ui.ScrollToTopOnReselect(listState)
@@ -147,21 +136,6 @@ internal fun SettingsList(
             }
             return@LazyColumn
         }
-        // ---------- 官方服务：唯一和钱有关的一项，单独一张放最上面，直接显示余额 ----------
-        officialService?.let { svc ->
-            item {
-                val w = svc.wallet.collectAsStateWithLifecycle().value
-                Group {
-                    SRow(SettingsGlyph.Bolt, Tints.credits, SettingsPage.Credits.title,
-                        when {
-                            w == null -> "整理、问问、云端转写，按用量扣点"
-                            w.totalMillicredits <= 0 -> "额度用完了，点这里充值"
-                            else -> "剩余 " + app.resound.ui.official.points(w.totalMillicredits) + " 点"
-                        },
-                        alert = if (w != null && w.totalMillicredits <= 0) c.warning else null) { onOpen(SettingsPage.Credits) }
-                }
-            }
-        }
         // ---------- 体检 ----------
         report?.let { r -> item { HealthCard(r, capture, onOpen) } }
 
@@ -186,7 +160,7 @@ internal fun SettingsList(
                 }
                 Divider()
                 val asr = transcribeSettings as? app.resound.transcribe.AndroidTranscribeSettings
-                val asrSource = asr?.source?.collectAsStateWithLifecycle()?.value?.title ?: "豆包"
+                val asrSource = asr?.source?.collectAsStateWithLifecycle()?.value?.title ?: "本地"
                 val asrRealtime = asr?.realtime?.collectAsStateWithLifecycle()?.value == true
                 val asrInterval = transcribeSettings.intervalMinutes.collectAsStateWithLifecycle().value
                 val queue = if (AppGraph.isTranscribeReady) AppGraph.transcripts.queue.collectAsStateWithLifecycle().value else null
@@ -328,7 +302,7 @@ private fun SearchField(value: String, onChange: (String) -> Unit) {
     BasicTextField(value, onChange, singleLine = true, textStyle = RsType.body.copy(color = c.text), cursorBrush = SolidColor(c.accent),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), modifier = Modifier.fillMaxWidth(),
         decorationBox = { inner ->
-            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(if (c.isDark) c.card else Color(0xFFE9E6E1)).padding(horizontal = 12.dp, vertical = 10.dp),
+            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(if (c.isDark) c.card else c.track).padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 GlyphIcon(SettingsGlyph.Search, c.textTertiary, 16.dp)
                 Spacer(Modifier.width(8.dp))

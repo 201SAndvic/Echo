@@ -63,10 +63,7 @@ internal class UpdateRemote(
 
     /** 参数表复用更新检查的客户端、超时、限长及镜像回退；表和签名必须来自同一源。 */
     fun deviceCards(accept: (SignedCards) -> Boolean,
-        urls: List<String> = listOf(
-            "https://raw.githubusercontent.com/0xCoach/TaoSheng/main/device-cards.json",
-            UpdateSources.MODELSCOPE + "device-cards.json",
-        )) {
+        urls: List<String> = emptyList()) {
         for (url in urls) {
             try {
                 val table = SignedCards(readLimited(url, 256 * 1024), readLimited("$url.sig", RemoteDeviceCards.MAX_SIGNATURE))

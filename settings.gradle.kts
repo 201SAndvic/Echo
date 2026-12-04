@@ -14,7 +14,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "resound"
+rootProject.name = "Echo"
 include(":app")
 include(":devices")
 include(":shared")

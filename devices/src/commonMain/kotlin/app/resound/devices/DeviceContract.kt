@@ -25,7 +25,7 @@ data class DeviceCard(
     val name: String,
     /** 说明卡自己的版本；远程参数表据此判断要不要更新 */
     val version: Int,
-    /** 最低涛声版本，如 "0.2.21"；App 太旧不加载 */
+    /** 最低Echo版本，如 "0.2.21"；App 太旧不加载 */
     val minApp: String,
     val status: CardStatus,
     val transport: Transport,

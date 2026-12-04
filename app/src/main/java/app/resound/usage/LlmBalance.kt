@@ -65,10 +65,12 @@ class LlmBalanceChecker(
     /** 保留旧界面入口，保存到当前服务商。 */
     fun setCustom(url: String, path: String) = providers.setBalance(url, path)
 
-    suspend fun test(url: String, path: String): Result<LlmBalance> = try {
-        val key = providers.credentials().second
-        require(key.isNotBlank() || providers.hasHeaderAuth(providers.activeId.value))
-        Result.success(fetch(BalanceSource(url.trim(), key, path.trim().ifBlank { null }, providers.requestHeaders(providers.credentials().first))))
+    suspend fun test(url: String, path: String, id: String? = providers.activeId.value, draftKey: String? = null,
+                     draftHeaders: List<HeaderEntry>? = null): Result<LlmBalance> = try {
+        val key = draftKey ?: id?.let(providers::readKey).orEmpty()
+        val headers = draftHeaders ?: id?.let(providers::headers).orEmpty()
+        require(key.isNotBlank() || headers.any { it.value.isNotBlank() })
+        Result.success(fetch(BalanceSource(url.trim(), key, path.trim().ifBlank { null }, headers)))
     } catch (e: CancellationException) { throw e }
     catch (caught: Exception) {
         FailureNotes.record("usage/LlmBalance.kt:71", caught)

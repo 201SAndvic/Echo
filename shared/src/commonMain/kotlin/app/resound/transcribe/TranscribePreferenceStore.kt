@@ -20,15 +20,13 @@ class TranscribePreferenceStore(
     private val saveLocalString: (String, String) -> Unit,
     private val clearNpuCheck: () -> Unit,
     private val sourceChanged: () -> Unit, private val refreshReady: () -> Unit,
-    /** 从没存过转写方式时，是否已经填过豆包密钥（老用户一直在用豆包） */
-    hasCloudKey: () -> Boolean = { false },
 ) {
-    // 卡 223：没存过转写方式的默认用本机识别（不用密钥）；填过豆包密钥的老用户仍是豆包。第一次决定后存下
-    private val _source = MutableStateFlow(if (!contains("source")) {
-        (if (hasCloudKey()) TranscribeSource.Doubao else TranscribeSource.Local).also { saveString("source", it.name) }
-    } else runCatching { TranscribeSource.valueOf(readString("source", "Local")!!) }.onFailure {
-        FailureNotes.record("transcribe/TranscribePreferenceStore.kt:25", it)
-    }.getOrDefault(TranscribeSource.Local))
+    private val _source = MutableStateFlow(run {
+        val saved = readString("source", null)
+        val source = TranscribeSource.entries.find { it.name == saved }?.availableSource() ?: TranscribeSource.Local
+        if (saved != source.name) saveString("source", source.name)
+        source
+    })
     val source = _source.asStateFlow()
     private val _backend = MutableStateFlow(runCatching { LocalBackend.valueOf(readString("backend", "Npu")!!) }.onFailure {
         FailureNotes.record("transcribe/TranscribePreferenceStore.kt:27", it)
@@ -51,7 +49,7 @@ class TranscribePreferenceStore(
         else -> null
     }
     fun recordNpuCheck(key: String, ok: Boolean) { saveLocalString("npuCheck", "${if (ok) "pass" else "fail"}:$key") }
-    fun setSource(value: TranscribeSource) { saveString("source", value.name);_source.value=value
+    fun setSource(value: TranscribeSource) { require(value in TranscribeSource.displayOrder); saveString("source", value.name);_source.value=value
         if(!contains("realtime"))_realtime.value=value==TranscribeSource.Local
         sourceChanged();refreshReady();onChanged() }
     fun setBackend(value: LocalBackend) {

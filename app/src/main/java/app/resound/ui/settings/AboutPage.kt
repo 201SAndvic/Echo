@@ -2,24 +2,14 @@ package app.resound.ui.settings
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.content.Intent
-import android.content.Context
-import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import app.resound.AppGraph
-import app.resound.BuildConfig
-import app.resound.diagnostics.LlmDiagnostics
-import app.resound.diagnostics.NO_OFFICIAL_SUPPORT
-import app.resound.diagnostics.digestSupportType
-import app.resound.diagnostics.supportContactText
-import app.resound.diagnostics.transcribeSupportType
-import app.resound.transcribe.AndroidTranscribeSettings
 import app.resound.ui.verify.Pill
 import kotlinx.coroutines.launch
 import android.net.Uri
@@ -47,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -72,17 +63,13 @@ private val HIGHLIGHTS = listOf(
     "💬" to "打字问一句就能找回，答案附原话出处",
     "⌨️" to "语音输入时连同聊天上下文一起记下",
     "🌙" to "每天、每周自动回顾",
-    "☁️" to "每天自动备份到坚果云和本机",
+    "☁️" to "可备份到本机或你配置的云存储",
 )
 
-/** 设置 → 关于 → 关于涛声 */
+/** 设置 → 关于 → 关于Echo */
 @Composable
 fun AboutPage(version: String?, bottom: Dp) {
     val c = Rs.colors
-    val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("ui", Context.MODE_PRIVATE) }
-    var devUnlocked by remember { mutableStateOf(prefs.getBoolean(DEV_UNLOCKED, false)) }
-    var taps by remember { mutableIntStateOf(0) }
     Column(
         Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottom + 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -90,36 +77,26 @@ fun AboutPage(version: String?, bottom: Dp) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.size(76.dp).shadow(12.dp, RoundedCornerShape(20.dp), ambientColor = c.shadow, spotColor = c.shadow)
                 .clip(RoundedCornerShape(20.dp))) {
-                Image(painterResource(R.drawable.ic_launcher_background), null, Modifier.fillMaxSize())
-                Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.fillMaxSize())
+                // 与启动器一致，显示自适应图层中央的 72 dp。
+                val iconLayer = Modifier.fillMaxSize().scale(108f / 72f)
+                Image(painterResource(R.drawable.ic_launcher_background), null, iconLayer)
+                Image(painterResource(R.drawable.ic_launcher_foreground), null, iconLayer)
             }
             Spacer(Modifier.height(14.dp))
-            Text("涛声", style = RsType.title, color = c.text)
+            Text("Echo", style = RsType.title, color = c.text)
             Spacer(Modifier.height(4.dp))
             Text("替你听，替你记，替你想。", style = RsType.subhead, color = c.textSecondary)
             if (version != null) {
                 Spacer(Modifier.height(4.dp))
-                // 连点 7 下打开开发者选项（预览版开关）；普通用户看不到
-                Text("版本 ${displayVersion(version)}", style = RsType.caption, color = c.textTertiary,
-                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(interactionSource = null, indication = null) {
-                        if (devUnlocked) return@clickable
-                        taps++
-                        when {
-                            taps >= 7 -> { devUnlocked = true; prefs.edit().putBoolean(DEV_UNLOCKED, true).apply()
-                                Toast.makeText(context, "已打开开发者选项", Toast.LENGTH_SHORT).show() }
-                            taps >= 4 -> Toast.makeText(context, "再点 ${7 - taps} 下打开开发者选项", Toast.LENGTH_SHORT).show()
-                        }
-                    }.padding(horizontal = 6.dp, vertical = 2.dp))
+                Text("版本 ${displayVersion(version)}", style = RsType.caption, color = c.textTertiary)
             }
         }
 
-        if (devUnlocked && AppGraph.isUpdaterReady && AppGraph.channel.selfUpdateEnabled) PreviewCard()
-
-        AboutCard("涛声是什么") {
+        AboutCard("Echo是什么") {
             Text("一部安卓手机就够：全天收音 → 自动转写 → 认出谁在说 → AI 整理成待办、约定和记忆。",
                 style = RsType.body, color = c.text)
             Spacer(Modifier.height(6.dp))
-            Text("不用买硬件，不用注册账号，数据只在你自己手机里。", style = RsType.body, color = c.textSecondary)
+            Text("手机麦克风即可记录，本机识别可离线使用。", style = RsType.body, color = c.textSecondary)
         }
 
         AboutCard("主要能做什么") {
@@ -133,7 +110,7 @@ fun AboutPage(version: String?, bottom: Dp) {
         }
 
         AboutCard("隐私") {
-            Text("不用注册账号；用自己的密钥时，数据直接发给你选的服务商，不经过我们的服务器；使用官方服务时，涛声服务器不保存转发给服务商的录音和原文。具体处理方式见隐私政策。密钥存在系统安全区；原录音默认保留 3 天后自动删除，可在“语音转写”里改。",
+            Text("本机识别在手机上处理录音。启用云端转写时，音频会发送给你选的转写服务；启用模型整理时，相关文字会发送给模型供应商。密钥由系统密钥库保护。",
                 style = RsType.body, color = c.text)
         }
 
@@ -145,48 +122,12 @@ fun AboutPage(version: String?, bottom: Dp) {
             } else ChangelogCard(version ?: "")
         }
 
-        ProblemFeedbackCard(version ?: BuildConfig.VERSION_NAME)
+        AboutCard("问题记录") { ExportProblemPill() }
 
-        AboutCard("源码公开") {
-            Text("涛声源码公开（FSL-1.1-MIT），每个版本发布两年后自动转为 MIT。代码、更新记录和问题反馈都在项目主页。", style = RsType.body, color = c.textSecondary)
+        AboutCard("原项目与致谢") {
+            Text("Echo 衍生自涛声（TaoSheng）。感谢 0xCoach 和所有贡献者。原项目采用 FSL-1.1-MIT 许可。", style = RsType.body, color = c.textSecondary)
             Spacer(Modifier.height(12.dp))
             HomepageLink()
-        }
-    }
-}
-
-@Composable
-private fun ProblemFeedbackCard(version: String) {
-    val c = Rs.colors
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    val id = AppGraph.officialSupportId?.collectAsStateWithLifecycle()?.value
-    AboutCard("问题反馈") {
-        if (id == null) {
-            Text(NO_OFFICIAL_SUPPORT, style = RsType.body, color = c.textSecondary)
-        } else {
-            Text("支持编号 $id", style = RsType.body, color = c.accent,
-                modifier = Modifier.clickable(onClickLabel = "复制支持编号") {
-                    clipboard.setText(AnnotatedString(id))
-                    Toast.makeText(context, "已复制支持编号", Toast.LENGTH_SHORT).show()
-                }.padding(vertical = 8.dp))
-        }
-        Spacer(Modifier.height(6.dp))
-        Text("一般问题点「联系客服」，闪退或复杂问题再导出问题记录。", style = RsType.body, color = c.textSecondary)
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Pill("联系客服", filled = true) {
-                val digest = digestSupportType(if (AppGraph.isLlmProvidersReady) AppGraph.llmProviders else null)
-                val settings = if (AppGraph.isTranscribeReady) AppGraph.transcribeSettings as? AndroidTranscribeSettings else null
-                val source = settings?.source?.value
-                val device = if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) Build.MODEL
-                    else "${Build.MANUFACTURER} ${Build.MODEL}"
-                val text = supportContactText(id, version, device, Build.VERSION.RELEASE, digest,
-                    transcribeSupportType(source), LlmDiagnostics(context).supportProblems())
-                clipboard.setText(AnnotatedString(text))
-                Toast.makeText(context, "已复制，发给客服就行", Toast.LENGTH_SHORT).show()
-            }
-            Pill("去高级诊断", filled = false) { app.resound.ui.ShellNav.openSettings(SettingsPage.Advanced) }
         }
     }
 }
@@ -219,7 +160,7 @@ private fun HomepageLink() {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("项目主页", style = RsType.body, color = c.text)
+            Text("原项目主页", style = RsType.body, color = c.text)
             Text(HOMEPAGE_URL.removePrefix("https://"), style = RsType.subhead, color = c.accent)
         }
         Text("›", style = RsType.headline.copy(fontWeight = FontWeight.Normal), color = c.textTertiary, textAlign = TextAlign.End)
@@ -228,35 +169,9 @@ private fun HomepageLink() {
     Text("长按可复制链接", style = RsType.caption, color = c.textTertiary)
 }
 
-private const val DEV_UNLOCKED = "devOptionsUnlocked"
-
 /** “0.2.12-preview.1” 显示成“0.2.12 预览版 1”；正式版原样 */
 fun displayVersion(version: String): String =
     Regex("""^(.+)-preview\.(\d+)$""").matchEntire(version)?.let { "${it.groupValues[1]} 预览版 ${it.groupValues[2]}" } ?: version
-
-/** 开发者选项：接收预览版 */
-@Composable
-private fun PreviewCard() {
-    val c = Rs.colors
-    val updater = AppGraph.updater
-    val on by updater.previewChannel.collectAsStateWithLifecycle()
-    AboutCard("开发者选项") {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("接收预览版", style = RsType.body, color = c.text)
-                Spacer(Modifier.height(2.dp))
-                Text("给开发测试用的新版本，可能不稳定。关掉后等下一个正式版自动换回。",
-                    style = RsType.caption, color = c.textSecondary)
-            }
-            Spacer(Modifier.width(12.dp))
-            app.resound.ui.skills.Toggle(on) { updater.setPreviewChannel(it) }
-        }
-        if (updater.isPreviewBuild) {
-            Spacer(Modifier.height(8.dp))
-            Text("当前装的是预览版", style = RsType.caption, color = c.accent)
-        }
-    }
-}
 
 /** 导出问题记录并交给系统分享；底层没装配时不显示 */
 @Composable
@@ -292,7 +207,7 @@ fun CrashNotice(topGap: Dp = 0.dp) {
     if (at == null) return
     Spacer(Modifier.height(topGap))
     RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
-        Text("涛声上次意外退出了", style = RsType.body, color = c.text)
+        Text("Echo上次意外退出了", style = RsType.body, color = c.text)
         Spacer(Modifier.height(2.dp))
         Text("导出问题记录发给开发，方便查原因。", style = RsType.caption, color = c.textSecondary)
         Spacer(Modifier.height(10.dp))

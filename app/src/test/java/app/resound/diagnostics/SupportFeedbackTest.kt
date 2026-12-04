@@ -17,7 +17,7 @@ class SupportFeedbackTest {
 
     @Test fun noOfficialServiceAndNoProblemsCopyThreeLines() {
         assertEquals(
-            listOf("涛声 · 未开通官方服务", "版本 0.7.0 · 小米 14 Pro · Android 15", "整理：官方 · 转写：本地"),
+            listOf("Echo · 未开通官方服务", "版本 0.7.0 · 小米 14 Pro · Android 15", "整理：官方 · 转写：本地"),
             copy(null, emptyList()).lines(),
         )
     }
@@ -31,7 +31,7 @@ class SupportFeedbackTest {
             copy(id, recent.take(1)).lines().last())
         assertEquals(5, copy(id, recent.take(2)).lines().size)
         val lines = copy(id, listOf(old) + recent.reversed()).lines()
-        assertEquals("涛声支持编号 $id", lines.first())
+        assertEquals("Echo支持编号 $id", lines.first())
         assertEquals(recent.take(3).map { it.line(ZoneOffset.UTC) }, lines.drop(3))
     }
 }

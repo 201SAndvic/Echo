@@ -94,6 +94,6 @@ fun HotwordCard(settings: HotwordSettings) {
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text("豆包云端转写、手机本地转写和整理都会用到热词。", style = RsType.caption, color = c.textTertiary)
+        Text("本地转写和整理会用到热词。自定义转写可在服务设置中配置热词。", style = RsType.caption, color = c.textTertiary)
     }
 }

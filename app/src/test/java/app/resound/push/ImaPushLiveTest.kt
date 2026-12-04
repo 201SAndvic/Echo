@@ -18,7 +18,7 @@ import java.util.Collections
 
 /**
  * 显式启用才调用真实 ima；只发送自编样例，密钥不进入产物。
- * 账号里会留下一篇标题为「涛声联调测试（可删除）」的笔记（ima 接口删不了，要手动删）；再跑时按标题找回它接着追加，不会再新建。
+ * 账号里会留下一篇标题为「Echo联调测试（可删除）」的笔记（ima 接口删不了，要手动删）；再跑时按标题找回它接着追加，不会再新建。
  * 凭证沿用 ~/.config/resound/ima-client-id 和 ima-api-key，不输出。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -36,7 +36,7 @@ class ImaPushLiveTest {
         val zone = ZoneId.of("Asia/Shanghai")
         val date = LocalDate.of(2026, 11, 29)
         val at = date.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
-        val title = "涛声联调测试（可删除）"
+        val title = "Echo联调测试（可删除）"
         fun sample(id: Long, text: String) = MemoryEventEntity(id, at, at + 60_000, "联调", text, "自编样例，不是真实记录", "[\"样例要点\"]", "[\"我\"]",
             null, null, null, false, false, at, "test")
         // 和正式推送一样的正文：按天文档去掉文件头，标题换成固定的。

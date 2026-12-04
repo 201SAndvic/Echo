@@ -32,8 +32,6 @@
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- 可选：用户在“使用情况访问”里打开后，麦克风被占时猜是哪个前台应用 -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
 
@@ -141,7 +139,7 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:launchMode="singleTask"
-            android:taskAffinity="app.resound.alarm"
+            android:taskAffinity="${applicationId}.alarm"
             android:excludeFromRecents="true" />
         <!-- 快速加待办：浮在当前界面上的语音面板（通知栏、桌面长按菜单打开） -->
         <activity

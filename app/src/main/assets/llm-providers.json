@@ -90,5 +90,13 @@
     "balance": null,
     "keyUrl": "https://opencode.ai/auth",
     "note": "使用 Go 密钥；自动保留会话标识。默认 DeepSeek V4.1 Flash，走 OpenAI 兼容接口。"
+  },
+  {
+    "id": "anthropic", "name": "Anthropic Claude", "baseUrl": "https://api.anthropic.com/v1/messages",
+    "models": ["claude-sonnet-4-6"], "note": "使用 Messages API，可拉取当前账户可用的模型。"
+  },
+  {
+    "id": "gemini", "name": "Google Gemini", "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "models": ["gemini-2.5-flash"], "note": "通过 Google 的 OpenAI 兼容接口连接，可拉取模型。"
   }
 ]

@@ -42,8 +42,8 @@ data class S3Settings(
     /** 区域，如 cn-hangzhou；R2 填 auto */
     val region: String,
     val bucket: String,
-    /** 桶里的目录前缀，默认 "resound/"，可为空 */
-    val prefix: String = "resound/",
+    /** 桶里的目录前缀，默认 "echo/"，可为空 */
+    val prefix: String = "echo/",
     /** true：地址/桶/对象（路径式）；false：桶.地址/对象（虚拟主机式） */
     val pathStyle: Boolean = false,
 )
@@ -132,7 +132,7 @@ interface BackupRepository {
     /**
      * 卡 123：不用系统文件夹选择器，直接存到“下载/备份/”（MediaStore，不需要存储权限）。
      * 给选文件夹那一套用不了的手机（如鸿蒙的安卓兼容层）；之后的自动备份、保留份数、恢复照常。
-     * 选了它就替换掉之前选的文件夹；[LocalBackupState.folder] 显示“Download（下载）/TaoSheng”（卡 123 时选的显示“…/备份”）。
+     * 选了它就替换掉之前选的文件夹；[LocalBackupState.folder] 显示“Download（下载）/Echo”（卡 123 时选的显示“…/备份”）。
      */
     fun useDownloadsFolder() {}
 

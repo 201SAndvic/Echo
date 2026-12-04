@@ -24,7 +24,7 @@ class CardParser(currentAppVersion: String) {
         check(id.matches(Regex("[a-z0-9]+(?:-[a-z0-9]+)*")), "id", "只允许小写字母、数字和横线")
         val minApp = r.str("minApp")
         val minimum = version(minApp, "minApp")
-        check(!checkAppVersion || compareVersions(minimum, current) <= 0, "minApp", "需要涛声 $minApp 以上")
+        check(!checkAppVersion || compareVersions(minimum, current) <= 0, "minApp", "需要Echo $minApp 以上")
         val match = r.obj("match").let { m ->
             m.only("namePrefix", "serviceUuid", "manufacturerId")
             val names = m.strings("namePrefix")

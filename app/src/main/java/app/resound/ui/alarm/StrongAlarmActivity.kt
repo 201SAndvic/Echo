@@ -106,7 +106,7 @@ private fun AlarmScreen(text: String, onSnooze: () -> Unit, onDone: () -> Unit, 
     val swing by pulse.animateFloat(-14f, 14f, infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "swing")
     val halo by pulse.animateFloat(0.85f, 1.15f, infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "halo")
     Box(
-        Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFFF59A5B), Color(0xFFE8582A), Color(0xFFC2410C))))
+        Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF525994), Color(0xFF4D518C), Color(0xFF2E365F))))
             .windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 24.dp),
     ) {
         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -133,7 +133,7 @@ private fun AlarmScreen(text: String, onSnooze: () -> Unit, onDone: () -> Unit, 
             Text("不再响", color = Color.White.copy(alpha = 0.9f), style = RsType.body.copy(fontWeight = FontWeight.Medium),
                 modifier = Modifier.clip(CircleShape).springClick(onDismiss).padding(horizontal = 24.dp, vertical = 10.dp))
             Spacer(Modifier.height(8.dp))
-            Text("音量键 = 5 分钟后 · 电源键 = 不再响", color = Color.White.copy(alpha = 0.65f), style = RsType.caption)
+            Text("音量键 = 5 分钟后 · 电源键 = 不再响", color = Color.White.copy(alpha = 0.85f), style = RsType.caption)
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -146,7 +146,7 @@ private fun AlarmButton(label: String, modifier: Modifier, filled: Boolean, onCl
             .background(if (filled) Color.White else Color.White.copy(alpha = 0.2f)).springClick(onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = if (filled) Color(0xFFE8582A) else Color.White, style = RsType.body.copy(fontWeight = FontWeight.SemiBold, fontSize = 18.sp))
+        Text(label, color = if (filled) Color(0xFF4D518C) else Color.White, style = RsType.body.copy(fontWeight = FontWeight.SemiBold, fontSize = 18.sp))
     }
 }
 

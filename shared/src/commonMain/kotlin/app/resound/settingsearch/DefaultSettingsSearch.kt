@@ -46,8 +46,8 @@ internal object SettingsIndex {
             item("录音包导出", "recording-pack", "导出录音 打包 压缩包 原始录音 下载 备份录音")
         }
         page("Transcript", "语音转写", "原话与转写 文字 识别 听写 转文字") {
-            item("转写服务", "asr", "豆包 SenseVoice 本地转写 云端转写")
-            item("本地模型", "local-model", "模型下载 离线 没网 NPU 加速")
+            item("转写服务", "asr", "本地转写 自定义转写 云端转写")
+            item("本地模型", "local-model", "SenseVoice X-ASR 中英标点 模型下载 离线 NPU加速")
             item("转写间隔", "asr-interval", "多久转一次 实时转写 等文字 转写时间")
             item("失败重试", "retry", "没转成 转写失败 重转 卡住")
             item("热词识别", "hotwords", "热词 纠错 错字 人名 术语")
@@ -93,7 +93,7 @@ internal object SettingsIndex {
             item("什么时候整理", "digest-timing", "整理间隔 定时整理 几点整理 多久整理一次")
             item("停多久算说完了", "conversation-gap", "对话停顿 合并对话 说完 整理等待")
             item("整理前先思考", "thinking", "深度思考 推理 reasoning 思考开关")
-            item("自动切换服务商", "failover", "备用模型 失败切换 故障转移 备用密钥")
+            item("自动切换", "failover", "服务商排序 备用模型 失败切换 故障转移 备用密钥")
             item("整理时参考地点和环境音", "context", "场景 地点参考 环境参考 上下文")
         }
         page("Skills", "整理技能", "技能 卡片 自动提取 智能整理") {
@@ -142,7 +142,7 @@ internal object SettingsIndex {
             item("更新日志", "changelog", "更新记录 版本历史 更新了什么 新功能")
             item("跳过这个版本", "skip-version", "暂不更新 忽略版本 不升级")
         }
-        page("About", "关于涛声", "关于 版本信息 帮助") {
+        page("About", "关于Echo", "关于 版本信息 帮助") {
             item("隐私说明", "privacy", "数据安全 密钥安全 上传哪些")
             item("项目主页", "homepage", "开源 源码公开 GitHub FSL MIT 许可")
             item("接收预览版", "preview", "测试版 抢先体验 preview 内测")

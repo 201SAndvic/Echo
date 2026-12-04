@@ -249,7 +249,7 @@ class DayDiaryTest {
         val uri = diary.exportFile(date, date, false)
         assertEquals("content", uri.scheme)
         assertEquals("${context.packageName}.files", uri.authority)
-        assertEquals(expected, File(context.cacheDir, "diary/resound-diary_2026-10-23.md").readText())
+        assertEquals(expected, File(context.cacheDir, "diary/Echo-diary_2026-10-23.md").readText())
         val rangeUri = diary.exportFile(date.minusDays(1), date, false)
         assertTrue(rangeUri.lastPathSegment!!.endsWith("2026-10-22至2026-10-23.md"))
         assertFalse(diary.cloudSync.value)

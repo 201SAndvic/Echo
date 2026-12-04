@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="echo_background">#0E101A</color>
+    <color name="echo_accent">#BEBDFF</color>
+    <color name="echo_accent_soft">#323453</color>
+</resources>

@@ -37,6 +37,7 @@ data class SavedProvider(
     /** 余额查询；空串表示不查 */
     val balanceUrl: String = "",
     val balancePath: String = "",
+    val allowEmptyKey: Boolean = false,
 )
 
 interface LlmProviders {
@@ -47,14 +48,14 @@ interface LlmProviders {
 
     /** 新建（[id] 为 null）或修改。[key] 为 null 表示不改密钥。返回保存后的 id。首次保存的自动成为当前服务商 */
     suspend fun save(id: String?, templateId: String?, name: String, baseUrl: String, model: String, key: String?,
-                     balanceUrl: String, balancePath: String): String
+                     balanceUrl: String, balancePath: String, allowEmptyKey: Boolean = false): String
     fun move(id: String, toIndex: Int)
     fun activate(id: String)
     /** 删除；不能删当前正在用的（界面先切换再删）。引用它的技能回到“跟随整理模型” */
     fun delete(id: String)
 
     /** 不保存，试连：发一句话看能否回复；[key] 为 null 用已存的 */
-    suspend fun test(id: String?, baseUrl: String, model: String, key: String?): Result<String>
+    suspend fun test(id: String?, baseUrl: String, model: String, key: String?, headers: List<HeaderEntry>? = null): Result<String>
     /** 拉取该服务商的模型列表（/models），失败返回空 */
-    suspend fun models(id: String?, baseUrl: String, key: String?): List<String>
+    suspend fun models(id: String?, baseUrl: String, key: String?, headers: List<HeaderEntry>? = null): List<String>
 }

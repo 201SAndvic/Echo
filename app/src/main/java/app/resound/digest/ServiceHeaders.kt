@@ -46,8 +46,7 @@ class ServiceHeaders internal constructor(
     }
 
     fun forPreset(preset: LlmPreset): List<HeaderEntry> = forService(preset.id, preset.baseUrl)
-    fun forService(id: String, baseUrl: String): List<HeaderEntry> {
-        val custom = headers(id)
+    fun forService(id: String, baseUrl: String, custom: List<HeaderEntry> = headers(id)): List<HeaderEntry> {
         return if (isOpencodeGo(baseUrl) && custom.none { it.name.equals("x-opencode-session", true) })
             listOf(HeaderEntry("x-opencode-session", session())) + custom else custom
     }

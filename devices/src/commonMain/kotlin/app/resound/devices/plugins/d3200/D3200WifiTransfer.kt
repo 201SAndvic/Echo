@@ -73,7 +73,7 @@ internal class D3200WifiTransfer(
     private suspend fun connect(): LocalFileNetworkChannel {
         val local = port ?: throw DeviceException(ErrorCode.Unsupported)
         val credentials = session.toolbox.crypto.randomBytes(24).toHexString()
-        val ssid = "TaoSheng-${credentials.take(12)}"
+        val ssid = "Echo-${credentials.take(12)}"
         val password = credentials.takeLast(32)
         val (ip, port) = D3200Protocol.wifiEndpoint(ask(D3200Protocol.wifiConfig(ssid, password), 0x1a05))
         session.store.putString("wifiPendingClose", "true")

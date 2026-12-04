@@ -1,29 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 通知栏小图标：单色，三道由内向外的弧线，取"回响"之意 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M6,10.5a1.5,1.5 0,1 0,0.01 0z" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="2"
-        android:pathData="M10,8.5a4.5,4.5 0,0 1,0 7" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="2"
-        android:pathData="M13.5,5.5a8.5,8.5 0,0 1,0 13" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="2"
-        android:pathData="M17,3a12,12 0,0 1,0 18" />
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="80" android:viewportHeight="80">
+    <group android:translateX="-10" android:translateY="-10">
+        <group android:rotation="-12" android:pivotX="50" android:pivotY="50">
+            <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+                android:pathData="M21,51 C20,46 26,39 35,31 C46,22 60,17 67,21 C72,23 74,28 72,32 C65,29 58,33 52,36 C43,41 35,42 29,45 C25,47 22,49 21,51 Z M20,63 C18,57 23,51 31,48 C40,45 47,43 55,39 C66,33 75,33 80,39 C87,47 78,62 68,69 C57,77 41,81 30,76 C25,74 21.5,70 20,63 Z M32,66 C40,58 53,55 64,49 C69,46 73,43 77,41 C73,51 65,58 55,64 C44,70 35,73 32,69 Z" />
+        </group>
+    </group>
 </vector>

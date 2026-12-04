@@ -99,12 +99,12 @@ fun SkillsPage(
     // 正在编辑的技能（新建时是空白模板）
     var editing by remember { mutableStateOf<Pair<Skill, Boolean>?>(null) }
     var copiedNote by remember { mutableStateOf<String?>(null) }
-    /** 改官方技能：先复制成我的版本（原版保留），再打开编辑 */
+    /** 改内置技能：先复制成我的版本（原版保留），再打开编辑 */
     fun edit(s: Skill) {
         if (s.origin == SkillOrigin.Mine) { editing = s to false; return }
         repo.copyAsMine(s.id).onSuccess { id ->
             openId = id
-            copiedNote = "已复制成“我的版本”，官方原版保留不变"
+            copiedNote = "已复制成“我的版本”，内置原版保留不变"
             repo.skills.value.firstOrNull { it.id == id }?.let { editing = it to false }
         }
     }
@@ -171,7 +171,7 @@ internal fun RulesEditor(saved: String, bottomPadding: Dp, onSave: (String) -> B
         Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("官方的提取规则照常生效，这里写你自己的补充，一行一条。和官方规则冲突时，以你写的为准；只影响以后的整理，已整理的内容不变。",
+        Text("内置的提取规则照常生效，这里写你自己的补充，一行一条。和内置规则冲突时，以你写的为准；只影响以后的整理，已整理的内容不变。",
             style = RsType.subhead, color = c.textSecondary, modifier = Modifier.padding(horizontal = 4.dp))
         RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
             androidx.compose.foundation.text.BasicTextField(text, { text = it.take(max); note = null },
@@ -255,7 +255,7 @@ private fun SkillList(skills: List<Skill>, status: Map<String, SkillStatus>, rep
         }
         item {
             ActionButton("＋ 新建技能", ActionKind.Secondary, Modifier.padding(top = 6.dp), onClick = onNew)
-            Text("也可以点进任一技能，“改卡片和设置”会复制一份我的版本再改，官方原版不动。", style = RsType.caption, color = c.textTertiary,
+            Text("也可以点进任一技能，“改卡片和设置”会复制一份我的版本再改，内置原版不动。", style = RsType.caption, color = c.textTertiary,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp))
         }
     }
@@ -412,7 +412,7 @@ private fun SkillDetail(s: Skill, st: SkillStatus?, repo: SkillRepository, prese
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(s.name, style = RsType.title, color = c.text)
-                    Text(if (s.origin == SkillOrigin.Mine) "我的版本" else "官方技能", style = RsType.caption, color = c.textTertiary)
+                    Text(if (s.origin == SkillOrigin.Mine) "我的版本" else "内置技能", style = RsType.caption, color = c.textTertiary)
                 }
                 Toggle(s.enabled) { repo.setEnabled(s.id, it) }
             }
@@ -420,7 +420,7 @@ private fun SkillDetail(s: Skill, st: SkillStatus?, repo: SkillRepository, prese
             Text(s.summary, style = RsType.subhead, color = c.textSecondary)
             if (s.upstreamUpdated) {
                 Spacer(Modifier.height(8.dp))
-                Text("官方版本有更新，可以重新复制一份对照着改", style = RsType.caption, color = c.accent)
+                Text("内置版本有更新，可以重新复制一份对照着改", style = RsType.caption, color = c.accent)
             }
         }
 
@@ -528,7 +528,7 @@ private fun SkillDetail(s: Skill, st: SkillStatus?, repo: SkillRepository, prese
             }
             if (s.origin == SkillOrigin.Builtin) {
                 Spacer(Modifier.height(6.dp))
-                Text("改内容项会先复制成我的版本，官方原版不动。", style = RsType.caption, color = c.textTertiary)
+                Text("改内容项会先复制成我的版本，内置原版不动。", style = RsType.caption, color = c.textTertiary)
             }
         }
 
@@ -684,7 +684,7 @@ private fun PromptSheet(s: Skill, repo: SkillRepository, onDismiss: () -> Unit) 
         ActionButton("保存", ActionKind.Primary, enabled = text != repo.prompt(s.id)) {
             repo.savePrompt(s.id, text).onSuccess { onDismiss() }.onFailure { error = it.message ?: "没保存成功" }
         }
-        // 每个技能都留着一份默认要求：官方的是出厂那份，我的版本是复制或新建时那份
+        // 每个技能都留着一份默认要求：内置的是出厂那份，我的版本是复制或新建时那份
         val isDefault = !s.promptCustomized && text == repo.defaultPrompt(s.id)
         ActionButton(when { isDefault -> "现在用的就是默认要求"; confirmReset -> "确定恢复默认？再点一次"; else -> "恢复默认要求" },
             ActionKind.Danger, enabled = !isDefault) {

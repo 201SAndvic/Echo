@@ -50,8 +50,8 @@ class CardCodec118Test {
 
     @Test fun rejectsBadVersionAndTooOldApp() {
         invalid("omi", "版本格式") { it.replace("\"minApp\": \"0.2.21\"", "\"minApp\": \"0.2\"") }
-        invalid("omi", "需要涛声 0.2.22 以上") { it.replace("\"minApp\": \"0.2.21\"", "\"minApp\": \"0.2.22\"") }
-        assertTrue(CardParser("0.2.20").parse(json("omi")).exceptionOrNull()!!.message!!.contains("需要涛声 0.2.21 以上"))
+        invalid("omi", "需要Echo 0.2.22 以上") { it.replace("\"minApp\": \"0.2.21\"", "\"minApp\": \"0.2.22\"") }
+        assertTrue(CardParser("0.2.20").parse(json("omi")).exceptionOrNull()!!.message!!.contains("需要Echo 0.2.21 以上"))
         assertTrue(CardParser("0.2.21-preview.1").parse(json("omi")).isSuccess)
     }
 

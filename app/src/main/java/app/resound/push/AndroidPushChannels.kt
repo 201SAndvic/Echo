@@ -206,7 +206,7 @@ class AndroidPushChannels internal constructor(
             val effective = if (actualLinked) merged + (linkedCredentials() ?: throw PushFailure("先在备份恢复里连接云端存储，或改为单独配置")) else merged
             val configured = effective.toMutableMap()
             if (kind == PushKind.MarkdownFolder) {
-                if (configured["folder"].isNullOrBlank()) configured["folder"] = "Resound-Memory"
+                if (configured["folder"].isNullOrBlank()) configured["folder"] = "Echo-Memory"
                 if (configured["url"].isNullOrBlank()) configured["url"] = "https://dav.jianguoyun.com/dav/"
                 val conflict = rows.firstOrNull { other ->
                     other.getLong("id") != id && other.getString("kind") == kind.name && runCatching {
@@ -312,7 +312,7 @@ class AndroidPushChannels internal constructor(
             FailureNotes.record("push/AndroidPushChannels.kt:agentPrompt", caught)
             return@withContext null }
         AgentPrompt.text(v["url"].orEmpty(), v["account"].orEmpty(), v["password"].orEmpty(),
-            v["folder"]?.takeIf { it.isNotBlank() } ?: "Resound-Memory", s3 = v["cloudKind"] == "S3")
+            v["folder"]?.takeIf { it.isNotBlank() } ?: "Echo-Memory", s3 = v["cloudKind"] == "S3")
     }
 
     internal suspend fun dispatchDailyMemory(date: java.time.LocalDate) {

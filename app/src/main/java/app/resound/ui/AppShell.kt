@@ -151,7 +151,7 @@ private fun TabBar(labels: List<String>, selected: Int, onSelect: (Int) -> Unit,
         Row(Modifier.padding(5.dp)) {
             labels.forEachIndexed { i, label ->
                 val on = i == selected
-                // 夜间选中项：中性深灰底 + 橙字（小面积点缀）；日间保持暖橙
+                // 选中项使用主题色，深色模式提高底色亮度。
                 val onBg = if (c.isDark) c.trackThumb else c.accentSoft
                 val onFg = c.accent
                 val bg by animateColorAsState(if (on) onBg else onBg.copy(alpha = 0f), spring(stiffness = Spring.StiffnessMediumLow), label = "tabBg")

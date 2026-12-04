@@ -89,7 +89,7 @@ private fun RecordingPackSheet(packer: RecordingPacker, onDismiss: () -> Unit) {
         value = pick?.let { runCatching { packer.estimate(it, RecordingPackOptions(withText, skipMedia)) }.getOrNull() }
     }
     val mine = current?.takeIf { started == null || it.first == started }
-    RsSheet("导出录音包", "原始录音（OGG）按天分文件夹打成一个压缩包，保存到 下载 › Resound › 录音包", onDismiss = onDismiss, fixedHeight = mine?.second !is RecordingPackState.Running && started == null) {
+    RsSheet("导出录音包", "原始录音（OGG）按天分文件夹打成一个压缩包，保存到 下载 › Echo › 录音包", onDismiss = onDismiss, fixedHeight = mine?.second !is RecordingPackState.Running && started == null) {
         when (val st = mine?.second.takeIf { started != null || it is RecordingPackState.Running }) {
             is RecordingPackState.Running -> {
                 Text("正在打包 ${st.done}/${st.total} 段", style = RsType.body, color = c.text)
@@ -105,7 +105,7 @@ private fun RecordingPackSheet(packer: RecordingPacker, onDismiss: () -> Unit) {
             is RecordingPackState.Done -> {
                 Text("打好了", style = RsType.title, color = c.text)
                 Text("${st.segments} 段 · ${formatBytes(st.bytes)}", style = RsType.body, color = c.textSecondary)
-                Text("在 文件管理 › 下载 › Resound › 录音包 › ${st.name}", style = RsType.caption, color = c.textTertiary)
+                Text("在 文件管理 › 下载 › Echo › 录音包 › ${st.name}", style = RsType.caption, color = c.textTertiary)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ActionButton("分享", ActionKind.Secondary, Modifier.weight(1f)) {
                         mine?.first?.let(packer::shareUri)?.let { uri ->

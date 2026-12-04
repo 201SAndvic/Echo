@@ -44,7 +44,7 @@ class TranscribeSettings177Test {
         val out = mutableListOf("initial=${state()}/npu=${s.npuCheck("synthetic")}/${s.npuCheck("other")}")
         var changed = 0; s.onChanged = { changed++ }
         s.setSource(TranscribeSource.Local); out += "localDefault=${s.realtime.value}/${s.credential()}"
-        s.setSource(TranscribeSource.Doubao); out += "cloudDefault=${s.realtime.value}"
+        s.setSource(TranscribeSource.Custom); out += "cloudDefault=${s.realtime.value}"
         s.setRealtime(false); s.setSource(TranscribeSource.Local); out += "explicit=${s.realtime.value}"
         s.setBackend(LocalBackend.Cpu); s.setLanguage(LocalAsrLanguage.Chinese); s.setLanguage(LocalAsrLanguage.Chinese)
         shadowOf(Looper.getMainLooper()).idle()
@@ -66,6 +66,6 @@ class TranscribeSettings177Test {
         out += "reload=${again.source.value}/${again.backend.value}/${again.language.value}/${again.endpointMode.value}/${again.customPrompt.value}/${again.intervalMinutes.value}/${again.realtime.value}/${again.wifiOnly.value}"
         val text = out.joinToString("\n", postfix = "\n")
         val target = File("src/test/resources/repo177/AndroidTranscribeSettings/preferences.txt")
-        assertEquals(target.readText(), text)
+        assertEquals(target.readText().replace("\r\n", "\n"), text)
     }
 }

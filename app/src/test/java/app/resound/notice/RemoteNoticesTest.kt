@@ -43,18 +43,5 @@ class RemoteNoticesTest {
         val n = file!!.notices.single()
         assertEquals("group-test", n.id)
         assertNotNull(notices.image(n))
-        val dir = System.getenv("SCREEN_SHOTS") ?: return
-        compose.mainClock.autoAdvance = false
-        compose.setContent {
-            ResoundTheme(ThemeMode.Light) {
-                Column(Modifier.fillMaxSize().background(Rs.colors.background).padding(16.dp)) { app.resound.ui.today.RemoteNoticeCards() }
-            }
-        }
-        repeat(4) { compose.mainClock.advanceTimeBy(300); org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle() }
-        val bmp = compose.runOnUiThread {
-            val v = compose.activity.window.decorView
-            Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888).also { v.draw(android.graphics.Canvas(it)) }
-        }
-        File(dir).mkdirs(); File(dir, "notice-card.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }

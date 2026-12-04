@@ -586,7 +586,7 @@ internal fun ExportSheet(diary: DiaryRepository, date: LocalDate, onClose: () ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("每晚同步到坚果云", style = RsType.body, color = c.text)
-                        Text("备份时顺带上传到坚果云“Resound-Diary”文件夹，一天一个文件，不含原话", style = RsType.caption, color = c.textSecondary)
+                        Text("备份时顺带上传到坚果云“Echo-Diary”文件夹，一天一个文件，不含原话", style = RsType.caption, color = c.textSecondary)
                     }
                     Switch(sync) { diary.setCloudSync(it) }
                 }

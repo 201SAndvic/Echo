@@ -30,7 +30,7 @@ class LlmFailover(
 ) {
     private val diagnostics = LlmDiagnostics(context)
     private val prefs = context.getSharedPreferences("digest", Context.MODE_PRIVATE)
-    private val mutableEnabled = MutableStateFlow(prefs.getBoolean("failoverEnabled", true))
+    private val mutableEnabled = MutableStateFlow(prefs.getBoolean("failoverEnabled", false))
     val enabled = mutableEnabled.asStateFlow()
     private val recent = MutableStateFlow<LlmSwitch?>(null)
     val latestSwitch = recent.asStateFlow()
@@ -62,8 +62,12 @@ class LlmFailover(
     private fun eligible(id: String, selected: LlmPreset, feature: OfficialFeature) =
         OfficialLlmProvider.eligible(id, selected.id, providers.officialLlm?.allowCreditFallback?.value == true, officialBlocker(feature))
 
-    private fun backups(primary: LlmPreset) = providers.saved.value.filter {
-        it.id != primary.id && (it.hasKey || it.preset().allowsEmptyKey() || providers.hasHeaderAuth(it.id))
+    private fun backups(primary: LlmPreset): List<SavedProvider> {
+        if (primary.baseUrl.isBlank() || primary.model.isBlank()) return emptyList()
+        return providers.saved.value.filter {
+            it.id != primary.id && it.baseUrl.isNotBlank() && it.model.isNotBlank() &&
+                (it.hasKey || it.preset().allowsEmptyKey() || providers.hasHeaderAuth(it.id))
+        }
     }
     fun hasBackup(primary: LlmPreset, feature: OfficialFeature = OfficialFeature.Digest): Boolean = enabled.value && synchronized(providers.guard) {
         backups(primary).any { eligible(it.id, primary, feature) }
@@ -125,7 +129,7 @@ class LlmFailover(
         val backups = synchronized(providers.guard) {
             backups(primary).filter { eligible(it.id, primary, OfficialFeature.Digest) }.map { it.preset() }
         }
-        return synchronized(this) { backups.take(if (available) 2 else 3).firstOrNull { (cooling[it.id]?.until ?: 0) <= now() } } ?: primary
+        return synchronized(this) { backups.firstOrNull { (cooling[it.id]?.until ?: 0) <= now() } } ?: primary
     }
     private suspend fun <T> execute(feature: String, primary: LlmPreset, key: String,
         selected: LlmPreset = primary, officialFeature: OfficialFeature = OfficialFeature.Digest,

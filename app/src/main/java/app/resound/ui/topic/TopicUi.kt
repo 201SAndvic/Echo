@@ -614,7 +614,7 @@ private fun MarkUndoLine(mark: Triple<Long, Long, Long>?, soft: Color, strong: C
 private fun HeroButton(text: String, primary: Boolean, modifier: Modifier, bg: Color? = null, fg: Color? = null, onClick: () -> Unit) {
     val c = Rs.colors
     val b = bg ?: c.accent
-    val f = fg ?: if (c.isDark) c.onAccent else Color(0xFFD2511F)
+    val f = fg ?: c.onAccent
     Box(modifier.clip(CircleShape).background(b).springClick(onClick).padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
         Text(text, style = RsType.subhead.copy(fontWeight = FontWeight.SemiBold), color = f, maxLines = 1)
     }
@@ -642,8 +642,8 @@ private fun HeroNote(text: String, error: Boolean = false, spinning: Boolean = f
 private fun TimelineCard(tl: app.resound.topic.TopicTimelineLayout, live: Boolean, marks: List<app.resound.topic.TopicMark>,
                          onRemove: (app.resound.topic.TopicMark) -> Unit, onMark: (Long) -> Unit) {
     val c = Rs.colors
-    val gray = if (c.isDark) Color.White.copy(alpha = 0.22f) else Color(0xFFD8D3CC)
-    val track = if (c.isDark) Color.White.copy(alpha = 0.1f) else Color(0xFFECE8E3)
+    val gray = if (c.isDark) Color.White.copy(alpha = 0.22f) else c.separator
+    val track = if (c.isDark) Color.White.copy(alpha = 0.1f) else c.fill
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(if (c.isDark) c.fill else c.card).padding(horizontal = 16.dp, vertical = 14.dp)) {
         BoxWithConstraints(Modifier.fillMaxWidth().height(30.dp)) {
             val w = maxWidth

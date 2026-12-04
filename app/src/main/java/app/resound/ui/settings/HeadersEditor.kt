@@ -70,7 +70,7 @@ internal fun HeadersEditor(rows: SnapshotStateList<HeaderRow>, onEdit: () -> Uni
 }
 
 @Composable
-private fun HeaderField(value: String, hint: String, secret: Boolean = false, onChange: (String) -> Unit) {
+internal fun HeaderField(value: String, hint: String, secret: Boolean = false, onChange: (String) -> Unit) {
     val c = Rs.colors
     BasicTextField(
         value, { v -> onChange(v.replace("\n", "").replace("\r", "")) }, singleLine = true,
@@ -81,7 +81,7 @@ private fun HeaderField(value: String, hint: String, secret: Boolean = false, on
     )
 }
 
-/** 转写服务的请求头：按服务（豆包 / 自定义）分开存，改完点保存 */
+/** 自定义转写服务的请求头，改完点保存 */
 @Composable
 internal fun TranscribeHeaders(source: app.resound.transcribe.TranscribeSource) {
     val c = Rs.colors

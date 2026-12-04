@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import app.resound.AppGraph
 import app.resound.capture.CaptureController
 import app.resound.home.HomeRules
+import app.resound.ui.theme.DarkRs
 import app.resound.ui.theme.Rs
 import app.resound.ui.theme.RsType
 import app.resound.ui.verify.RsSheet
@@ -54,13 +55,13 @@ internal fun BoxScope.PauseBar(note: Pair<Int, Long>?, bottomPadding: Dp, captur
         val shape = RoundedCornerShape(16.dp)
         Row(Modifier.fillMaxWidth()
             .shadow(if (c.isDark) 0.dp else 14.dp, shape, ambientColor = c.shadow, spotColor = Color(0x33000000))
-            .clip(shape).background(if (c.isDark) c.elevated else Color(0xFF2B2724))
+            .clip(shape).background(if (c.isDark) c.elevated else DarkRs.elevated)
             .then(if (c.isDark) Modifier.border(0.5.dp, c.hairline, shape) else Modifier)
             .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("已暂停 ${HomeRules.pauseLabel(minutes)}", style = RsType.subhead.copy(fontWeight = FontWeight.Medium),
                 color = Color.White.copy(alpha = 0.92f), modifier = Modifier.weight(1f))
-            val action = if (c.isDark) c.accent else Color(0xFFFFA86B)
+            val action = if (c.isDark) c.accent else DarkRs.accent
             Text("改时长", style = RsType.subhead.copy(fontWeight = FontWeight.SemiBold), color = action,
                 modifier = Modifier.clip(CircleShape).springClick { choosing = true }.padding(horizontal = 10.dp, vertical = 10.dp))
             Text("撤销", style = RsType.subhead.copy(fontWeight = FontWeight.SemiBold), color = action,
@@ -109,12 +110,12 @@ internal fun BoxScope.HomeSnackBar(bottomPadding: Dp) {
         val shape = RoundedCornerShape(16.dp)
         Row(Modifier.fillMaxWidth()
             .shadow(if (c.isDark) 0.dp else 14.dp, shape, ambientColor = c.shadow, spotColor = Color(0x33000000))
-            .clip(shape).background(if (c.isDark) c.elevated else Color(0xFF2B2724))
+            .clip(shape).background(if (c.isDark) c.elevated else DarkRs.elevated)
             .then(if (c.isDark) Modifier.border(0.5.dp, c.hairline, shape) else Modifier)
             .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text(shown.text, style = RsType.subhead.copy(fontWeight = FontWeight.Medium), color = Color.White.copy(alpha = 0.92f), modifier = Modifier.weight(1f))
-            Text(shown.action, style = RsType.subhead.copy(fontWeight = FontWeight.SemiBold), color = if (c.isDark) c.text else Color(0xFFFFA86B),
+            Text(shown.action, style = RsType.subhead.copy(fontWeight = FontWeight.SemiBold), color = if (c.isDark) c.text else DarkRs.accent,
                 modifier = Modifier.clip(CircleShape).springClick { HomeSnacks.current = null; scope.launch { shown.onAction() } }
                     .padding(horizontal = 10.dp, vertical = 10.dp))
         }

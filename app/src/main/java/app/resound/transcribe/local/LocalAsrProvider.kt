@@ -21,8 +21,9 @@ class LocalAsrProvider(
 
     override suspend fun recognize(audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult {
         val checkKey = LocalModels.npuCheckKey(context)
-        val facts = settings.localFacts(checkKey)
-        val language = settings.language.value
+        val model = settings.localModel.value
+        val facts = settings.localFacts(checkKey, model)
+        val language = if (model == LocalModel.XAsr) LocalAsrLanguage.Auto else settings.language.value
         val request = Any()
         val showStatus: (String) -> Unit = { settings.setLocalStatus(request, it) }
         try {
@@ -30,12 +31,12 @@ class LocalAsrProvider(
                 null -> throw AsrException(AsrError.ModelMissing, detail = LocalEngine.status(facts))
                 LocalBackend.Cpu -> {
                     showStatus(LocalEngine.status(facts))
-                    return call(audio, LocalBackend.Cpu, language, showStatus)
+                    return call(audio, LocalBackend.Cpu, language, model, showStatus)
                 }
                 LocalBackend.Npu -> {
                     showStatus(if (facts.npuCheck == true) "正在使用：NPU 识别" else "正在试用 NPU 识别…")
                     val result = try {
-                        call(audio, LocalBackend.Npu, language, showStatus)
+                        call(audio, LocalBackend.Npu, language, model, showStatus)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -44,11 +45,11 @@ class LocalAsrProvider(
                         FailureNotes.record("transcribe/local/LocalAsrProvider.kt:npu ${LocalModels.soc()} ${LocalModels.npu.id}", e)
                         // 已通过检查的 NPU 偶发失败只影响本次请求。
                         if (facts.npuCheck != true) settings.recordNpuCheck(checkKey, false)
-                        if (!settings.modelReady(LocalBackend.Cpu)) {
+                        if (!settings.modelReady(LocalBackend.Cpu, model)) {
                             throw AsrException(AsrError.ModelMissing, detail = "NPU 识别这次没成功，请先下载 CPU 模型")
                         }
                         showStatus("NPU 这次没成功，已改用 CPU")
-                        return call(audio, LocalBackend.Cpu, language, showStatus)
+                        return call(audio, LocalBackend.Cpu, language, model, showStatus)
                     }
                     if (facts.npuCheck != true) settings.recordNpuCheck(checkKey, true)
                     return result
@@ -59,9 +60,9 @@ class LocalAsrProvider(
         }
     }
 
-    private suspend fun call(audio: AsrAudio, backend: LocalBackend, language: LocalAsrLanguage, showStatus: (String) -> Unit): AsrResult =
+    private suspend fun call(audio: AsrAudio, backend: LocalBackend, language: LocalAsrLanguage, model: LocalModel, showStatus: (String) -> Unit): AsrResult =
         withContext(LocalResumeRequest(LocalResumeFiles.hash(hotwords().joinToString("\u0000").toByteArray()))) {
-            correction.apply(LocalAsrConnection.get(context).recognize(audio, backend, language) {
+            correction.apply(LocalAsrConnection.get(context).recognize(audio, backend, language, model) {
                 showStatus(it)
                 PipelineProgress.detail(it)
             })

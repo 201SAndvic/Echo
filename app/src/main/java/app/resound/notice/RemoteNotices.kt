@@ -119,11 +119,7 @@ class RemoteNotices private constructor(private val context: Context) {
     companion object {
         private const val PLAYBACK_HINT = "local-playback-30m"
         private const val DISMISSED = "notice-dismissed"
-        /** 国内先走魔搭，GitHub 备用 */
-        val SOURCES = listOf(
-            "https://modelscope.cn/models/OpenRecode/TaoSheng-releases/resolve/master/notices/",
-            "https://raw.githubusercontent.com/0xCoach/TaoSheng/main/notices/",
-        )
+        val SOURCES = emptyList<String>()
         private val http by lazy { OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).callTimeout(60, TimeUnit.SECONDS).build() }
         private fun sha256(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 

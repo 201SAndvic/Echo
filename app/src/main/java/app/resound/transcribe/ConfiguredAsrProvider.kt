@@ -108,8 +108,6 @@ class ConfiguredAsrProvider(
         override suspend fun recognize(audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult =
             supportTracked { provider.recognize(audio, key, beforeAudio) }
     }
-    private val doubao = DoubaoAsrProvider(AsrAudioReader(context.cacheDir), hotwords = hotwords,
-        headers = { settings.headers(TranscribeSource.Doubao.name) }, plan = { settings.doubaoPlan.value })
     private val local = tracked(LocalAsrProvider(context, settings, hotwords))
     private val customProvider = CustomAsrProvider(settings, hotwords)
     private val custom = tracked(customProvider)
@@ -117,19 +115,13 @@ class ConfiguredAsrProvider(
     override suspend fun recognize(audio:AsrAudio,key:String,beforeAudio:suspend()->Unit):AsrResult =
         recognize(settings.source.value.takeUnless { it == TranscribeSource.OfficialCloud } ?: TranscribeSource.Local, audio, key, beforeAudio)
     override suspend fun recognize(source: TranscribeSource, audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult = when(source){
-        // 073 审核：同批没有节省时长，默认不剪音，也不为剪音额外解码。
-        TranscribeSource.Doubao -> {
-            val plan = settings.doubaoPlan.value
-            diagnose(DiagnosticService.doubao(plan)) { supportTracked { doubao.recognize(audio, key, beforeAudio, plan) } }
-        }
-        TranscribeSource.Local->local.recognize(audio,key,beforeAudio)
+        TranscribeSource.Doubao, TranscribeSource.Local -> local.recognize(audio,key,beforeAudio)
         TranscribeSource.Custom -> diagnose(settings.customDiagnosticService()) { custom.recognize(audio, key, beforeAudio) }
         TranscribeSource.OfficialCloud->cloud.recognize(audio,"",beforeAudio)
     }
 
     internal suspend fun testCloudConnection(source: TranscribeSource, key: String, plan: Boolean): CustomCapability? =
         when (source) {
-            TranscribeSource.Doubao -> { doubao.testConnection(key, plan); null }
             TranscribeSource.Custom -> customProvider.testConnection(key).customCapability
             else -> error("当前转写服务不支持测试连接")
         }

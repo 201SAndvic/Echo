@@ -6,11 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppChannelTest {
-    @Test fun directEnablesSelfUpdateAndAllPayments() {
+    @Test fun directUsesIndependentDistribution() {
         val channel = AppChannel.fromId("direct")
         assertEquals(AppChannel.DIRECT, channel)
-        assertTrue(channel.selfUpdateEnabled)
-        assertEquals(PaymentChannels(redemptionCode = true, wechat = true, alipay = true), channel.paymentChannels)
+        assertFalse(channel.selfUpdateEnabled)
+        assertEquals(PaymentChannels(false, false, false), channel.paymentChannels)
     }
 
     @Test fun storeDisablesSelfUpdateAndAllPayments() {

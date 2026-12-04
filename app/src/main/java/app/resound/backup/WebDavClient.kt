@@ -258,7 +258,7 @@ internal class WebDavClient(
 
     companion object {
         const val FOLDER = "Resound-Backup"
-        const val DIARY_FOLDER = "Resound-Diary"
+        const val DIARY_FOLDER = "Echo-Diary"
         const val PREFIX = "resound"
     }
 }

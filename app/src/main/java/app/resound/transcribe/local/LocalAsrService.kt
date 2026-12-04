@@ -74,9 +74,9 @@ class LocalAsrService : Service() {
             FailureNotes.record("transcribe/local/LocalAsrService.kt:69", it)
         }.isSuccess
     }
-    private fun model(backend:LocalBackend,language:LocalAsrLanguage):OfflineRecognizer {
+    private fun model(backend:LocalBackend,language:LocalAsrLanguage,spec:ModelSpec):OfflineRecognizer {
         require(backend!=LocalBackend.Npu || LocalModels.npuSupported())
-        val spec=LocalModels.spec(backend);val dir=LocalModels.directory(this,spec)
+        val dir=LocalModels.directory(this,spec)
         check(ModelVerification.ensure(dir,spec))
         val key=localRecognizerKey(spec,dir,language)
         if(recognizer!=null && key==recognizerKey)return recognizer!!
@@ -112,7 +112,8 @@ class LocalAsrService : Service() {
             val separateSpeakers=request.data.getBoolean("separateSpeakers",true)
             val backend=LocalBackend.valueOf(request.data.getString("backend")!!)
             val language=LocalAsrLanguage.fromCode(request.data.getString("language"))
-            val spec=LocalModels.spec(backend)
+            val family = LocalModel.valueOf(request.data.getString("model") ?: LocalModel.SenseVoice.name)
+            val spec=LocalModels.spec(backend, family)
             val speakerSpec=LocalModels.speakers
             val speakerFile=File(LocalModels.directory(this,speakerSpec),speakerSpec.modelName)
             val speakers=separateSpeakers && (request.data.getInt("speakerCount", -1) == 2 || LocalModels.speakersEnabled(this))
@@ -148,7 +149,7 @@ class LocalAsrService : Service() {
             }
             progress.decoded.forEachIndexed { index,value -> replay(value,chunks[index]) }
             send(request,8){putString("reason","resume-start");putString("segment",segment);putInt("total",chunks.size);putInt("done",progress.decoded.size)}
-            val rec=if(progress.decoded.size<chunks.size) timed("ModelLoad") { model(backend,language) } else null
+            val rec=if(progress.decoded.size<chunks.size) timed("ModelLoad") { model(backend,language,spec) } else null
             timed("Recognize") {
             for(index in progress.decoded.size until chunks.size){
                 val chunk=chunks[index]
@@ -159,7 +160,8 @@ class LocalAsrService : Service() {
                     stream.acceptWaveform(FloatArray(chunk.end-chunk.start){pcm[chunk.start+it]/32768f},16000)
                     rec.decode(stream)
                     val decoded=rec.getResult(stream)
-                    val value=ResumeDecoded(decoded.text,decoded.tokens.toList(),decoded.timestamps.map { it.toBits() },
+                    val tokens = if (family == LocalModel.XAsr) alignedXAsrTokens(decoded.text, decoded.tokens) else decoded.tokens.toList()
+                    val value=ResumeDecoded(decoded.text,tokens,decoded.timestamps.map { it.toBits() },
                         decoded.lang,tags.dominant(chunk.start,chunk.end))
                     progress=progress.append(value)
                     files.save(progress)

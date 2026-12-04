@@ -114,7 +114,7 @@ private fun CloudEditor(repo: BackupRepository, s: BackupState, kind: CloudKind,
     var extra by remember { mutableStateOf("") }
     var endpoint by remember { mutableStateOf(saved?.endpoint.orEmpty()) }
     var bucket by remember { mutableStateOf(saved?.bucket.orEmpty()) }
-    var prefix by remember { mutableStateOf(saved?.prefix ?: "resound/") }
+    var prefix by remember { mutableStateOf(saved?.prefix ?: "echo/") }
     var pathStyle by remember { mutableStateOf(saved?.pathStyle ?: preset?.pathStyle ?: false) }
     var error by remember { mutableStateOf<String?>(null) }
     // 预设地址：选服务商、区域、补账户 ID 时自动填；自定义时由用户自己填
@@ -166,7 +166,7 @@ private fun CloudEditor(repo: BackupRepository, s: BackupState, kind: CloudKind,
                 }
                 CloudField(endpoint, "服务地址，如 https://s3.example.com", KeyboardType.Uri) { endpoint = it.trim() }
                 CloudField(bucket, "存储桶名", KeyboardType.Text) { bucket = it.trim() }
-                CloudField(prefix, "桶里的目录（默认 resound/，可留空）", KeyboardType.Text) { prefix = it.trim() }
+                CloudField(prefix, "桶里的目录（默认 echo/，可留空）", KeyboardType.Text) { prefix = it.trim() }
                 CloudField(account, "访问密钥 ID", KeyboardType.Text) { account = it.trim() }
                 CloudField(secret, if (reuseSecret) "私有访问密钥（不改就留空）" else "私有访问密钥", KeyboardType.Password, secret = true) { secret = it.trim() }
                 Row(verticalAlignment = Alignment.CenterVertically) {

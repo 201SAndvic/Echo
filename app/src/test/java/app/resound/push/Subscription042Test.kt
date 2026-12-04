@@ -35,7 +35,7 @@ class Subscription042Test {
     private val date = LocalDate.of(2026, 10, 24)
     private val at = date.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
     private val subscription = PushSubscription.ForAgents.copy(backfillDays = null, fullCheckAt = null)
-    private val folder = mapOf("url" to "https://dav.example.test/dav/", "account" to "test@example.test", "password" to "fake-password", "folder" to "Resound-Memory")
+    private val folder = mapOf("url" to "https://dav.example.test/dav/", "account" to "test@example.test", "password" to "fake-password", "folder" to "Echo-Memory")
     private val hook = mapOf("url" to "https://example.test/hook", "signSecret" to "fake-sign")
     private fun prefs() = context.getSharedPreferences(UUID.randomUUID().toString(), 0)
     private fun event(id: Long = 1, timestamp: Long = at, title: String = "讨论测试方案") = MemoryEventEntity(id, timestamp, timestamp + 60_000, "工作", title, "确定虚构样例的验证范围", "[\"采用模拟服务\"]", "[\"我\",\"小林\"]", null, null, null, true, false, timestamp, "test", true, timestamp)
@@ -182,7 +182,7 @@ class Subscription042Test {
         assertTrue(files.getValue(MemoryFolder.weekPath(date)).contains("2026年第43周（10月19日—10月25日）"))
         val byDay = MemoryFolder(date, zone).generate(data, subscription.copy(layout = FolderLayout.ByDay))
         assertTrue(byDay.keys.all { it == "README.md" || it.startsWith("daily/") || it.startsWith("weekly/") || it.startsWith("transcripts/") })
-        val output = File("build/outputs/042-sample/Resound-Memory")
+        val output = File("build/outputs/042-sample/Echo-Memory")
         files.forEach { (path, text) -> File(output, path).apply { parentFile!!.mkdirs(); writeText(text.replace(MemoryFolder.UPDATED, "2026-10-24 10:00")) } }
         File(output, "inbox").mkdirs()
     }
@@ -194,14 +194,14 @@ class Subscription042Test {
             val first = generator.generate(fixture(), subscription)
             sync.run(first, true, at); val original = f.puts()
             assertEquals(0, sync.run(first, true, at + 60_000).updated); assertEquals(original, f.puts())
-            f.files["/dav/Resound-Memory/my-notes/mine.md"] = "用户内容"; f.files["/dav/Resound-Memory/unknown.md"] = "未知文件"
+            f.files["/dav/Echo-Memory/my-notes/mine.md"] = "用户内容"; f.files["/dav/Echo-Memory/unknown.md"] = "未知文件"
             val edited = generator.generate(fixture().copy(events = listOf(event(title = "修改后的标题"))), subscription)
             val delta = sync.run(edited, true, at + 120_000)
             assertTrue(delta.updated in 1 until first.size)
             val empty = generator.generate(PushSnapshot(), subscription)
             sync.run(empty, true, at + 180_000)
-            assertFalse(f.files.containsKey("/dav/Resound-Memory/${MemoryFolder.dailyPath(date)}"))
-            assertEquals("用户内容", f.files["/dav/Resound-Memory/my-notes/mine.md"]); assertEquals("未知文件", f.files["/dav/Resound-Memory/unknown.md"])
+            assertFalse(f.files.containsKey("/dav/Echo-Memory/${MemoryFolder.dailyPath(date)}"))
+            assertEquals("用户内容", f.files["/dav/Echo-Memory/my-notes/mine.md"]); assertEquals("未知文件", f.files["/dav/Echo-Memory/unknown.md"])
             assertFalse(f.requests.any { it.path!!.contains("my-notes") || it.path!!.contains("unknown.md") })
         }
     }
@@ -275,7 +275,7 @@ class Subscription042Test {
             val folderReminder = reminder.copy(kind = PushKind.MarkdownFolder)
             val fr = runtime(f, folderReminder, { clock }); fr.source = { _, _ -> dueData }
             val puts = f.puts(); fr.configure(folderReminder, true); assertFalse(fr.scheduled(1))
-            assertTrue(f.files.containsKey("/dav/Resound-Memory/README.md")); assertEquals(2, f.puts() - puts)
+            assertTrue(f.files.containsKey("/dav/Echo-Memory/README.md")); assertEquals(2, f.puts() - puts)
         }
     }
     @Test fun webhookDeltaSignsUpsertsDeletesAndTracksFailureStatus() = runBlocking {
@@ -319,10 +319,10 @@ class Subscription042Test {
             snapshot = snapshot.copy(events = listOf(event(title = "尚未手动推送的新标题")), reviews = listOf(snapshot.reviews.first().copy(brief = "新回顾")))
             // 卡 210：摘要按间隔合并（手动触发至少隔 15 分钟），到点后同步
             clock += 15 * 60_000 + 1000; r.changed(c, summary = true); assertFalse(r.scheduled(1))
-            val body = f.files.getValue("/dav/Resound-Memory/${MemoryFolder.dailyPath(date)}")
+            val body = f.files.getValue("/dav/Echo-Memory/${MemoryFolder.dailyPath(date)}")
             assertTrue(body.contains("新回顾")); assertFalse(body.contains("尚未手动推送的新标题")); assertTrue(body.contains("讨论测试方案"))
             r.run(1, rebuild = true).getOrThrow()
-            assertTrue(f.files.getValue("/dav/Resound-Memory/${MemoryFolder.dailyPath(date)}").contains("尚未手动推送的新标题"))
+            assertTrue(f.files.getValue("/dav/Echo-Memory/${MemoryFolder.dailyPath(date)}").contains("尚未手动推送的新标题"))
             val state = PushSyncState(File(temp.newFolder(), "state.json"))
             assertEquals(date, state.since(subscription.copy(backfillDays = 0), date))
             assertEquals(date, state.since(subscription.copy(backfillDays = 30), date.plusDays(1)))

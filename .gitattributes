@@ -2,3 +2,8 @@
 
 # Real hardware capture prefixes must retain the reviewed original bytes.
 devices/src/jvmTest/resources/d3200-captured/replay-*-prefix.txt -text
+
+# Prompt fixtures are compared byte-for-byte with LF-delimited network payloads.
+shared/src/jvmTest/resources/parity152/* text eol=lf
+shared/src/jvmTest/resources/parity153/* text eol=lf
+shared/src/jvmTest/resources/parity160/* text eol=lf
