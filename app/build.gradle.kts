@@ -90,7 +90,7 @@ android {
     applicationVariants.all {
         val type = buildType.name
         val filename = when {
-            type == "release" -> "Echo-For-L7-${versionName}.apk"
+            type == "release" -> "Echo-${versionName}.apk"
             storeBuild -> "app-$type-store.apk"
             else -> "app-$type.apk"
         }
