@@ -1,6 +1,18 @@
+<img src="docs/echo/icon.png" width="72" height="72" alt="Echo" />
+
 # Echo
 
 Echo 是一款安卓录音与记忆应用。手机可以持续收音、检测人声、在本机转写，并按时间回听原话。配置模型后，可以把逐字稿整理成事件和待办，按日回顾，或在「问问」中查询。
+
+## 界面预览
+
+<p>
+  <img src="docs/echo/today.png" width="31%" alt="今天 · 录音概览" />
+  <img src="docs/echo/memory-dark.png" width="31%" alt="记忆 · 事件时间线" />
+  <img src="docs/echo/providers-dark.png" width="31%" alt="整理模型 · 服务商排序" />
+</p>
+
+从左到右是「今天」「记忆」和「整理模型」。画面使用演示数据。
 
 ## 手机上怎么用
 
