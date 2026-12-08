@@ -6,7 +6,7 @@ import app.resound.usage.UsagePurpose
 import kotlinx.coroutines.flow.Flow
 
 /** 大模型切出的一件事。points / people 存 JSON 数组文本。 */
-@Entity(tableName = "memory_events", indices = [Index("startAt")])
+@Entity(tableName = "memory_events", indices = [Index(value = ["createdAt"]), Index(value = ["starred", "starredAt"]), Index(value = ["important", "startAt"]), Index("startAt")])
 data class MemoryEventEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val startAt: Long,
@@ -31,12 +31,13 @@ data class MemoryEventEntity(
     val originalPointsJson: String? = null,
     val peopleEditsJson: String? = null,
     val transcriptEditedAt: Long? = null,
+    val strategy: String? = null,
 )
 
 /** 提取项：待办、约定、备忘、灵感、关键信息、决定、知识。 */
 @Entity(
     tableName = "memory_items",
-    indices = [Index("eventId"), Index("status"), Index("dueAt")],
+    indices = [Index(value = ["deleted"]), Index(value = ["editedAt"]), Index("createdAt"), Index("mergedInto"), Index("lineId"), Index("doneHintLineId"), Index("doneAt"), Index(value = ["category", "createdAt"]), Index(value = ["origin", "createdAt"]), Index("eventId"), Index("status"), Index("dueAt")],
     foreignKeys = [ForeignKey(entity = MemoryEventEntity::class, parentColumns = ["id"], childColumns = ["eventId"], onDelete = ForeignKey.CASCADE)],
 )
 data class MemoryItemEntity(
@@ -66,6 +67,7 @@ data class MemoryItemEntity(
     val sourceText: String? = null,
     /** 到点强提醒：弹出、响铃、震动（用户在待办卡或编辑里打开） */
     @ColumnInfo(defaultValue = "0") val strongReminder: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val attributionUncertain: Boolean = false,
 )
 
 data class ItemRepeatCount(val id: Long, val repeats: Int)
@@ -130,13 +132,13 @@ abstract class MemoryDao {
     // ---------- 整理 ----------
     /** 已转写、还没整理过的句子（按时间）。稀疏筛选先扫原话，避免时间排序索引全量回表。 */
     @Query(
-        """SELECT l.* FROM transcript_lines l NOT INDEXED CROSS JOIN segments s ON s.id = l.segmentId
+        """SELECT l.* FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId
            WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
     )
     abstract suspend fun undigestedLines(): List<TranscriptLineEntity>
 
     @Query(
-        """SELECT COUNT(*) FROM transcript_lines l NOT INDEXED CROSS JOIN segments s ON s.id = l.segmentId
+        """SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId
            WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
     )
     abstract suspend fun undigestedCount(): Int
@@ -152,12 +154,12 @@ abstract class MemoryDao {
 
     /** 某时间范围内还没转写完的录音段数（会补进来的，整理要等它们） */
     @Query(
-        """SELECT COUNT(*) FROM segments WHERE endAt > :start AND startAt < :end
+        """SELECT COUNT(*) FROM segments WHERE startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND endAt > :start AND startAt < :end
            AND (status IN ('Pending', 'Running') OR (status = 'Failed' AND attempts < 5))""",
     )
     abstract suspend fun unfinishedSegments(start: Long, end: Long): Int
 
-    @Query("SELECT COUNT(*) FROM transcript_lines l NOT INDEXED CROSS JOIN segments s ON s.id = l.segmentId WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS")
+    @Query("SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS")
     abstract fun observeUndigestedCount(): Flow<Int>
 
     @Insert abstract suspend fun insertEvent(row: MemoryEventEntity): Long
@@ -185,7 +187,7 @@ abstract class MemoryDao {
 
 
     // 内部保护/修改读取有意包含墓碑，不能作为展示或模型输入。
-    @Query("SELECT * FROM memory_items WHERE deleted = 1 OR editedAt IS NOT NULL OR mergedInto IN (SELECT id FROM memory_items WHERE deleted = 1)")
+    @Query("SELECT * FROM memory_items WHERE id IN (SELECT id FROM memory_items WHERE deleted=1 UNION ALL SELECT id FROM memory_items WHERE editedAt IS NOT NULL AND editedAt >= -9223372036854775808 UNION ALL SELECT id FROM memory_items WHERE mergedInto IN (SELECT id FROM memory_items WHERE deleted=1))")
     abstract suspend fun protectedItems(): List<MemoryItemEntity>
     @Query("SELECT * FROM memory_items WHERE id = :id")
     abstract suspend fun itemIncludingDeleted(id: Long): MemoryItemEntity?
@@ -200,16 +202,25 @@ abstract class MemoryDao {
         ORDER BY i.statusChangedAt DESC, i.id DESC LIMIT 30""")
     abstract suspend fun ignoredForDigest(since: Long): List<MemoryItemEntity>
 
+    @Query("""SELECT i.* FROM memory_items i LEFT JOIN memory_events e ON e.id = i.eventId
+        WHERE (e.id IS NULL OR e.deleted = 0) AND i.deleted = 0 AND i.mergedInto IS NULL
+        AND i.category = :category AND i.status IN ('Pending', 'Accepted')
+        ORDER BY i.createdAt DESC, i.id DESC LIMIT 50""")
+    abstract suspend fun unfinishedOfCategory(category: String): List<MemoryItemEntity>
+
+    @Query("UPDATE memory_items SET attributionUncertain = 0 WHERE id = :id AND attributionUncertain = 1")
+    abstract suspend fun confirmAttribution(id: Long)
+
     @Query("SELECT * FROM memory_items WHERE origin = :origin AND createdAt >= :since")
     abstract suspend fun itemsOfOriginSince(origin: String, since: Long): List<MemoryItemEntity>
 
     @Query("""UPDATE memory_items SET doneHintLineId = :line, doneHintAt = :at
         WHERE id = :id AND deleted = 0 AND mergedInto IS NULL AND status IN ('Pending', 'Accepted')
         AND category IN ('待办', '约定') AND doneHintLineId IS NULL
-        AND (eventId IS NULL OR eventId IN (SELECT id FROM memory_events WHERE deleted = 0))""")
+        AND (eventId IS NULL OR EXISTS(SELECT 1 FROM memory_events WHERE id=memory_items.eventId AND deleted=0))""")
     abstract suspend fun writeDoneHint(id: Long, line: Long, at: Long)
     @Transaction
-    @Query("SELECT l.* FROM transcript_lines l LEFT JOIN memory_events e ON e.id = l.eventId WHERE (e.id IS NULL OR e.deleted = 0) AND l.id IN (SELECT doneHintLineId FROM memory_items WHERE deleted = 0)")
+    @Query("SELECT DISTINCT l.* FROM memory_items i CROSS JOIN transcript_lines l ON l.id=i.doneHintLineId LEFT JOIN memory_events e ON e.id=l.eventId WHERE i.doneHintLineId IS NOT NULL AND i.deleted=0 AND (e.id IS NULL OR e.deleted=0)")
     abstract fun doneHintLines(): Flow<List<TranscriptLineEntity>>
     @Query("UPDATE memory_items SET doneHintLineId = NULL, doneHintAt = NULL, dismissedDoneLinesJson = :lines WHERE id = :id")
     abstract suspend fun clearDoneHint(id: Long, lines: String)
@@ -289,7 +300,7 @@ abstract class MemoryDao {
         ORDER BY l.startAt, l.id""")
     protected abstract suspend fun rhythmSpans(start: Long, end: Long): List<RhythmSpan>
 
-    @Query("SELECT startAt, endAt FROM memory_events WHERE deleted = 0 AND scene = '媒体' AND endAt > :start AND startAt < :end ORDER BY startAt")
+    @Query("SELECT startAt, endAt FROM memory_events WHERE deleted = 0 AND scene = '媒体' AND startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='memory_events'), 1e25) AND endAt > :start AND startAt < :end ORDER BY startAt")
     protected abstract suspend fun rhythmMedia(start: Long, end: Long): List<RhythmSpan>
 
     @Query("SELECT startAt, scene, peopleJson FROM memory_events WHERE deleted = 0 AND scene != '媒体' AND startAt >= :start AND startAt < :end ORDER BY startAt, id")
@@ -391,9 +402,9 @@ abstract class MemoryDao {
         AND (e.id IS NULL OR e.deleted = 0) ORDER BY l.startAt, l.id""")
     abstract suspend fun diaryLines(start: Long, end: Long): List<TranscriptLineEntity>
     @Query("""SELECT MAX(at) FROM (
-        SELECT startAt AS at FROM memory_events WHERE deleted = 0 AND (scene != '媒体' OR starred = 1)
-        UNION ALL SELECT l.startAt AS at FROM transcript_lines l JOIN segments s NOT INDEXED ON s.id = l.segmentId
-        LEFT JOIN memory_events e ON e.id = l.eventId WHERE :includeLines AND s.status = 'Done' AND l.text != '' AND (e.id IS NULL OR e.deleted = 0)
+        SELECT (SELECT startAt FROM memory_events WHERE deleted = 0 AND (scene != '媒体' OR starred = 1) ORDER BY startAt DESC LIMIT 1) AS at
+        UNION ALL SELECT (SELECT l.startAt FROM transcript_lines l INDEXED BY index_transcript_lines_startAt CROSS JOIN segments s ON s.id = l.segmentId
+        LEFT JOIN memory_events e ON e.id = l.eventId WHERE :includeLines AND s.status = 'Done' AND l.text != '' AND (e.id IS NULL OR e.deleted = 0) ORDER BY l.startAt DESC LIMIT 1)
     )""")
     abstract suspend fun latestDiaryAt(includeLines: Boolean): Long?
     @Query("UPDATE memory_events SET important = :important WHERE id = :id") abstract suspend fun setImportant(id: Long, important: Boolean)
@@ -442,7 +453,17 @@ abstract class MemoryDao {
     abstract suspend fun unmerge(id: Long)
 
     @Query("UPDATE memory_items SET mergedInto = :target WHERE deleted = 0 AND editedAt IS NULL AND (id = :id OR mergedInto = :id) AND :id != :target AND EXISTS (SELECT 1 FROM memory_items src WHERE src.id = :id AND src.deleted = 0 AND src.editedAt IS NULL) AND EXISTS (SELECT 1 FROM memory_items p WHERE p.id = :target AND p.deleted = 0 AND p.mergedInto IS NULL)")
-    abstract suspend fun mergeInto(id: Long, target: Long)
+    protected abstract suspend fun moveMergeChildren(id: Long, target: Long)
+
+    @Query("""UPDATE memory_items SET attributionUncertain = 0 WHERE id = :target AND attributionUncertain = 1
+        AND EXISTS (SELECT 1 FROM memory_items WHERE mergedInto = :target AND deleted = 0 AND attributionUncertain = 0)""")
+    protected abstract suspend fun inheritMergedAttribution(target: Long)
+
+    @Transaction
+    open suspend fun mergeInto(id: Long, target: Long) {
+        moveMergeChildren(id, target)
+        inheritMergedAttribution(target)
+    }
 
     @Query("""SELECT i.* FROM memory_items i LEFT JOIN memory_events e ON e.id = i.eventId
         WHERE (e.id IS NULL OR e.deleted = 0) AND i.deleted = 0 AND i.mergedInto IS NOT NULL AND NOT EXISTS (SELECT 1 FROM memory_items d WHERE d.id = i.mergedInto AND d.deleted = 1)
@@ -460,6 +481,7 @@ abstract class MemoryDao {
         orphanedMergedItems().groupBy { it.mergedInto }.values.forEach { survivors ->
             val first = survivors.first().id
             survivors.forEach { setMergeParent(it.id, if (it.id == first) null else first) }
+            inheritMergedAttribution(first)
         }
     }
 

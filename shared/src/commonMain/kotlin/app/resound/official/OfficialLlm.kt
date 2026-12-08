@@ -8,7 +8,12 @@ import app.resound.net.NetReply
 import app.resound.net.NetSseParser
 import app.resound.net.NetStreamReply
 import app.resound.net.NetworkTrace
+import app.resound.net.ServiceErrorKind
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.utils.io.ByteReadChannel
+import app.resound.net.SSE_LINE_BYTES
+import app.resound.net.fitsSseLine
 import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -29,10 +34,17 @@ import kotlin.coroutines.coroutineContext
 
 /** 整理批次重试沿用已有在途凭据。问问的每次模型调用有独立编号。 */
 class OfficialLlmRequest(
-    val feature: OfficialFeature,
+    val feature: OfficialPurpose,
     val requestId: String? = null,
+    val deterministic: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<OfficialLlmRequest>
+}
+
+/** 计划组需要稳定复现查询和证据回答。预查及别的官方用途沿用服务默认值。 */
+object OfficialAskPlan : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<OfficialAskPlan>
+    const val TEMPERATURE = 0.1
 }
 
 class OfficialLlm(
@@ -43,6 +55,7 @@ class OfficialLlm(
     private val now: () -> Long,
     /** 服务端开了体验通道时，体验点走单独的服务商：按处理方名单判断，用体验点的请求带上 experienceConsent */
     private val experienceChannel: Boolean = false,
+    private val socketTimedOut: (IOException) -> Boolean = { false },
     private val newRequestId: () -> String,
 ) {
     val featureBlockers = client.featureBlockers
@@ -75,8 +88,9 @@ class OfficialLlm(
     }
 
     suspend fun stream(messages: String, onText: (String) -> Unit, onUsage: (Long, Long) -> Unit,
-                       trace: NetworkTrace?): NetStreamReply =
-        complete(OfficialFeature.Ask, null, Json.parseToJsonElement(messages).jsonArray, stream = true, trace = trace) { type, source, inspect ->
+                       trace: NetworkTrace?, tools: String = "[]"): NetStreamReply =
+        complete(OfficialFeature.Ask, null, Json.parseToJsonElement(messages).jsonArray, stream = true, trace = trace,
+            tools = Json.parseToJsonElement(tools).jsonArray) { type, source, inspect ->
             if (type?.substringBefore(';')?.trim()?.equals("application/json", ignoreCase = true) == true) {
                 val reply = jsonReply(inspect(source.readOfficialText()), trace)
                 onUsage(reply.promptTokens, reply.completionTokens)
@@ -91,8 +105,8 @@ class OfficialLlm(
             }, onUsage, trace, inspectFrame = { inspect(it) })
             try {
                 while (!parser.done) {
-                    val line = source.readUTF8Line(256_000) ?: throw OfficialException(OfficialError.Network)
-                    if (line.encodeToByteArray().size > 256_000) throw NetLlmException(NetLlmError.Format)
+                    val line = source.readUTF8Line(SSE_LINE_BYTES) ?: throw OfficialException(OfficialError.Network)
+                    if (!line.fitsSseLine()) throw NetLlmException(NetLlmError.Format)
                     try {
                         parser.line(line)
                     } catch (e: NetLlmException) {
@@ -124,7 +138,8 @@ class OfficialLlm(
     }
 
     private suspend fun <T> complete(
-        feature: OfficialFeature, requestId: String?, messages: JsonArray, stream: Boolean, trace: NetworkTrace?,
+        feature: OfficialPurpose, requestId: String?, messages: JsonArray, stream: Boolean, trace: NetworkTrace?,
+        tools: JsonArray? = null,
         read: suspend (String?, ByteReadChannel, (String) -> JsonObject) -> T,
     ): T = withContext(dispatcher) {
         val config = client.resolveConfig()
@@ -156,25 +171,43 @@ class OfficialLlm(
             }
             val body = buildJsonObject {
                 put("purpose", feature.wire)
+                put("splitPurposes", true)
+                if (feature == OfficialFeature.Digest && coroutineContext[OfficialLlmRequest]?.deterministic == true) {
+                    put("temperature", 0)
+                    put("top_k", 1)
+                }
                 if (usesExperience) put("experienceConsent", "v1")
                 put("requestId", requestId ?: newRequestId())
                 put("messages", messages)
+                if (!tools.isNullOrEmpty()) put("tools", tools)
                 put("stream", stream)
+                if (coroutineContext[OfficialAskPlan.Key] != null) put("temperature", OfficialAskPlan.TEMPERATURE)
+                coroutineContext[app.resound.ask.core.AskResponseFormat]?.let { put("response_format",it.format.element()) }
                 if (stream) putJsonObject("stream_options") { put("include_usage", true) }
                 else putJsonObject("response_format") { put("type", "json_object") }
             }
             submittedRevision = revision
-            val operation = if (feature == OfficialFeature.Ask) OfficialOperation.Ask else OfficialOperation.Digest
+            val operation = OfficialOperation.valueOf(feature.wire.replaceFirstChar(Char::uppercaseChar))
             requests.observe(operation) { responseTrace ->
-                requests.chat(config.api, body, revision, responseTrace) { status, contentType, source ->
+                requests.chat(config.api, body, revision, feature, responseTrace) { status, contentType, source ->
                     trace?.http(status)
                     fun inspect(data: String): JsonObject? = parseObject(data)?.also {
                         responseTrace.inspect(it)
                         acceptCharge(it, data, feature)
                     }
                     if (status !in 200..299) {
-                        val json = inspect(source.readOfficialText()) ?: throw OfficialException(OfficialError.Unknown)
-                        throw parseError(json)
+                        val payload = inspect(source.readOfficialText())
+                        if (!tools.isNullOrEmpty() && status == 400 &&
+                            (payload?.get("error") as? JsonObject)?.string("code") == "INVALID_REQUEST") {
+                            throw NetLlmException(NetLlmError.Format, status)
+                        }
+                        val error = payload?.let(::parseError) ?: OfficialException(OfficialError.Unknown)
+                        if (feature != OfficialFeature.Ask && (status == 408 || status == 504) &&
+                            error.error in setOf(OfficialError.Upstream, OfficialError.Unknown)) {
+                            throw NetLlmException(NetLlmError.OfficialTemporary, status, officialError = error.error,
+                                diagnosis = ServiceErrorKind.Timeout)
+                        }
+                        throw error
                     }
                     read(contentType, source) { data ->
                         val frame = inspect(data) ?: throw NetLlmException(NetLlmError.Format)
@@ -193,15 +226,20 @@ class OfficialLlm(
             throw e
         } catch (e: CancellationException) {
             throw e
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            if (feature != OfficialFeature.Ask &&
+                (e is HttpRequestTimeoutException || e is ConnectTimeoutException || socketTimedOut(e))) {
+                throw NetLlmException(NetLlmError.OfficialTemporary, detail = "暂时无法连接官方整理服务，请稍后再试",
+                    officialError = OfficialError.Network, diagnosis = ServiceErrorKind.Timeout)
+            }
             throw OfficialException(OfficialError.Network)
         }
     }
 
-    private fun acceptCharge(json: JsonObject, raw: String, feature: OfficialFeature) {
+    private fun acceptCharge(json: JsonObject, raw: String, feature: OfficialPurpose) {
         if ("taoecho_credit_charge" in json) {
             try {
-                parseOfficialCharge(raw, feature, now(), client.wallet.value)?.let { client.accept(it.wallet) }
+                parseOfficialCharge(raw, feature.group, now(), client.wallet.value)?.let { client.accept(it.wallet) }
             } catch (e: IllegalArgumentException) {
                 if ("error" !in json) throw NetLlmException(NetLlmError.Format)
             } catch (e: NoSuchElementException) {

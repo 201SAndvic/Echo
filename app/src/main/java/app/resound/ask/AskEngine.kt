@@ -36,7 +36,13 @@ class AskEngine(
     private val markFallback: (AskFailure, Boolean) -> Unit = { _, _ -> },
     private val recordFailure: (AskFailure) -> Unit = {},
     private val prefetch: suspend (String, AskContext?) -> AskContext = AskPrefetch(search)::read,
-    adaptivePrefetch: () -> AskPrefetchCore? = { null },
+    resolveStrategy: () -> app.resound.official.ResolvedStrategy? = { null },
+    planningChanged: (Boolean) -> Unit = {},
+    catalogReader: AskPrefetchCore? = null,
+    modelProfile: (() -> app.resound.ask.core.AskModelProfile)? = null,
+    observeQuestion: (app.resound.net.Obj) -> Unit = {},
+    strategyCustomized: Boolean = false,
+
 ) {
     data class Update(val text: String, val sources: List<AskSource>, val progress: String?, val error: String? = null, val proposal: ProposedChange? = null, val mode: AskMode = AskMode.Tools)
 
@@ -56,16 +62,31 @@ class AskEngine(
         { name, args, sources -> toolArguments { search(name, JSONObject(args), sources).toString() } }, usage,
         propose?.let { handler -> { args, sources -> toolArguments { handler(JSONObject(args), sources).toCore() } } },
         mode, { reason, actual -> markFallback(AskFailure.valueOf(reason.name), actual) },
-        { recordFailure(AskFailure.valueOf(it.name)) }, prefetch, adaptivePrefetch,
+        { recordFailure(AskFailure.valueOf(it.name)) }, prefetch, resolveStrategy, planningChanged, reader = catalogReader,
+        modelProfile = modelProfile, observeQuestion = observeQuestion, strategyCustomized = strategyCustomized,
     )
     suspend fun answer(system: String, history: List<AskMessage>, question: String, update: (Update) -> Unit) =
         answer(system, history, question, null, update)
     suspend fun answer(system: String, history: List<AskMessage>, question: String, context: AskContext?, update: (Update) -> Unit) {
-        try { core.answer(system, history, question, context) { value ->
-            update(Update(value.text, value.sources, value.progress, value.error, value.proposal?.let {
-                ProposedChange(it.action, it.operation, JSONObject(it.args), it.expected)
-            }, value.mode))
-        } } catch (e: NetLlmException) {
+        answerWithContext(system, history, question, { context?.forFollowUp(it) }, update)
+    }
+    internal suspend fun answerWithContext(system: String, history: List<AskMessage>, question: String,
+        loadContext: suspend (Boolean?) -> AskContext?, update: (Update) -> Unit) {
+        try {
+            // 与候选服务数量一致：初次作答加最多两次换服务重启。
+            repeat(3) { attempt ->
+                try {
+                    core.answerWithContext(system, history, question, loadContext) { value ->
+                        update(Update(value.text, value.sources, value.progress, value.error, value.proposal?.let {
+                            ProposedChange(it.action, it.operation, JSONObject(it.args), it.expected)
+                        }, value.mode))
+                    }
+                    return
+                } catch (_: app.resound.ask.core.AskServiceChanged) {
+                    if (attempt == 2) throw LlmException(LlmError.Server, detail = "问答服务连续切换，请重试")
+                }
+            }
+        } catch (e: NetLlmException) {
             val type = LlmError.valueOf(e.type.name)
             throw LlmException(type, e.status, e.detail ?: type.human,
                 e.usage?.let { LlmReply(it.content, it.promptTokens, it.completionTokens) }, e.truncated, officialError = e.officialError)
@@ -74,7 +95,7 @@ class AskEngine(
 }
 internal fun LlmException.toAskNet() = NetLlmException(NetLlmError.valueOf(type.name), status, detail,
     usage?.let { NetReply(it.content, it.promptTokens, it.completionTokens) }, truncated, officialError = officialError)
-private fun ProposedChange.toCore() = ChangeProposal(action, operation, args.toString(), expected)
+internal fun ProposedChange.toCore() = ChangeProposal(action, operation, args.toString(), expected)
 private inline fun <T> toolArguments(block: () -> T): T = try { block() }
 catch (e: org.json.JSONException) { throw AskArgumentFormatException(e) }
 catch (e: java.time.DateTimeException) { throw IllegalArgumentException(e) }

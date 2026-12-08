@@ -48,9 +48,9 @@ class Todo046Test {
         dao.insertEvent(event()); Unit
     }
     @After fun cleanup() { db.close(); root.deleteRecursively() }
-    private suspend fun line(id: Long = 1, eventId: Long? = 1): TranscriptLineEntity {
-        db.capture().segment(SegmentEntity(id, at, at + 10000, "mic", "synthetic.ogg", 100, "Done"))
-        val line = TranscriptLineEntity(id, id, at + 5000, at + 6000, "合成证据：已经办好了", null, "我", eventId)
+    private suspend fun line(id: Long = 1, eventId: Long? = 1, speaker: String? = "我", voice: String? = null): TranscriptLineEntity {
+        db.capture().segment(SegmentEntity(id, at, at + 10000, "mic", "synthetic-$id.ogg", 100, "Done"))
+        val line = TranscriptLineEntity(id, id, at + 5000, at + 6000, "合成证据：已经办好了", null, speaker, eventId, voiceInputJson = voice)
         db.transcribe().insertLines(listOf(line)); return line
     }
     private suspend fun snapshot() = db.push().snapshot(Long.MIN_VALUE, false)
@@ -106,6 +106,47 @@ class Todo046Test {
         val spec = JSONObject(File("src/main/assets/prompts/ask-sql.json").readText())
         assertEquals(0, AskTools(db, spec).execute("list_items", JSONObject(), mutableListOf()).getJSONArray("results").length())
         assertTrue(runCatching { AskContextReader(db).read(AskSource("item", 1, at, "", "")) }.isFailure)
+    }
+
+    @Test fun attributionSurvivesDigestAndUserActionsAndOthersPromisesAreNotTodos() = runBlocking {
+        val lines = listOf(line(1), line(2, speaker = null, voice = "{}"), line(3, speaker = null))
+        val reply = """{"events":[{"from":1,"to":3}],"items":[
+            {"line":1,"category":"待办","kind":"我要做","content":"准备纸张","attribution":"不确定"},
+            {"line":2,"category":"待办","kind":"我答应别人","content":"整理书架","attribution":"不确定"},
+            {"line":3,"category":"待办","kind":"别人答应我","who":"同事","content":"明天送钥匙","attribution":"明确"},
+            {"line":3,"category":"待办","kind":"我答应别人","content":"下班前回复同事","attribution":"明确"}]}"""
+        val parsed = DigestPrompt.parse(reply, lines, requireEvidence = true).second
+        // 待办只记负责人自己要做的事：别人答应负责人的不自动提取。
+        assertTrue(parsed.none { it.kind == "别人答应我" })
+        val refs = lines.map { it.id }
+        dao.saveDigest(listOf(event(0) to refs), { ids -> parsed.map { it.pendingEntity(ids.single(), at) } }, refs, at)
+        val pending = dao.pendingItems().first().sortedBy { it.lineId }
+        assertEquals(listOf(false, false, true), pending.map { it.attributionUncertain })
+        val promise = pending.last()
+        assertEquals("我答应别人", promise.kind)
+        dao.setItemStatus(promise.id, "Accepted", at + 1)
+        dao.updateContent(promise.id, "下班前回复", at + 2)
+        dao.setItemStatus(promise.id, "Done", at + 3)
+        assertTrue(dao.itemIncludingDeleted(promise.id)!!.attributionUncertain)
+    }
+
+    @Test fun recordDuplicatesAcrossCategoriesKeepOneAndMemoLosesToRecords() = runBlocking {
+        val categories = listOf("灵感", "关键信息", "决定", "知识", "备忘")
+        val memo = item(0, "备忘", "Pending").copy(content = "沿河修一条步道", attributionUncertain = true)
+        val records = categories.dropLast(1).map { category ->
+            item(0, category, "Pending").copy(content = "沿河修一条步道", attributionUncertain = true)
+        }
+        suspend fun save(batch: List<MemoryItemEntity>) =
+            dao.saveDigest(emptyList(), { batch }, emptyList(), at)
+        // 备忘排在最前也让位给记录类；同批里明确的重复项把已保留项确认为明确。
+        save(listOf(memo) + records + records + records.first().copy(attributionUncertain = false))
+        val first = dao.itemsByCategory(categories).first()
+        assertEquals(listOf("灵感"), first.map { it.category })
+        assertFalse(first.single().attributionUncertain)
+        // 跨批次：已有记录类时，新的同内容备忘和其他类别都不再新增。
+        save(listOf(memo.copy(attributionUncertain = false)) + records)
+        val after = dao.itemsByCategory(categories).first()
+        assertEquals(first.map { it.id }, after.map { it.id })
     }
 
     @Test fun redigestAndMergeNeverReviveDeletedOrOverwriteEdits() = runBlocking {
@@ -277,7 +318,7 @@ class Todo046Test {
         val values = mapOf("url" to "https://example.test/hook", "signSecret" to "synthetic")
         val runtime = SubscriptionRuntime(prefs(), File(root, "push"), { channel }, { channel to values },
             PushTransport(client), { _, _, _ -> }, { _, _, _ -> }, { clock }, { zone })
-        runtime.source = { _, _ -> snapshot() }
+        runtime.withFixtureSource { _, _ -> snapshot() }
         runtime.reminderSettings = { AppointmentReminders(eveningBefore = false) }
         runtime.configure(channel, true)
         assertTrue(runtime.scheduled(1)) // 第一条成功、第二条失败，交给 Worker 重试。

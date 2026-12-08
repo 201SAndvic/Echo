@@ -1,6 +1,7 @@
 package app.resound.digest.core
 
 import app.resound.digest.*
+import app.resound.digest.core.AnonSpeakers.withoutAnonSpeakers
 import app.resound.net.Obj as JSONObject
 import app.resound.net.Arr as JSONArray
 import kotlin.coroutines.cancellation.CancellationException
@@ -8,19 +9,23 @@ import kotlin.coroutines.cancellation.CancellationException
 /**
  * 整理结果的兜底合并：模型（尤其轻量模型）常按话题把一场连续的对话切成好几段。
  * 相邻、间隔很短、场合相同的事件合成一件：优先请模型按合并提示词重写标题摘要，失败或超出次数时机械拼接。
- * 提取项原样保留，改挂到合并后的事件上。纯逻辑，便于单元测试。
+ * 提取项改挂到合并后的事件上，同一项优先保留归属明确的依据。纯逻辑，便于单元测试。
  */
 object DigestCoalesce {
-    /** 两件事之间停不到 3 分钟，才可能是同一件事（切开的标准是停约 10 分钟，这里留足余量） */
-    const val MAX_GAP_MS = 3 * 60_000L
+    /** 两件事之间停不到这么久，才可能是同一件事；与“停多久算说完了”的默认值一致，调用方可按用户设置传入 */
+    const val MAX_GAP_MS = 10 * 60_000L
     /** 合并后的一件事最长 45 分钟，避免整个下午并成一件 */
     const val MAX_SPAN_MS = 45 * 60_000L
     /** 一批最多请模型重写几组，其余机械拼接 */
     const val MAX_MERGE_CALLS = 8
-    /** 只有 1～2 句的碎片，场景不同也并进紧挨着的事（媒体除外） */
+    /** 只有 1～2 句、或不到 2 分钟的碎片，场景不同也并进紧挨着的事（媒体除外）：碎不碎由程序保证，不靠模型守规矩 */
     private const val FRAGMENT_LINES = 2
+    private const val FRAGMENT_MS = 2 * 60_000L
+    private fun DigestPrompt.ParsedEvent.fragment() = lineIds.size <= FRAGMENT_LINES || endAt - startAt < FRAGMENT_MS
     private const val MEDIA = "媒体"
     private const val SELF = "我"
+
+    data class Limits(val gap: Long = MAX_GAP_MS, val span: Long = MAX_SPAN_MS, val calls: Int = MAX_MERGE_CALLS)
 
     /** 场景可由用户在提示词里自定义，这里只把空值记为“其他” */
     fun scene(raw: String?): String = raw?.trim()?.takeIf { it.isNotEmpty() } ?: "其他"
@@ -28,21 +33,22 @@ object DigestCoalesce {
     /** 按时间顺序把可以合并的相邻事件分组，返回每组的下标 */
     fun groups(events: List<DigestPrompt.ParsedEvent>): List<List<Int>> {
         val out = mutableListOf<MutableList<Int>>()
+        val limits = Limits()
         events.forEachIndexed { index, event ->
             val group = out.lastOrNull()
-            if (group != null && joins(events[group.first()], events[group.last()], event)) group += index
+            if (group != null && joins(events[group.first()], events[group.last()], event, limits)) group += index
             else out += mutableListOf(index)
         }
         return out
     }
 
-    private fun joins(first: DigestPrompt.ParsedEvent, previous: DigestPrompt.ParsedEvent, next: DigestPrompt.ParsedEvent): Boolean {
-        if (next.startAt - previous.endAt >= MAX_GAP_MS || next.endAt - first.startAt > MAX_SPAN_MS) return false
+    private fun joins(first: DigestPrompt.ParsedEvent, previous: DigestPrompt.ParsedEvent, next: DigestPrompt.ParsedEvent, limits: Limits): Boolean {
+        if (next.startAt - previous.endAt >= limits.gap || next.endAt - first.startAt > limits.span) return false
         if ((previous.scene == MEDIA) != (next.scene == MEDIA)) return false
         // 两边都叫得出人、却没有一个共同的人：换了一拨人，不合并
         val a = previous.people.filter { it != SELF }.toSet(); val b = next.people.filter { it != SELF }.toSet()
         if (a.isNotEmpty() && b.isNotEmpty() && a.intersect(b).isEmpty()) return false
-        return previous.scene == next.scene || previous.lineIds.size <= FRAGMENT_LINES || next.lineIds.size <= FRAGMENT_LINES
+        return previous.scene == next.scene || previous.fragment() || next.fragment()
     }
 
     /** 不请模型时的拼接：标题、场景、情绪取句子最多的那件，摘要与要点按时间合并去重 */
@@ -83,7 +89,7 @@ object DigestCoalesce {
             emotion = detail.optStringOrNull("emotion") ?: fallback.emotion,
             intensity = detail.optInt("intensity", 0).takeIf { it in 1..5 } ?: fallback.intensity,
             important = detail.optBoolean("important", false) || fallback.important,
-        )
+        ).withoutAnonSpeakers()
     }.getOrNull()
 
     /**
@@ -94,22 +100,48 @@ object DigestCoalesce {
         events: List<DigestPrompt.ParsedEvent>,
         items: List<DigestPrompt.ParsedItem>,
         merge: (suspend (Int, List<DigestPrompt.ParsedEvent>) -> String?)? = null,
+    ): Pair<List<DigestPrompt.ParsedEvent>, List<DigestPrompt.ParsedItem>> = coalesceResolved(events, items, { Limits() }) { index, _, group ->
+        val parts = group(Limits())
+        val reply = try { merge?.invoke(index, parts) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        MergeResult(parts.size, reply?.let { parseMerged(it, parts) })
+    }
+
+    data class MergeResult(val size: Int, val event: DigestPrompt.ParsedEvent?)
+
+    /** 备用服务可以按自己的限制重新选择本组，已处理的组不受影响。 */
+    suspend fun coalesceResolved(
+        events: List<DigestPrompt.ParsedEvent>,
+        items: List<DigestPrompt.ParsedItem>,
+        limits: () -> Limits,
+        merge: suspend (Int, Int, (Limits) -> List<DigestPrompt.ParsedEvent>) -> MergeResult?,
     ): Pair<List<DigestPrompt.ParsedEvent>, List<DigestPrompt.ParsedItem>> {
         val normalized = events.map { it.copy(scene = scene(it.scene)) }
-        val groups = groups(normalized)
-        if (groups.all { it.size == 1 }) return normalized to items
-        var calls = 0
-        val merged = groups.mapIndexed { index, group ->
-            val parts = group.map { normalized[it] }
-            if (parts.size == 1) return@mapIndexed parts.single()
-            val reply = if (merge != null && calls < MAX_MERGE_CALLS) {
-                calls++
-                try { merge(index, parts) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-            } else null
-            reply?.let { parseMerged(it, parts) } ?: mechanical(parts)
-        }
+        val merged = mutableListOf<DigestPrompt.ParsedEvent>()
         val owner = IntArray(normalized.size)
-        groups.forEachIndexed { index, group -> group.forEach { owner[it] = index } }
-        return merged to items.map { it.copy(eventIndex = owner[it.eventIndex]) }
+        var start = 0
+        var calls = 0
+        while (start < normalized.size) {
+            fun group(config: Limits): List<DigestPrompt.ParsedEvent> {
+                var end = start + 1
+                while (end < normalized.size && joins(normalized[start], normalized[end - 1], normalized[end], config)) end++
+                return normalized.subList(start, end)
+            }
+            val config = limits()
+            val parts = group(config)
+            val rewritten = if (parts.size > 1 && calls < config.calls) merge(merged.size, calls, ::group) else null
+            val actual = rewritten?.let { normalized.subList(start, start + it.size) } ?: parts
+            if (rewritten != null && actual.size > 1) calls++
+            for (index in start until start + actual.size) owner[index] = merged.size
+            merged += rewritten?.event ?: if (actual.size == 1) actual.single() else mechanical(actual)
+            start += actual.size
+        }
+        val attached = items.map { it.copy(eventIndex = owner[it.eventIndex]) }
+        return merged to if (merged.size == events.size) attached else distinctItems(attached)
+    }
+
+    private fun distinctItems(items: List<DigestPrompt.ParsedItem>): List<DigestPrompt.ParsedItem> {
+        return items.groupBy { it.copy(lineId = null, attributionUncertain = false) }.values.map { group ->
+            group.firstOrNull { !it.attributionUncertain } ?: group.first()
+        }
     }
 }

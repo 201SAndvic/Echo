@@ -34,6 +34,7 @@ internal class LocalProblemReports(
     override suspend fun export(): File = withContext(Dispatchers.IO) {
         @Suppress("DEPRECATION") val installed = context.packageManager.getPackageInfo(context.packageName, 0)
         val at = Instant.now()
+        val storage = LocalStorageDiagnostics(context).dump()
         val diagnostics = stats.exportDiagnostics(includeUpdate = false)
         val envDiagnostics = if (app.resound.AppGraph.isEnvSoundReady)
             (app.resound.AppGraph.envSound as? app.resound.envsound.LocalEnvSoundRepository)?.diagnostics().orEmpty() else ""
@@ -56,6 +57,8 @@ internal class LocalProblemReports(
                 appendLine(app.resound.data.captureQueryStats.dump())
                 appendLine("\n整理与大模型诊断")
                 appendLine(runCatching { LlmProblemDiagnostics(context, memoryDao, failover).dump() }.getOrDefault("暂无"))
+                appendLine("\n整理体检（最近 7 天，按模型，仅计数）")
+                appendLine(runCatching { app.resound.digest.DigestHealthLog.dump(context) }.getOrDefault("暂无"))
                 appendLine("\n专题进度（最近 3 天，最多 10 个；不含原话和纪要内容）")
                 appendLine(runCatching { app.resound.topic.TopicCheckpointFiles.diagnostics(context) }.getOrDefault("暂无"))
                 appendLine("\n环境音识别"); appendLine(envDiagnostics)
@@ -65,6 +68,7 @@ internal class LocalProblemReports(
                 appendLine("\n更新诊断（下载安装最近 80 行 + 检查最近 6 次）")
                 appendLine(UpdateDiagnostics.dump(context))
                 appendLine("\n备份诊断（最近 50 行，含成功耗时）"); appendLine(app.resound.backup.BackupDiagnostics.dump(context))
+                appendLine("\n本机占用"); appendLine(storage)
                 appendLine("\n新手上手（仅本地计数与耗时）")
                 appendLine(app.resound.onboarding.LocalOnboarding.diagnostics(context.getSharedPreferences("onboarding", Context.MODE_PRIVATE)))
             }

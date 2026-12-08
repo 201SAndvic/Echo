@@ -55,8 +55,8 @@ internal class TopicFeature(val repository: RoomTopicRepository, val engine: Top
                     app.assets.open("skills/$id/prompt.md").bufferedReader().use { it.readText() }
             }, request = { system, user ->
                 val (preset, key) = settings.skillCredentials(null)
-                if (key.isBlank() && !settings.canUseWithoutKey(preset) && !settings.failover.hasBackup(preset)) throw LlmException(LlmError.Auth)
-                val reply = settings.failover.request("专题整理", db.memory(), UsagePurpose.Digest, settings.digestRequest(llm))(preset, key, system, user)
+                if (key.isBlank() && !settings.canUseWithoutKey(preset) && !settings.failover.hasBackup(preset, LlmUse.Topic.official)) throw LlmException(LlmError.Auth)
+                val reply = settings.failover.request(LlmUse.Topic, db.memory(), settings.digestRequest(llm))(preset, key, system, user)
                 withContext(NonCancellable) { db.memory().addUsage(LocalDate.now().toString(), reply.promptTokens, reply.completionTokens, UsagePurpose.Digest, reply.cachedTokens) }
                 reply
             }, hotwords, marks = db.marks()::overlapping)
@@ -65,9 +65,13 @@ internal class TopicFeature(val repository: RoomTopicRepository, val engine: Top
                     db.topics().get(id)?.row?.let { TopicNotifications.show(app, id, TopicReminder.Ready, TopicKind.valueOf(it.kind)) }
                 }
                     EmbeddingScheduler.enqueue(app) })
+            val maintenance=TopicMaintenance(db)
             repository.onChanged = {
-                val rows = db.topics().all()
-                checkpoints.retain(rows.filter { it.row.status != "Cancelled" }.map { it.row.id }.toSet())
+                val rows=db.topics().byStates(listOf("Scheduled","Running","Paused"))
+                maintenance.cleanup(
+                    first={ checkpoints.cleanExisting { id -> db.topics().get(id)?.row?.status } },
+                    check={ id -> if(db.topics().get(id)?.row?.status in setOf(null,"Cancelled")) checkpoints.remove(id) })
+
                 TopicAlarm(app).schedule(rows)
                 CaptureService.recheck()
                 CaptureService.refreshOngoing()
@@ -98,7 +102,7 @@ internal class TopicFeature(val repository: RoomTopicRepository, val engine: Top
                 }
             }
             app.scope.launch {
-                db.topics().observeLateTranscriptIds().distinctUntilChanged().collect { ids ->
+                db.invalidationTracker.createFlow("topics","topic_spans","transcript_lines","segments").map { maintenance.late() }.distinctUntilChanged().collect { ids ->
                     if (ids.isNotEmpty()) { checkpoints.refresh(ids.toSet()); TopicWork.enqueue(app, lateDone = true) }
                 }
             }
@@ -254,25 +258,36 @@ class TopicWork(context: Context, params: WorkerParameters) : CoroutineWorker(co
             val activeOnly = inputData.getBoolean("activeOnly", false)
             val cm = app.getSystemService(android.net.ConnectivityManager::class.java)
             val online = cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-            if (app.topics.engine.run(activeOnly, online) {
-                try { setForeground(getForegroundInfo()) } catch (e: CancellationException) { throw e } catch (caught: Exception) {
-                    FailureNotes.record("topic/TopicAndroid:foreground", caught)
+            // 后台常常拿不到前台服务，系统会在 10 分钟时强停任务，之后按次数拉长重试间隔，看起来就是“卡住”。
+            // 每轮最多跑 RUN_BUDGET：到点主动停下（每次模型请求成功即已落盘），立刻排下一轮接着做。
+            val pending = withTimeoutOrNull(RUN_BUDGET) {
+                app.topics.engine.run(activeOnly, online) {
+                    try { setForeground(getForegroundInfo()) } catch (e: CancellationException) { throw e } catch (caught: Exception) {
+                        FailureNotes.record("topic/TopicAndroid:foreground", caught)
+                    }
                 }
-            }) Result.retry() else Result.success()
+            }
+            when (pending) {
+                null -> { enqueue(app); Result.success() }
+                true -> Result.retry()
+                false -> Result.success()
+            }
         } catch (e: CancellationException) { throw e }
         catch (caught: Exception) {
             FailureNotes.record("topic/TopicAndroid.kt:233", caught)
             Result.retry() }
     }
     companion object {
+        /** 低于 WorkManager 对非前台任务的 10 分钟上限，留出收尾时间。 */
+        private const val RUN_BUDGET = 8 * 60_000L
         /** [lateDone]：有已完成专题收到新原话时才为它们排会后整理；否则只要存在已完成专题，每句转写都会白跑一轮。 */
         fun enqueue(context: Context, lateDone: Boolean = false) {
             val app = context.applicationContext as ResoundApp
             app.scope.launch {
-                val rows = app.database.topics().all()
+                val dao = app.database.topics()
                 for (activeOnly in listOf(true, false)) {
-                    val needed = rows.any { if (activeOnly) it.row.status in setOf("Running", "Paused")
-                        else it.row.status in setOf("Ended", "Summarizing") || lateDone && it.row.status == "Done" }
+                    val needed=if(activeOnly) dao.hasStates(listOf("Running","Paused"))
+                        else dao.hasStates(listOf("Ended","Summarizing")) || lateDone
                     if (!needed) continue
                     val manager = WorkManager.getInstance(context)
                     val name = if (activeOnly) "topic-blocks-live" else "topic-summaries"

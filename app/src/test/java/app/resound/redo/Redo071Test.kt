@@ -101,12 +101,14 @@ class Redo071Test {
         resultEdits().rename(1, "林清", "林青", false)
         val redo = RedoEngine(db, chooser, recognize = { _, _ -> error("只重新整理") }, digest = { lines, _ ->
             RedoDigest(listOf(event(0).copy(peopleJson = """["林清"]""") to lines.map { it.id })) { ids ->
-                listOf(item(0, ids.single(), "待办"))
+                listOf(item(0, ids.single(), "待办"), item(0, ids.single(), "约定"))
             }
         })
         run(redo)
         val event = db.redoData().events(0, 10000).single()
-        assertEquals("林青", db.redoData().items(listOf(event.id)).single().who)
+        val kept = db.redoData().items(listOf(event.id)).single()
+        assertEquals("约定", kept.category)
+        assertEquals("林青", kept.who)
         assertEquals(listOf("林青"), event.peopleJson.personNames())
     }
 
@@ -128,10 +130,11 @@ class Redo071Test {
     @Test fun mergeKeepsEarliestAndSourcesThenUndoesOnce() = runBlocking {
         seed()
         val dao = db.memory()
-        val rows = listOf(item(1, 1, "待办"), item(2, 1, "约定"), item(3, 1, "待办").copy(mergedInto = 2))
+        val rows = listOf(item(1, 1, "待办").copy(attributionUncertain = true), item(2, 1, "约定"), item(3, 1, "待办").copy(mergedInto = 2))
         dao.insertItems(rows)
         val edits = resultEdits()
         val merge = edits.merge(setOf(2, 1), "合并内容")!!
+        assertFalse(dao.itemIncludingDeleted(1)!!.attributionUncertain)
         assertEquals("合并内容", dao.itemIncludingDeleted(1)!!.content)
         assertEquals(listOf(2L, 3L), dao.mergedItems(1).first().map { it.lineId })
         assertTrue(edits.undo(merge))

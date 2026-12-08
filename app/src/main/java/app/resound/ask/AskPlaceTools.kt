@@ -20,8 +20,8 @@ class AskPlaceTools(
     private val zone: ZoneId = ZoneId.systemDefault(),
 ) {
     private val core = AskPlaceToolsCore(tools.core, enabled, staysAt, placesDuring, kotlinx.datetime.TimeZone.of(zone.id))
-    suspend fun execute(name: String, args: JSONObject, sources: MutableList<AskSource>): JSONObject =
-        JSONObject(core.execute(name, args.toString(), sources))
+    suspend fun execute(name: String, args: JSONObject, sources: MutableList<AskSource>, forCatalog: Boolean = false): JSONObject =
+        JSONObject(core.execute(name, args.toString(), sources, forCatalog))
 }
 
 /**
@@ -42,7 +42,7 @@ class CachedAskPlaces(
 
     suspend fun placesDuring(from: Long, to: Long): List<PlaceAt> {
         if (!enabled() || from >= to) return emptyList()
-        val bounds = database.readSql("SELECT MIN(at), MAX(at) FROM location_points") {
+        val bounds = database.readSql("SELECT (SELECT MIN(at) FROM location_points), (SELECT MAX(at) FROM location_points)") {
             if (!it.step() || it.isNull(0)) null else it.getLong(0) to it.getLong(1)
         } ?: return emptyList()
         val start = maxOf(from, bounds.first)

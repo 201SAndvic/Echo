@@ -842,8 +842,10 @@ private fun FailedActions(reason: String, retry: (() -> Unit)?, onDelete: () -> 
         if (retry != null) { Pill("重试", filled = false, onClick = retry); Spacer(Modifier.width(8.dp)) }
         Text(if (armed) "确认删除" else "删除", style = RsType.subhead.copy(fontWeight = FontWeight.Medium),
             color = if (armed) Color.White else c.critical,
-            modifier = Modifier.clip(CircleShape).background(if (armed) c.critical else c.critical.copy(alpha = 0.08f))
-                .springClick { if (armed) onDelete() else armed = true }.padding(horizontal = 14.dp, vertical = 8.dp))
+            maxLines = 1,
+            // 同待办多选的删除：缩放在外、背景按形状画，避免真机上红底丢失只剩白字
+            modifier = Modifier.springClick { if (armed) onDelete() else armed = true }
+                .background(if (armed) c.critical else c.critical.copy(alpha = 0.08f), CircleShape).padding(horizontal = 14.dp, vertical = 8.dp))
     }
 }
 
@@ -891,11 +893,11 @@ fun SpeakerLines(lines: List<TranscriptLine>) {
     val editScope = rememberCoroutineScope()
     val playSource = LocalPlaySource.current
     // 哪些录音段还有原声：有的在时间旁显示 ▶，点句子就从这句播起
-    val playable by androidx.compose.runtime.produceState(emptySet<Long>(), lines) {
-        value = if (app.resound.AppGraph.isOriginalAudioReady) runCatching {
-            app.resound.AppGraph.originalAudio.available(lines.map { it.segmentId }.filter { it > 0 }.toSet())
-        }.getOrDefault(emptySet()) else emptySet()
+    // null 表示还没查到（加载中或查询失败），不能当成"没有原声"
+    val audioState by androidx.compose.runtime.produceState<Set<Long>?>(null, lines) {
+        value = AudioAvailability.of(lines.map { it.segmentId }.filter { it > 0 }.toSet())
     }
+    val playable = audioState.orEmpty()
     // 卡 205：外放期间的句子标“外放”（只标记、不过滤），有 App/节目名就带上
     val playbackLines by androidx.compose.runtime.produceState(emptyMap<Long, app.resound.transcribe.SentencePlayback>(), lines) {
         val source = runCatching { app.resound.AppGraph.playbackSentences }.getOrNull()
@@ -906,8 +908,10 @@ fun SpeakerLines(lines: List<TranscriptLine>) {
     fun tap(line: TranscriptLine) {
         when {
             LinePlayer.currentLineId == line.id -> LinePlayer.toggle()
-            line.segmentId in playable -> LinePlayer.play(context, lines, lines.indexOf(line), playSource)
-            line.segmentId > 0 -> Toast.makeText(context, "这段录音已过保留期，只剩文字", Toast.LENGTH_SHORT).show()
+            // 还不知道有没有原声：直接交给播放器去找，找不到它会说明原因
+            line.segmentId in playable || (audioState == null && line.segmentId > 0) ->
+                LinePlayer.play(context, lines, lines.indexOf(line), playSource)
+            line.segmentId > 0 -> Toast.makeText(context, AudioAvailability.goneReason(line.startAt) + "，只剩文字", Toast.LENGTH_SHORT).show()
         }
     }
     hotwordFrom?.let { text -> AddHotwordSheet(text) { hotwordFrom = null } }

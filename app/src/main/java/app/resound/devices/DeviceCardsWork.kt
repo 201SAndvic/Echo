@@ -57,7 +57,7 @@ internal fun createDeviceCards(context: Context): RemoteDeviceCards {
         FailureNotes.record("devices/DeviceCardsWork.kt:50", it)
     }.getOrElse { report("official_key_missing"); byteArrayOf() }
     // 设备卡的 minApp 按上游驱动版本比较，独立于 Echo 的日期发行版本。
-    return RemoteDeviceCards(bundled, AndroidCardsStore(context), key, "0.7.3", report)
+    return RemoteDeviceCards(bundled, AndroidCardsStore(context), key, "0.8.2", report)
 }
 
 class DeviceCardsWork(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {

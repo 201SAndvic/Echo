@@ -1,0 +1,20 @@
+{
+  "night_clips": "本地回听音频和识别特征，只公开已确认的文字结果。",
+  "night_envelope": "响度曲线用于本地绘图。",
+  "night_feedback": "本地纠错和训练样本，由夜间事件反映纠正结果。",
+  "night_personal": "个人判定器的训练参数留在本机。",
+  "night_notice": "夜间提醒的频率与静音状态。",
+  "import_fingerprints": "导入去重用的文件指纹。",
+  "folder_observations": "目录扫描与防止重复导入的内部状态。",
+  "privacy_file_cleanup": "隐私删除后的文件清理队列。",
+  "thing_watch_state": "自动发现物品任务的水位和失败重试状态。",
+  "redo_snapshot": "重新整理时恢复事务的数据副本。",
+  "history_bounds": "区间检索的最大跨度及未结束专题索引。",
+  "asr_usage": "转写请求的运行计数。",
+  "asr_attempts": "转写诊断与重试日志。",
+  "llm_usage_v2": "请求运行计数。",
+  "voiceprint_samples": "本机识别使用的声纹特征。",
+  "voiceprint_exclusions": "说话人识别的内部排除规则。",
+  "digest_pending": "整理结果待提交的队列。",
+  "skill_runs": "技能执行的诊断和重试记录。"
+}

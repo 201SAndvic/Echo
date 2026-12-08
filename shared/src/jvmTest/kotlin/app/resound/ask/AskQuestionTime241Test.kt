@@ -11,6 +11,30 @@ import org.junit.Test
 class AskQuestionTime241Test {
     private val today = LocalDate(2026, 12, 2)
 
+    @Test fun wholeWordsAfterWeekRemainInTheQuestion() {
+        for (word in listOf("一共","一直","一起","一下","一般","一定","一些","三次","天气","日程")) {
+            val parsed = AskQuestionTime.parse("本周${word}讨论",today)
+            assertEquals(word,7,parsed.windows.single().days)
+            assertTrue(word in parsed.withoutTime)
+        }
+        assertEquals(1,AskQuestionTime.parse("这周一上午",today).windows.single().days)
+        assertEquals("2026-11-30 12:00",AskQuestionTime.parse("这周一下午",today).windows.single().filters().getString("from"))
+        val evening = AskQuestionTime.parse("昨晚",today).windows.single()
+        assertEquals("2026-12-01",evening.sourceRange("sleep").from)
+        assertEquals("2026-12-01 18:00",evening.sourceRange("events").from)
+        assertEquals("2026-12-01 22:00",AskQuestionTime.parse("昨晚十点",today).windows.single().sourceRange("sleep").from)
+    }
+
+    @Test fun onlyRollingWholeNightsEndYesterday() {
+        for ((question, bounds) in mapOf("最近一周" to ("2026-11-25" to "2026-12-01"),
+            "最近三天" to ("2026-11-29" to "2026-12-01"), "这周" to ("2026-11-30" to "2026-12-06"),
+            "昨晚" to ("2026-12-01" to "2026-12-01"), "11月18日晚上" to ("2026-11-18" to "2026-11-18"))) {
+            val window = AskQuestionTime.parse(question,today).windows.single()
+            val range = window.sourceRange("sleep")
+            assertEquals(question,bounds,range.from to range.to)
+        }
+    }
+
     @Test fun relativeDatesAndAliasesUseMondayAndCalendarBoundaries() {
         val cases = listOf(
             Triple("今天", "2026-12-02", "2026-12-02"),
@@ -45,12 +69,13 @@ class AskQuestionTime241Test {
         val cases = listOf(
             Triple("今天早上", "06:00", "08:59"),
             Triple("早上", "06:00", "08:59"),
-            Triple("上午", "00:00", "11:59"),
+            Triple("上午", "06:00", "11:59"),
             Triple("中午", "11:00", "13:59"),
             Triple("下午", "12:00", "17:59"),
             Triple("傍晚", "17:00", "18:59"),
             Triple("晚上", "18:00", "23:59"),
             Triple("凌晨", "00:00", "05:59"),
+            Triple("深夜", "23:00", "23:59"),
             Triple("半夜", "00:00", "02:59"),
         )
         for ((expression, from, to) in cases) {
@@ -72,11 +97,31 @@ class AskQuestionTime241Test {
 
     @Test fun disjointPeriodsKeepTheirGapsAndInvalidDatesDoNotCrash() {
         val parsed = AskQuestionTime.parse("周一和上周三上午开会说了什么", today)
-        assertEquals(listOf("2026-11-25 00:00", "2026-11-30 00:00"), parsed.windows.map { it.filters().getString("from") })
+        assertEquals(listOf("2026-11-25 06:00", "2026-11-30 00:00"), parsed.windows.map { it.filters().getString("from") })
         assertEquals("2026-11-25 11:59", parsed.windows.first().filters().getString("to"))
         assertEquals(3, AskQuestionTime.parse("周一到周三", today).windows.single().days)
         assertTrue(AskQuestionTime.parse("2月30日的方案", today).windows.isEmpty())
         assertTrue(AskQuestionTime.parse("我的方案", today).windows.isEmpty())
+    }
+
+    @Test fun localClockUsesMinutePrecisionAndInheritsRangeContext() {
+        val cases = listOf(
+            Triple("下午两点", "14:00", "14:00"), Triple("下午三点多", "15:00", "15:59"),
+            Triple("09:42前后", "09:37", "09:47"), Triple("上午十点半左右", "10:25", "10:35"),
+            Triple("傍晚五点前后", "16:55", "17:05"), Triple("中午一点零二分到零八分", "13:02", "13:08"),
+            Triple("下午四点到五点", "16:00", "17:00"),
+        )
+        for ((text, from, to) in cases) {
+            val parsed = AskQuestionTime.parse("昨天${text}样机", today)
+            assertEquals("样机", parsed.withoutTime.trim())
+            val range = parsed.windows.single().filters()
+            assertEquals(text, "2026-12-01 $from", range.getString("from"))
+            assertEquals(text, "2026-12-01 $to", range.getString("to"))
+        }
+        val midnight = AskQuestionTime.parse("今天00:02前后", today).windows.single().filters()
+        assertEquals("2026-12-01 23:57", midnight.getString("from"))
+        assertEquals("2026-12-02 00:07", midnight.getString("to"))
+        assertEquals(3, AskQuestionTime.parse("近三天傍晚", today).windows.size)
     }
 
     @Test fun keywordsPreserveTermsAndAddShortHanFragmentsWithinToolLimit() {

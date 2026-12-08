@@ -481,17 +481,16 @@ private fun Header(date: LocalDate, themeMode: ThemeMode, onThemeMode: (ThemeMod
 
 /** 这一轮走到哪一步：第几步、做什么、做到第几段。转写段数在 runner 刚开始时可能还没报，先用转写队列的数 */
 internal fun stageLine(p: app.resound.PipelineProgress.State, runDone: Int, runTotal: Int): String {
-    val steps = Stage.Digest.step
     return when (val stage = p.stage) {
         null -> ""
         Stage.Queued -> "已排队 · ${p.detail ?: "马上开始…"}"
         Stage.Transcribe -> {
             val total = if (p.total > 0) p.total else runTotal
             val done = if (p.total > 0) p.done else runDone
-            "第 1/$steps 步 · 转写录音" + if (total > 0) " ${minOf(done + 1, total)}/$total 段" else ""
+            "正在转写录音" + if (total > 0) " ${minOf(done + 1, total)}/$total 段" else ""
         }
-        Stage.Voiceprint -> "第 2/$steps 步 · 识别说话人" + if (p.total > 0) " ${minOf(p.done + 1, p.total)}/${p.total} 段" else ""
-        Stage.Digest -> "第 3/$steps 步 · ${stage.title}"
+        Stage.Voiceprint -> "正在识别说话人" + if (p.total > 0) " ${minOf(p.done + 1, p.total)}/${p.total} 段" else ""
+        Stage.Digest -> stage.title
         Stage.Skills -> "收尾 · ${stage.title}"
     }
 }
@@ -1192,7 +1191,7 @@ private fun SourceAudioButton(source: app.resound.transcribe.TranscriptLine, lin
     // 一件事常跨几段录音，各段按转写完成时间分别到期：这句那段清掉了，同一件事后面的段可能还在
     val avail by androidx.compose.runtime.produceState<Set<Long>?>(null, source.segmentId, lines) {
         val ids = (lines.map { it.segmentId } + source.segmentId).filter { it > 0 }.toSet()
-        value = if (app.resound.AppGraph.isOriginalAudioReady) runCatching { app.resound.AppGraph.originalAudio.available(ids) }.getOrDefault(emptySet()) else emptySet()
+        value = app.resound.ui.transcript.AudioAvailability.of(ids)
     }
     val play: (Int, Long) -> Unit = { from, lead0 -> app.resound.ui.transcript.LinePlayer.play(context, lines, from, event?.let { app.resound.ui.transcript.PlaySource.Event(it) }, leadMillis = lead0) }
     val a = avail
@@ -1205,7 +1204,7 @@ private fun SourceAudioButton(source: app.resound.transcribe.TranscriptLine, lin
             PlayChip("▶ 听这件事") { play(firstAvailable, 0L) }
             Text("这句的录音已清理", style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(top = 2.dp))
         }
-        else -> Text("原声已过保留期", style = RsType.caption, color = c.textTertiary)
+        else -> Text(app.resound.ui.transcript.AudioAvailability.goneReason(source.startAt), style = RsType.caption, color = c.textTertiary)
     }
 }
 

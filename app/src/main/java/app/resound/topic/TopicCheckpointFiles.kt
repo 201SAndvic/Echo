@@ -81,17 +81,15 @@ internal class TopicCheckpointFiles(context: Context, private val currentRevisio
     } }
     override suspend fun remove(id: Long) = withContext(Dispatchers.IO) { mutex.withLock { epochs[id] = (epochs[id] ?: 0L) + 1; AtomicFile(file(id)).delete(); changes.value = changes.value + 1 } }
     /** 只校验磁盘上已有的检查点；不再因整场原话变化删除有效块。 */
-    suspend fun refresh(ids: Set<Long>? = null) = withContext(Dispatchers.IO) {
-        val selected = ids ?: dir.listFiles()?.filter { it.extension == "json" }
-            ?.mapNotNull { it.nameWithoutExtension.toLongOrNull() }.orEmpty().toSet()
-        selected.forEach { read(it) }
+    suspend fun refresh(@Suppress("UNUSED_PARAMETER") ids: Set<Long>? = null) {
+        // 已订阅的专题会按编号重读文件。没有订阅者时只发出变化通知。
         changes.value = changes.value + 1
     }
-    suspend fun retain(ids: Set<Long>) = withContext(Dispatchers.IO) {
-        dir.listFiles()?.filter { it.extension == "json" }?.forEach {
-            it.nameWithoutExtension.toLongOrNull()?.let { id -> if (id !in ids) remove(id) else read(id) }
+    suspend fun cleanExisting(status: suspend (Long)->String?) = withContext(Dispatchers.IO) {
+        dir.listFiles()?.filter { it.extension=="json" }?.forEach { f ->
+            val id=f.nameWithoutExtension.toLongOrNull()
+            if(id!=null && status(id) in setOf(null,"Cancelled")) remove(id)
         }
-        changes.value = changes.value + 1
     }
 }
 internal fun topicHash(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -100,6 +98,7 @@ internal fun topicFailure(e: Throwable): TopicFailure = when (e) {
     is app.resound.skills.core.SkillFormatException, is IllegalArgumentException -> TopicFailure(TopicFailureKind.Format, "模型回答格式或字段不符合要求")
     is app.resound.net.NetLlmException -> topicFailure(LlmException(LlmError.valueOf(e.type.name), e.status, truncated = e.truncated))
     is TopicRequestBudgetExceeded -> TopicFailure(TopicFailureKind.Permanent, "本轮请求达到上限，已保存进度，请稍后继续")
+    is TopicOutputCutOff -> TopicFailure(TopicFailureKind.Capacity, "模型输出未完成")
     is LlmInputLimitException -> TopicFailure(TopicFailureKind.Capacity, "本段内容超过模型容量，请换模型后继续")
     is LlmException -> when {
         e.type == LlmError.TooSlow -> TopicFailure(TopicFailureKind.Capacity, e.detail)

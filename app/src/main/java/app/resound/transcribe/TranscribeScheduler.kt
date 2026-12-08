@@ -6,6 +6,7 @@ import android.os.BatteryManager
 import androidx.work.*
 import app.resound.PipelineProgress
 import app.resound.capture.CaptureTuning
+import app.resound.diagnostics.FailureNotes
 import app.resound.digest.*
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -44,18 +45,33 @@ class TranscribeScheduler(private val context: Context, private val settings: Tr
     fun runNow() = enqueueNow(manualDigest = false)
     fun runDigestNow() = enqueueNow(manualDigest = true)
     private fun enqueueNow(manualDigest: Boolean) {
-        PipelineProgress.queued(waitingReason() ?: "马上开始…")
+        PipelineProgress.queued(if (manualDigest) "马上开始…" else waitingReason() ?: "马上开始…")
         Thread {
-            val running = runCatching {
-                manager.getWorkInfosForUniqueWork(IMMEDIATE).get().any { it.state == WorkInfo.State.RUNNING }
-            }.getOrDefault(false)
-            manager.enqueueUniqueWork(IMMEDIATE, if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE,
-                OneTimeWorkRequestBuilder<TranscribeWork>().setConstraints(constraints()).addTag(TAG)
-                    .apply { if (manualDigest) addTag(TranscribeWork.MANUAL_DIGEST) }
-                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES).build())
+            try {
+                synchronized(immediateLock) {
+                    val work = manager.getWorkInfosForUniqueWork(IMMEDIATE).get()
+                    // 补处理也走 full，但不能因此替换用户已经排队的重试意图。
+                    if (!manualDigest && work.any { !it.state.isFinished && TranscribeWork.MANUAL_DIGEST in it.tags &&
+                            it.state != WorkInfo.State.RUNNING }) return@synchronized
+                    val running = work.any { it.state == WorkInfo.State.RUNNING }
+                    manager.enqueueUniqueWork(IMMEDIATE, if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE,
+                        immediateRequest(manualDigest)).result.get()
+                }
+            } catch (e: Exception) {
+                FailureNotes.record("pipeline/立即任务入队", e)
+                PipelineProgress.queued("未能排队，请点重试整理")
+            }
         }.start()
     }
+
+    private fun immediateRequest(manual: Boolean, id: java.util.UUID? = null) =
+        OneTimeWorkRequestBuilder<TranscribeWork>().addTag(TAG).apply {
+            if (id != null) setId(id)
+            // 手动重放缓存可离线执行。转写和新整理请求各自在发出前检查网络条件。
+            if (manual) addTag(TranscribeWork.MANUAL_DIGEST) else setConstraints(constraints())
+        }.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES).build()
+
     /** 点了马上跑但条件不满足时，给人看的原因；满足返回 null */
     private fun waitingReason(): String? {
         if (advanced?.queueCanRunOffline == true) return null
@@ -72,11 +88,7 @@ class TranscribeScheduler(private val context: Context, private val settings: Tr
         scope.launch(Dispatchers.IO) {
             // 已排队的立即任务同步新网络约束，不取消正在上传的片段。
             manager.getWorkInfosForUniqueWork(IMMEDIATE).get().filter { it.state == WorkInfo.State.ENQUEUED }.forEach {
-                manager.updateWork(OneTimeWorkRequestBuilder<TranscribeWork>().setId(it.id)
-                    .setConstraints(constraints()).addTag(TAG)
-                    .apply { if (TranscribeWork.MANUAL_DIGEST in it.tags) addTag(TranscribeWork.MANUAL_DIGEST) }
-                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES).build()).get()
+                manager.updateWork(immediateRequest(TranscribeWork.MANUAL_DIGEST in it.tags, it.id)).get()
             }
         }
     }
@@ -99,22 +111,28 @@ class TranscribeScheduler(private val context: Context, private val settings: Tr
     }
     /** 设置/系统时钟改变后重新调度；进程启动和闹钟接续不取消已触发的任务。 */
     fun timingChanged() { manager.cancelAllWorkByTag(TIMED_TAG); scheduleDigest() }
-    /** 每存好一段录音调用；锁屏未充电攒批，低电/偏热仍交给原周期兜底。 */
+    /** 每存好一段录音调用。可能在本机推理的队列锁屏未充电时攒批，低电或偏热时交给周期兜底。 */
     suspend fun segmentSaved(pendingMillis: Long) = earlyMutex.withLock {
         if (!queueReady || !EarlyTranscribe.deviceAllows(context, realtime, pendingMillis)) return@withLock
         enqueueEarly(EarlyTranscribe.shouldBatch(
             context.getSystemService(PowerManager::class.java).isInteractive,
-            context.getSystemService(BatteryManager::class.java).isCharging))
+            context.getSystemService(BatteryManager::class.java).isCharging,
+            mayRunLocally = advanced?.queueCanRunOffline == true))
     }
 
-    private fun enqueueEarly(batch: Boolean) {
-        val infos = manager.getWorkInfosForUniqueWork(EARLY_WORK).get()
+    // 单独排队，云端任务退避时也能按时开始本机批次。
+    internal suspend fun enqueueDeferredBatch() = earlyMutex.withLock {
+        enqueueEarly(batch = true, name = BATCH_TAG)
+    }
+
+    private fun enqueueEarly(batch: Boolean, name: String = EARLY_WORK) {
+        val infos = manager.getWorkInfosForUniqueWork(name).get()
         val running = infos.any { it.state == WorkInfo.State.RUNNING }
         val waitingBatch = infos.any { BATCH_TAG in it.tags &&
             it.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED) }
         // 正在跑时仍补一轮，但已有等待批次就合并进去，避免每段追加一个空批次。
         val append = running && !(batch && waitingBatch)
-        manager.enqueueUniqueWork(EARLY_WORK, if (append) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
+        manager.enqueueUniqueWork(name, if (append) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
             earlyRequest(constraints(), batch)).result.get()
     }
 
@@ -122,21 +140,22 @@ class TranscribeScheduler(private val context: Context, private val settings: Tr
     suspend fun resumeWaitingBatch(action: String?) = earlyMutex.withLock {
         if (action != android.content.Intent.ACTION_SCREEN_ON && action != android.content.Intent.ACTION_POWER_CONNECTED) return@withLock
         if (!realtime || !queueReady) return@withLock
-        val infos = manager.getWorkInfosForUniqueWork(EARLY_WORK).get()
-        val waiting = infos.filter { BATCH_TAG in it.tags &&
-            it.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED) }
-        if (waiting.isEmpty()) return@withLock
-        // 原位替换等待任务的请求参数，去掉延迟并加急。即使查询后它刚开始运行，
-        // updateWork 也不会取消该轮推理；BLOCKED 任务保留父依赖，父轮结束即可接上。
-        waiting.forEach { info ->
-            val updated = runCatching { manager.updateWork(earlyRequest(constraints(), id = info.id)).get() }
-            // 个别系统不允许原位改成加急：还在排队的就替换成立即执行（正在跑的不动，避免取消推理）
-            if (updated.isFailure && info.state == WorkInfo.State.ENQUEUED)
-                manager.enqueueUniqueWork(EARLY_WORK, ExistingWorkPolicy.REPLACE, earlyRequest(constraints()))
+        for (name in listOf(EARLY_WORK, BATCH_TAG)) {
+            val waiting = manager.getWorkInfosForUniqueWork(name).get().filter { BATCH_TAG in it.tags &&
+                it.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED) }
+            // 原位替换等待任务的请求参数，去掉延迟并加急。即使查询后它刚开始运行，
+            // updateWork 也不会取消该轮推理；BLOCKED 任务保留父依赖，父轮结束即可接上。
+            waiting.forEach { info ->
+                val updated = runCatching { manager.updateWork(earlyRequest(constraints(), id = info.id)).get() }
+                // 个别系统不允许原位改成加急：还在排队的就替换成立即执行（正在跑的不动，避免取消推理）
+                if (updated.isFailure && info.state == WorkInfo.State.ENQUEUED)
+                    manager.enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, earlyRequest(constraints()))
+            }
         }
     }
     fun observe() = manager.getWorkInfosByTagFlow(TAG)
     companion object {
+        private val immediateLock = Any()
         private val earlyMutex = Mutex()
         internal const val BATCH_TAG = "transcribe-early-batch"
         internal fun earlyRequest(constraints: Constraints, batch: Boolean = false,

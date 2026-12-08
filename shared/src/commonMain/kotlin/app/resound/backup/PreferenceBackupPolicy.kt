@@ -50,8 +50,10 @@ object PreferenceBackupPolicy {
         "official-settings" to "官方服务的处理方同意、点数兜底与官方转写开关，换机后需重新确认，不备份",
         "llm-batch-budget" to "每个模型的批次预算、成功计数与慢模型提示，本机自适应状态，不备份",
         "llm-stream-support" to "按服务商和模型记忆的 JSON 流式兼容能力，本机状态，不备份",
+        "digest-health" to "整理体检：最近 14 天按模型累加的结构计数，本机诊断状态，不备份",
         "night-log" to "夜里记录删除与取消的诊断行，只进问题记录，不备份",
         "skills-backfill-207" to "升级后会议纪要补跑的完成凭据，本机一次性状态，不备份",
+        "env-sound-history-284" to "历史环境音整理进度，仅对应本机当前数据库",
         "custom-asr-formats" to "自定义转写格式能力缓存，30 天重新探测，不备份",
         "recording-keep" to "长期保留录音的提醒节奏（空间不足通知每天一次、坚果云额度每月一次），本机状态，不备份",
         "custom-asr-verified" to "自定义转写测试通过的结论，按配置指纹存本机，恢复后需重新测试，不备份",
@@ -86,6 +88,7 @@ object PreferenceBackupPolicy {
         "things" to "寻物历史扫描初始化水位",
         "transcribe-queue" to "上次转写运行时间与错误",
         "update-popup" to "当前版本更新弹窗去重时间，真正的跳过/稍后设置在 app-update",
+        "topic-intro" to "专题说明卡片是否看过；换机后再看一次无妨",
         "update-times" to "更新检查和安装诊断",
     )
     val backedUp: Set<String> get() = settings.keys + secretPrefs

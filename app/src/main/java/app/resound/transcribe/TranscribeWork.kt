@@ -1,15 +1,30 @@
 package app.resound.transcribe
 
+import app.resound.digest.DigestRetryConsent
+import kotlinx.coroutines.withContext
 import android.content.Context
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.work.*
 import app.resound.ResoundApp
+import app.resound.diagnostics.FailureNotes
 import app.resound.scheduling.PipelineModes
 import app.resound.scheduling.PipelineRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+
+internal class DeferLocalAsr : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<DeferLocalAsr>
+    @Volatile var needsBatch = false
+}
 
 class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     // Android 10/11 的加急任务由 WorkManager 以前台服务实现。
@@ -30,22 +45,42 @@ class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWork
             periodic -> "系统周期"
             mode == MODE_TIMED -> "系统补漏"
             mode == MODE_REALTIME -> "实时转写"
-            else -> "手动"
+            request.manual -> "手动"
+            else -> "后台补处理"
         }
-        val result = app.pipelineScheduler.offer(source, mode, periodic,
-            manual = request.manual,
-            prepare = {
-                if (mode == MODE_REALTIME) {
-                    TranscribePowerDiagnostics.execution(app, inputData.getBoolean(BATCHED, false))
-                    BackgroundTranscribeDiagnostics.delayed(applicationContext, inputData)
-                    null
-                } else {
-                    try { setForeground(getForegroundInfo()); null }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { "前台通知未获准：${e.javaClass.simpleName}" }
+        val batched = inputData.getBoolean(BATCHED, false)
+        // 每轮只采样一次，避免云端请求等待期间锁屏或接电改变同一轮的兜底权限。
+        val deferLocal = if (mode == MODE_REALTIME && !batched &&
+            !app.getSystemService(PowerManager::class.java).isInteractive &&
+            !app.getSystemService(BatteryManager::class.java).isCharging) DeferLocalAsr() else null
+        var batchEnqueued = true
+        val result = try {
+            withContext(DigestRetryConsent(id.toString()) + (deferLocal ?: EmptyCoroutineContext)) {
+                app.pipelineScheduler.offer(source, mode, periodic,
+                    manual = request.manual,
+                    prepare = {
+                        if (mode == MODE_REALTIME) {
+                            TranscribePowerDiagnostics.execution(app, batched)
+                            BackgroundTranscribeDiagnostics.delayed(applicationContext, inputData)
+                            null
+                        } else {
+                            try { setForeground(getForegroundInfo()); null }
+                            catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { "前台通知未获准：${e.javaClass.simpleName}" }
+                        }
+                    })
+            }
+        } finally {
+            // 已留在队列的本机段需要后继，即使本轮被系统取消或还有云端请求要重试。
+            if (deferLocal?.needsBatch == true) withContext(NonCancellable + Dispatchers.IO) {
+                try { app.transcribeScheduler.enqueueDeferredBatch() }
+                catch (e: Exception) {
+                    FailureNotes.record("transcribe/延后本机转写入队", e)
+                    batchEnqueued = false
                 }
-            })
-        return if (result.retry) Result.retry() else Result.success()
+            }
+        }
+        return if (result.retry || !batchEnqueued) Result.retry() else Result.success()
     }
 
     companion object {
@@ -53,7 +88,7 @@ class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWork
             val mode = data.getString(MODE) ?: MODE_FULL
             val periodic = isPeriodic(mode, data.getBoolean(PERIODIC_TRIGGER, false) ||
                 data.getBoolean(LEGACY_PERIODIC_TRIGGER, false))
-            return PipelineRequest(mode, periodic, mode == MODE_FULL && MANUAL_DIGEST in tags)
+            return PipelineRequest(mode, periodic, mode == MODE_FULL && (MANUAL_DIGEST in tags || data.getString(MODE) == MODE_FULL))
         }
         internal const val PERIODIC_TRIGGER = "pipeline-periodic"
         // 已排队的旧 Worker 输入仍须识别；新任务不再写此键。

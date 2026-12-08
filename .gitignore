@@ -29,3 +29,7 @@ signing.properties
 tools/things-probe/private/
 tools/things-probe/__pycache__/
 /截图参考/
+
+# 问问在线联调的备份、题目、结果与草稿
+tools/ask-smoke/private/
+tools/ask-smoke/__pycache__/

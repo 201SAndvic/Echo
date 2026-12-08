@@ -22,8 +22,24 @@ class DigestCoalesceTest {
         assertEquals(listOf(0, 1), items.map { it.eventIndex })
     }
 
-    @Test fun gapOfThreeMinutesOrMoreKeepsApart() = runBlocking {
-        assertEquals(2, DigestCoalesce.coalesce(listOf(event(0, 5), event(8, 10)), emptyList()).first.size)
+    @Test fun mergedItemKeepsCertainSourceAndUnrelatedItemsKeepTheirOwnAttribution() = runBlocking {
+        val first = item(0).copy(attributionUncertain = true, lineId = 1)
+        val second = first.copy(eventIndex = 1, lineId = 2, attributionUncertain = false)
+        val other = first.copy(content = "独立事项")
+        val (_, items) = DigestCoalesce.coalesce(listOf(event(0, 4), event(5, 9)), listOf(first, other, second))
+        assertEquals(listOf(second.copy(eventIndex = 0), other), items)
+    }
+
+    /** 卡 260：默认间隔与“停多久算说完了”的默认 10 分钟一致，停不到 10 分钟、场景相同就合并 */
+    @Test fun gapOfTenMinutesOrMoreKeepsApart() = runBlocking {
+        assertEquals(2, DigestCoalesce.coalesce(listOf(event(0, 5), event(15, 20)), emptyList()).first.size)
+        assertEquals(1, DigestCoalesce.coalesce(listOf(event(0, 5), event(8, 10)), emptyList()).first.size)
+    }
+
+    /** 卡 260：不到 2 分钟的碎片按时长认定，场景不同也并入（媒体除外） */
+    @Test fun shortFragmentsMergeRegardlessOfScene() = runBlocking {
+        assertEquals(1, DigestCoalesce.groups(listOf(event(0, 5, "会议"), event(5, 6, "技术讨论", lines = 6))).size)
+        assertEquals(2, DigestCoalesce.groups(listOf(event(0, 5, "会议"), event(5, 8, "电话", lines = 6))).size)
     }
 
     @Test fun mediaAndRealTalkStayApart() = runBlocking {
@@ -78,5 +94,20 @@ class DigestCoalesceTest {
         val merged = DigestCoalesce.coalesce(events, emptyList()) { _, _ -> calls++; null }.first
         assertEquals(20, merged.size)
         assertEquals(DigestCoalesce.MAX_MERGE_CALLS, calls)
+    }
+
+    @Test fun switchedLimitsRegroupRemainingEventsAndCapRewrites() = runBlocking {
+        val events = listOf(event(0, 4), event(5, 8), event(9, 11), event(14, 16), event(17, 20), event(25, 27))
+        var limits = DigestCoalesce.Limits(gap = 3 * min)
+        var requests = 0
+        val (merged, items) = DigestCoalesce.coalesceResolved(events, listOf(item(2), item(4)), { limits }) { _, _, group ->
+            assertEquals(3, group(limits).size)
+            limits = DigestCoalesce.Limits(gap = 3 * min, span = 8 * min, calls = 1)
+            requests++
+            DigestCoalesce.MergeResult(group(limits).size, null)
+        }
+        assertEquals(1, requests)
+        assertEquals(listOf(0L, 9 * min, 14 * min, 25 * min), merged.map { it.startAt })
+        assertEquals(listOf(1, 2), items.map { it.eventIndex })
     }
 }

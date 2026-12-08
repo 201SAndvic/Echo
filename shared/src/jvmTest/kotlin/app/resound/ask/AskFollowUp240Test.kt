@@ -19,6 +19,16 @@ class AskFollowUp240Test {
         override suspend fun lines(eventId: Long?) = emptyList<AskContextLine>()
     })
 
+    @Test fun refreshedRowsUseLocalTimeAndKeepIdentityOnlyInTheCitation() = runTest {
+        val context = requireNotNull(reader.followUp(history,true))
+        val (citation, json) = context.previous.single()
+        val row = Obj(json)
+        assertEquals(old,citation)
+        assertEquals(AskTime.format(old.at,kotlinx.datetime.TimeZone.currentSystemDefault()),row.getString("time"))
+        assertEquals(1,row.getInt("ref"))
+        assertFalse(row.has("at") || row.has("id"))
+    }
+
     private fun prefetch(match: AskSource?) = AskPrefetchCore({ name, _, sources ->
         val rows = Arr()
         if (match != null && name == "search_lines") {
@@ -45,7 +55,7 @@ class AskFollowUp240Test {
                 reply(text, emptyList())
             }, "[]", { _, _, _ -> error("未调用工具") }, { _, _ -> },
                 mode = { if (official) AskMode.Prefetch else AskMode.Tools },
-                prefetch = lookup::read, adaptivePrefetch = { lookup.takeIf { official } })
+                prefetch = lookup::read, reader = lookup.takeIf { official })
             engine.answer("", history, "怎么出行？", reader.followUp(history), updates::add)
             assertEquals(if (official) 1 else 2, calls)
             assertEquals(AskMode.Prefetch, updates.last().mode)
@@ -63,7 +73,7 @@ class AskFollowUp240Test {
                     else "试运行两周[^1]"
                 val engine = AskEngineCore(AskModel { _, _, _, _ -> reply(text, emptyList()) },
                     "[]", { _, _, _ -> error("不应调用工具") }, { _, _ -> }, mode = { AskMode.Prefetch },
-                    prefetch = lookup::read, adaptivePrefetch = { lookup })
+                    prefetch = lookup::read, reader = lookup)
                 var final: AskEngineCore.Update? = null
                 engine.answer("", history, if (confirmed == true) "那他后来怎么说？" else "怎么出行？", context) { final = it }
                 assertEquals(if (confirmed == true) listOf(old) else emptyList(), final!!.sources)
@@ -83,7 +93,7 @@ class AskFollowUp240Test {
             delta(text)
             reply(text, emptyList())
         }, "[]", { _, _, _ -> error("不应调用工具") }, { _, _ -> }, mode = { AskMode.Prefetch },
-            prefetch = lookup::read, adaptivePrefetch = { lookup })
+            prefetch = lookup::read, reader = lookup)
         engine.answer("", history, "怎么出行？", reader.followUp(history), updates::add)
         assertEquals(2, calls)
         assertTrue(updates.last().text.contains("没找到"))

@@ -1,6 +1,7 @@
 package app.resound.update
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.util.Xml
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -8,14 +9,15 @@ import app.resound.backup.BackupArchive
 import app.resound.backup.BackupRepository
 import app.resound.backup.BackupScheduler
 import app.resound.data.CaptureDatabase
+import app.resound.data.checkpoint
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import app.resound.data.checkpoint
 import java.io.FileOutputStream
+import java.util.Locale
 
 internal class PreUpdateBackup(
     private val context: Context,
@@ -59,31 +61,81 @@ internal class PreUpdateBackup(
         if (completed == null) log("backup_optional ms=${elapsed(start)} failure=timeout")
     }
 
-    private companion object { const val RECENT = 6 * 60 * 60 * 1000L }
+    companion object {
+        private const val RECENT = 6 * 60 * 60 * 1000L
+        private val snapshotLock = Any()
 
-    internal fun snapshot() {
+        /** 首次启动收起旧副本；删除中断或失败时，下次启动会继续。 */
+        internal fun cleanUpOnStartup(context: Context) = synchronized(snapshotLock) {
+            val target = File(context.filesDir, "pre-update")
+            val stage = File(context.filesDir, "pre-update-staging")
+            val previous = File(context.filesDir, "pre-update-previous")
+            val legacy = File(context.filesDir, "pre-update-legacy")
+            if (!target.exists() && !previous.exists() && !legacy.exists()) return@synchronized
+
+            migrateLegacy(target, previous, legacy)
+            val copies = copies(target)
+            if (copies.size <= 1 && !stage.exists()) return@synchronized
+            val latest = copies.sortedByDescending { it.name.toLongOrNull() ?: 0L }.firstOrNull { copy ->
+                try { verifyDatabase(File(copy, BackupArchive.DATABASE)); true }
+                catch (e: Exception) {
+                    UpdateDiagnostics.record(context, "backup_private cleanup_verify=${reason(e)}")
+                    false
+                }
+            } ?: return@synchronized
+            keepOnly(target, latest)
+            check(stage.deleteRecursively())
+        }
+
+        private fun migrateLegacy(target: File, previous: File, legacy: File) {
+            // 兼容早期单份目录，以及改名后进程退出留下的旧目录。整个目录移动，副本始终在磁盘上。
+            if (File(target, "databases").exists()) {
+                check(!legacy.exists())
+                check(target.renameTo(legacy))
+            }
+            check(target.isDirectory || target.mkdirs())
+            for (old in listOf(legacy, previous).filter { it.exists() }) {
+                // 用改名前的时间排序。遇到同一毫秒，优先保留已发布的副本。
+                var savedAt = old.lastModified()
+                while (snapshotDirectory(target, savedAt).exists()) savedAt--
+                check(old.renameTo(snapshotDirectory(target, savedAt)))
+            }
+        }
+
+        private fun copies(target: File) = checkNotNull(target.listFiles()).filter { it.isDirectory }
+
+        private fun snapshotDirectory(target: File, at: Long) = File(target, "%019d".format(Locale.ROOT, at))
+
+        private fun keepOnly(target: File, latest: File) {
+            copies(target).filter { it != latest }.forEach { check(it.deleteRecursively()) }
+        }
+
+        internal fun verifyDatabase(file: File) {
+            check(file.isFile && file.length() > 0) { "snapshot_database_missing" }
+            // 副本是本应用私有的，读写打开：SQLite 3.44～3.45（安卓 15/16 自带）检查 FTS 表时会执行一次写语句，
+            // 只读打开会让 quick_check 报“无法校验倒排索引”，好副本被误判为坏。
+            // 空的出错处理避免 SQLite 默认删除损坏文件；不建 android_metadata，副本内容不变。
+            try {
+                SQLiteDatabase.openDatabase(file.path, null,
+                    SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS) { }.use { database ->
+                    database.rawQuery("PRAGMA quick_check(1)", null).use {
+                        check(it.moveToFirst() && it.getString(0) == "ok") { "snapshot_quick_check_failed" }
+                    }
+                }
+            } finally { File(file.path + "-journal").delete() } // 系统默认日志模式可能留下空日志文件
+        }
+    }
+
+    internal fun snapshot() = synchronized(snapshotLock) {
         val stage = File(context.filesDir, "pre-update-staging")
         val target = File(context.filesDir, "pre-update")
-        val previous = File(context.filesDir, "pre-update-previous")
-        // 兼容卡 051 的单份目录，以及迁移中被杀后留下的旧目录。
-        val legacy = File(context.filesDir, "pre-update-legacy")
-        if (File(target, "databases").exists()) {
-            check(!legacy.exists())
-            check(target.renameTo(legacy))
-        }
-        check(target.isDirectory || target.mkdirs())
-        listOf(previous, legacy).filter { it.exists() }.forEach { old ->
-            val latest = target.listFiles().orEmpty().maxOfOrNull { it.name.toLongOrNull() ?: 0 } ?: 0
-            val saved = File(target, "%019d".format(maxOf(old.lastModified(), latest + 1)))
-            check(old.renameTo(saved))
-        }
+        migrateLegacy(target, File(context.filesDir, "pre-update-previous"), File(context.filesDir, "pre-update-legacy"))
         check(stage.deleteRecursively()); check(stage.mkdirs())
         try {
             kotlinx.coroutines.runBlocking { database.checkpoint("FULL") }
-            val db = File(stage, "databases/capture.db").apply { check(parentFile!!.mkdirs()) }
+            val db = File(stage, BackupArchive.DATABASE).apply { check(parentFile!!.mkdirs()) }
             // 复用已有的事务内主库 + WAL 复制及副本检查点，防止检查点之后的新写入造成不一致。
             BackupArchive.snapshot(database, db)
-            check(db.length() > 0)
             val prefs = File(context.applicationInfo.dataDir, "shared_prefs")
             val output = File(stage, "shared_prefs").apply { check(mkdirs()) }
             if (prefs.exists()) {
@@ -95,11 +147,11 @@ internal class PreUpdateBackup(
                     }
             }
             File(stage, "snapshot.txt").writeText("Echo更新前备份\nat=${System.currentTimeMillis()}\ndatabaseVersion=${CaptureDatabase.VERSION}\n")
-            val latest = target.listFiles().orEmpty().filter { it.isDirectory }.maxOfOrNull { it.name.toLongOrNull() ?: 0 } ?: 0
-            val published = File(target, "%019d".format(maxOf(System.currentTimeMillis(), latest + 1)))
+            verifyDatabase(db)
+            val latest = copies(target).maxOfOrNull { it.name.toLongOrNull() ?: 0L } ?: 0L
+            val published = snapshotDirectory(target, maxOf(System.currentTimeMillis(), latest + 1))
             check(stage.renameTo(published)) { "snapshot_publish_failed" }
-            target.listFiles().orEmpty().filter { it.isDirectory }.sortedByDescending { it.name }
-                .drop(3).forEach { check(it.deleteRecursively()) }
+            keepOnly(target, published)
         } finally { stage.deleteRecursively() }
     }
 

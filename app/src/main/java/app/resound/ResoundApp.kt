@@ -64,7 +64,8 @@ class ResoundApp : Application() {
     val segmentFiles by lazy { SegmentFiles(this, database.capture(), scope, AppGraph.playbackSettings,
         { from, until -> app.resound.screentime.PlaybackQueries(database.screenTime()).duringCapture(from, until, System.currentTimeMillis()) }, { at -> playbackSession.remembers(at) }) }
     internal lateinit var topics: app.resound.topic.TopicFeature
-    private lateinit var transcribeScheduler: TranscribeScheduler
+    internal lateinit var transcribeScheduler: TranscribeScheduler
+        private set
     fun rescheduleDigest(changed: Boolean = false) {
         if (changed) transcribeScheduler.timingChanged() else transcribeScheduler.scheduleDigest()
     }
@@ -107,6 +108,17 @@ class ResoundApp : Application() {
         if (getProcessName().endsWith(":local_asr")) return
         registerActivityLifecycleCallbacks(BackgroundTranscribeDiagnostics)
         app.resound.backup.BackupRestore.applyPending(this)
+        scope.launch {
+            try { app.resound.update.PreUpdateBackup.cleanUpOnStartup(this@ResoundApp) }
+            catch (e: Exception) {
+                app.resound.update.UpdateDiagnostics.record(this@ResoundApp, "backup_private cleanup=${e.javaClass.simpleName}")
+            }
+        }
+        scope.launch {
+            // 旧事件和从备份恢复的事件里的“说话人1”改写为“有人/双方”等中性说法；新整理的事件入库前已改写，扫描通常为空
+            runCatching { app.resound.digest.core.AnonSpeakers.cleanStored(core.database) }
+                .onFailure { app.resound.diagnostics.FailureNotes.record("ResoundApp.kt:anonSpeakers", it) }
+        }
         val searchHistoryPrefs = getSharedPreferences("search-history", MODE_PRIVATE)
         AppGraph.searchHistory = app.resound.search.SearchHistory(
             { searchHistoryPrefs.getString("items", null) },
@@ -193,12 +205,12 @@ class ResoundApp : Application() {
         val situation = LocalSituationLookup.create(database, footprint, scope, core.platform.zone, core.platform.dispatchers.io)
         AppGraph.situation = situation
         installActivityHistory(situation)
-        val originalAudio = LocalOriginalAudio(database.transcribe(), getSharedPreferences("transcribe", MODE_PRIVATE), scope,
+        val originalAudio = LocalOriginalAudio(database, getSharedPreferences("transcribe", MODE_PRIVATE), scope,
             guard = { block -> voiceprintRepository.withAudioCleanup(block) },
             playback = PlaybackCaptureHold(scope, CaptureService::playbackHold),
-            protection = {
+            protection = { candidates ->
                 check(AppGraph.isPushReady) { "录音保留尚未就绪" }
-                checkNotNull((AppGraph.push as? app.resound.push.AndroidPushChannels)?.audioPush).protectedIds()
+                checkNotNull((AppGraph.push as? app.resound.push.AndroidPushChannels)?.audioPush).protectedIds(candidates)
             },
             keepChannels = { if (AppGraph.isPushReady) (AppGraph.push as? app.resound.push.AndroidPushChannels)?.audioPush?.channelNames().orEmpty() else emptyList() })
         AppGraph.originalAudio = originalAudio
@@ -244,15 +256,7 @@ class ResoundApp : Application() {
             defaultSource = { settings.queueSource }, separateSpeakers = asrSpeed::effectiveSeparateSpeakers, topicTraining = database.topics()::trainingAt,
             beforeTranscribe = envSound::beforeTranscribe,
             beginBatch = { envSound.beginBatch() }, endBatch = { envSound.endBatch() }, sharedPcm = sharedPcm,
-            afterSegment = { segment ->
-                app.resound.topic.TopicWork.enqueue(this)
-                if (database.transcribe().segment(segment.id).let { it.separateSpeakers != false || (it.importChannel != null && it.speakerCount != 0) }) {
-                    PipelineProgress.stage(PipelineProgress.Stage.Voiceprint)
-                    try { voiceprintRepository.runSegment(segment.id) }
-                    finally { PipelineProgress.stage(PipelineProgress.Stage.Transcribe) }
-                }
-            },
-            afterImport = { voiceprintRepository.cleanupAudio() },
+            afterSegment = { app.resound.topic.TopicWork.enqueue(this) },
             updateProgress = { total, done -> transcripts.updateProgress(total, done); if (total > 0) PipelineProgress.progress(done, total) },
             identity = settings::queueIdentity, ready = { settings.queueReady }, networkAllowed = { sourceNetwork(settings.queueSource) })
         transcribeRunner.localResume = app.resound.transcribe.local.LocalResumeQueue(this)
@@ -295,7 +299,6 @@ class ResoundApp : Application() {
             unseparated = speechDao::unseparated,
             playbackMillis = speechDao::playbackMillis,
             isMedia = database.envSound()::media,
-            voiceprintReady = voiceprintRepository::isReady,
             hotwords = hotwords::merged,
             afterDigest = { manual ->
                 ImportTodoMerge.all(database)
@@ -306,7 +309,7 @@ class ResoundApp : Application() {
             AppGraph.importer as app.resound.importer.AndroidAudioImporter, scope, digestSettings, llm,
             app.resound.importer.ImportSpeakers(database, pcmReader::readPcm, { CampPlusEmbedding(this) }),
             idle = { block -> transcribeRunner.withIdleAudio { voiceprintRepository.withStableResults { block() } } },
-            transcribe = scheduler::runNow, ready = { scheduler.runDigestNow(); voiceprintRepository.cleanupAudio() })
+            transcribe = scheduler::runNow, ready = { scheduler.runNow(); voiceprintRepository.cleanupAudio() })
         topics = app.resound.topic.TopicFeature.create(this, database, digestSettings, llm, hotwords::merged)
         AppGraph.topics = topics.repository
         val redoEngine = app.resound.redo.createRedoEngine(
@@ -343,10 +346,10 @@ class ResoundApp : Application() {
         // 手动待办仍由业务层的 20 秒 deadline 取消；JSON 传输统一使用自适应接收。
         val todoLlm = LlmClient(requestHeaders = serviceHeaders::forPreset, streamSupport = jsonStreamSupport, officialLlm = AppGraph.officialLlm)
         AppGraph.manualTodos = RoomManualTodos(database.memory(), scope,
-            { digestSettings.skillCredentials(null) }, digestSettings.failover.request("手动待办", database.memory(), app.resound.usage.UsagePurpose.Digest, todoLlm::chatJson), { reply ->
+            { digestSettings.skillCredentials(null) }, digestSettings.failover.request(LlmUse.Todo, database.memory(), todoLlm::chatJson), { reply ->
                 database.memory().addUsage(java.time.LocalDate.now().toString(), reply.promptTokens,
                     reply.completionTokens, app.resound.usage.UsagePurpose.Digest, reply.cachedTokens)
-            }, hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it) })
+            }, hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it, LlmUse.Todo.official) })
         AppGraph.todoVoice = AndroidTodoVoiceInput(controller, scope, cacheDir,
             asrProvider, settings::credential,
             recordTokens = { result -> if (settings.source.value != app.resound.transcribe.TranscribeSource.OfficialCloud)
@@ -359,11 +362,12 @@ class ResoundApp : Application() {
         AppGraph.push = pushChannels
         reviews = app.resound.review.RoomReviewRepository(database.review(), database.memory(),
             getSharedPreferences("review", MODE_PRIVATE), scope,
-            { digestSettings.skillCredentials(null) }, digestSettings.failover.request("回顾", database.memory(), app.resound.usage.UsagePurpose.Review, llm::chatJson), { AppGraph.prompts.text("review") }, appName,
+            { digestSettings.skillCredentials(null) }, digestSettings.failover.request(LlmUse.Review, database.memory(), llm::chatJson), { AppGraph.prompts.text("review") }, appName,
             app.resound.push.ChannelNotifier(app.resound.push.LocalNotifier(this), pushChannels), { reviewScheduler.schedule(it, changed = true) },
             dailyMemory = pushChannels::dispatchDailyMemory,
             beforeReview = { app.resound.review.ReviewPreparation.run(this) },
-            work = androidx.work.WorkManager.getInstance(this), hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it) }, now = AppGraph.platform.now::now, zone = { java.time.ZoneId.of(AppGraph.platform.zone.zoneId()) }, io = AppGraph.platform.dispatchers.io)
+            work = androidx.work.WorkManager.getInstance(this), hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it, LlmUse.Review.official) }, now = AppGraph.platform.now::now, zone = { java.time.ZoneId.of(AppGraph.platform.zone.zoneId()) }, io = AppGraph.platform.dispatchers.io,
+            settings = digestSettings, modelRequest = llm::chatJson)
         val skillFiles = app.resound.skills.SkillFiles(this)
         val skillPhoneScheduler = app.resound.skills.SkillPhoneNotificationScheduler(this)
         val skillLocalNotifier = app.resound.push.LocalNotifier(this)
@@ -371,12 +375,13 @@ class ResoundApp : Application() {
         skillFiles.resetProviders(skillFiles.skills.value.mapNotNull { it.presetId }.toSet() - digestSettings.presets.map { it.id }.toSet())
         val skillRepository = app.resound.skills.LocalSkillRepository(
             skillFiles, database.skills(), database.memory(), scope,
-            digestSettings::skillCredentials, digestSettings.failover.request("技能", database.memory(), app.resound.usage.UsagePurpose.Skill, llm::chatJson), hotwords::merged,
+            digestSettings::skillCredentials, digestSettings.failover.request(LlmUse.Skill, database.memory(), llm::chatJson), hotwords::merged,
             app.resound.push.ChannelNotifier(skillLocalNotifier, pushChannels), skillScheduler::schedule,
             generation = app.resound.skills.SkillGeneration(androidx.work.WorkManager.getInstance(this), database.skills(), scope),
             beforeWeeklyReview = { app.resound.review.ReviewPreparation.run(this) },
-            hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it) },
-            draftRequest = digestSettings.failover.request("技能生成", database.memory(), app.resound.usage.UsagePurpose.Draft, llm::chatJson), now = app.resound.AppGraph.platform.now::now, io = app.resound.AppGraph.platform.dispatchers.io,
+            hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it, LlmUse.Skill.official) },
+            draftHasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it, LlmUse.Draft.official) },
+            draftRequest = digestSettings.failover.request(LlmUse.Draft, database.memory(), llm::chatJson), now = app.resound.AppGraph.platform.now::now, io = app.resound.AppGraph.platform.dispatchers.io,
             localNotifier = skillLocalNotifier, wakePhoneQueue = { skillPhoneScheduler.wake() })
         AppGraph.skills = skillRepository
         skillPhoneScheduler.start()
@@ -385,8 +390,6 @@ class ResoundApp : Application() {
         AppGraph.review = reviews
         AppGraph.diary = app.resound.diary.LocalDiaryRepository(this, AppGraph.memory, reviews, database.memory(), AppGraph.platform.zone, AppGraph.platform.dispatchers.io,
             cards = { date -> skillRepository.cards(date).first() })
-        val dailyMemory = app.resound.push.DailyMemorySource(this, AppGraph.memory, reviews, database.memory(), database.review(), database.skills())
-        pushChannels.memoryDocument = dailyMemory::load
         reviewScheduler.schedule(reviews.state.value.dailyAtMinutes)
         AppGraph.ask = app.resound.ask.createAskRepository(this, database, llm, digestSettings, scope, AppGraph.platform.now)
         AppGraph.transcripts = transcripts
@@ -441,6 +444,7 @@ class ResoundApp : Application() {
         folderImports.recordings.start()
         registerActivityLifecycleCallbacks(app.resound.importer.FolderImportForeground(folderImports))
         ImportAudioCleanupWork.schedule(this)
+        app.resound.envsound.EnvSoundHistoryWork.schedule(this)
         watchdogPreferences = CaptureWatchdog.observe(this, store.prefs)
     }
 

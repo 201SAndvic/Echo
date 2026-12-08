@@ -9,28 +9,30 @@ import app.resound.transcribe.VoiceInputMetadata
 import app.resound.data.*
 import org.json.JSONObject
 
-class AskContextReader(private val db: CaptureDatabase) : AskContextStore {
-    private val core = AskContextCore(this)
+class AskContextReader(private val db: CaptureDatabase, private val catalog: app.resound.ask.core.AskSourceCatalog? = null) : AskContextStore {
+    private val core = AskContextCore(this, catalog?.zone ?: kotlinx.datetime.TimeZone.currentSystemDefault())
     suspend fun followUp(history: List<AskMessage>, followUp: Boolean? = null) = core.followUp(history, followUp)
     suspend fun read(source: AskSource) = core.read(source)
 
     override suspend fun refresh(source: AskSource): String? {
         val eventQuote = "COALESCE((SELECT group_concat(text,char(10)) FROM (SELECT substr(text,1,900) AS text FROM transcript_lines WHERE eventId=e.id ORDER BY startAt,id LIMIT 8)), '')"
+        val lineEnd = if (catalog != null) "l.endAt AS endMillis," else ""
+        val eventEnd = if (catalog != null) "e.endAt AS endMillis," else ""
         val sql = when (source.kind) {
-            "line" -> """SELECT l.id,l.startAt AS at,COALESCE(l.speakerName,l.speakerTag,'某人') AS title,l.text AS quote
+            "line" -> """SELECT l.id,l.startAt AS at,${lineEnd}COALESCE(l.speakerName,l.speakerTag,'某人') AS title,l.text AS quote
                 FROM transcript_lines l WHERE l.id=? AND (l.eventId IS NULL OR EXISTS(SELECT 1 FROM memory_events e WHERE e.id=l.eventId AND e.deleted=0))"""
-            "event" -> "SELECT e.id,e.startAt AS at,e.title,e.summary,$eventQuote AS quote FROM memory_events e WHERE e.id=? AND e.deleted=0"
+            "event" -> "SELECT e.id,e.startAt AS at,${eventEnd}e.title,e.summary,$eventQuote AS quote FROM memory_events e WHERE e.id=? AND e.deleted=0"
             "item" -> """SELECT i.id,COALESCE(e.startAt,i.createdAt) AS at,i.category AS title,i.content AS summary,i.status,
                 COALESCE((SELECT l.text FROM transcript_lines l WHERE l.id=i.lineId),NULLIF($eventQuote,''),i.sourceText,'') AS quote
                 FROM memory_items i LEFT JOIN memory_events e ON e.id=i.eventId
                 WHERE i.id=? AND i.deleted=0 AND i.mergedInto IS NULL AND (e.id IS NULL OR e.deleted=0)"""
-            else -> return null
+            else -> return catalog?.refresh(source)?.toString()
         }
         return db.readSql(sql, arrayOf(source.id)) { c ->
             if (!c.step()) null else JSONObject().apply {
                 put("kind", source.kind)
                 c.columnNames.forEachIndexed { i, name ->
-                    put(name, if (name in setOf("id", "at")) c.getLong(i) else if (c.isNull(i)) "" else c.getText(i).take(if (name == "title") 100 else 900))
+                    put(name, if (name in setOf("id", "at","endMillis")) c.getLong(i) else if (c.isNull(i)) "" else c.getText(i).take(if (name == "title") 100 else 900))
                 }
             }?.toString()
         }

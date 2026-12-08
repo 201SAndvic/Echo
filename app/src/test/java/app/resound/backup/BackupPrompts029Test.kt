@@ -1,5 +1,6 @@
 package app.resound.backup
 
+import app.resound.testing.takeRequestOrFail
 import app.resound.data.open
 
 import app.resound.data.testSql
@@ -68,8 +69,8 @@ class BackupPrompts029Test {
         server.enqueue(listing(names.reversed() + listOf("2026-09-01.md", "unrelated.zip", names.last() + ".part")))
         repeat(3) { server.enqueue(MockResponse().setResponseCode(204)) }
         assertEquals(30, client.retain(30))
-        assertEquals("PROPFIND", server.takeRequest().method)
-        val deleted = (0..2).map { server.takeRequest().also { assertEquals("DELETE", it.method) }.requestUrl!!.pathSegments.last() }
+        assertEquals("PROPFIND", server.takeRequestOrFail().method)
+        val deleted = (0..2).map { server.takeRequestOrFail().also { assertEquals("DELETE", it.method) }.requestUrl!!.pathSegments.last() }
         assertEquals(names.take(3).toSet(), deleted.toSet())
     }
     @Test fun parsesTimesSizesEncryptionAndRejectsInvalidNames() {
@@ -123,7 +124,7 @@ class BackupPrompts029Test {
                 calls += "close"; db.close()
             }, restartProcess = { calls += "restart" })
         assertEquals(listOf("close", "restart"), calls)
-        assertEquals("GET", server.takeRequest().method)
+        assertEquals("GET", server.takeRequestOrFail().method)
         BackupRestore.applyPending(context)
         assertFalse(File(context.filesDir, "prompts/digest.md").exists())
         val restored = CaptureDatabase.open(context)
@@ -181,20 +182,27 @@ class BackupPrompts029Test {
         repository.setEncryption("test-only"); repository.setEnabled(true)
         assertTrue(repository.state.value.encrypted)
         assertTrue(repository.runBackup(true)); assertTrue(snapshot.exists())
-        assertEquals("坚果云服务器暂时出错，稍后自动重试", repository.state.value.lastError)
+        assertEquals("网盘限制了请求次数，已传 0%，稍后自动继续", repository.state.value.lastError)
         assertTrue(repository.remoteBackups().getOrThrow().isEmpty())
         assertFalse(requests.any { it.method == "PUT" && WebDavClient.DIARY_FOLDER in it.requestUrl!!.pathSegments })
+        val beforeCooldown = requests.size
+        assertTrue(repository.runBackup(true, respectCooldown = true))
+        assertEquals(beforeCooldown, requests.size)
+        context.getSharedPreferences("backup", 0).edit()
+            .putLong("limitedSince", System.currentTimeMillis() - 7 * 3600000L).commit()
+        assertFalse(repository.runBackup(true))
+        assertEquals("网盘持续限流，请改用其他网盘或稍后手动备份", repository.state.value.lastError)
         remote.failBackupUploads = false
         assertFalse(repository.runBackup(true)); assertNull(repository.state.value.lastError)
         assertFalse(snapshot.exists())
-        val encryptedPoint = repository.remoteBackups().getOrThrow().single()
+        val encryptedPoint = repository.remoteBackups().getOrThrow().first()
         assertTrue(encryptedPoint.encrypted)
         repository.setEncryption(null)
         assertFalse(repository.state.value.encrypted)
         assertFalse(repository.runBackup(true)); assertNull(repository.state.value.lastError)
         val points = repository.remoteBackups().getOrThrow()
-        assertEquals(2, points.size)
-        val plainPoint = points.single { it.name != encryptedPoint.name }
+        assertEquals(3, points.size)
+        val plainPoint = points.single { !it.encrypted }
         assertFalse(plainPoint.encrypted)
         // 卡 039 后扩展名属于逻辑分卷；远端 .bin 对象须由恢复点的引用定位。
         fun stateObject(point: RemoteBackup, logical: String): File {

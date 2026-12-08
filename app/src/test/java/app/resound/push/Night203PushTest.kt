@@ -1,5 +1,6 @@
 package app.resound.push
 
+import app.resound.testing.takeRequestOrFail
 import android.app.Application
 import app.resound.night.WeeklyReport
 import kotlinx.coroutines.runBlocking
@@ -26,16 +27,16 @@ class Night203PushTest {
             val ch=PushChannel(1,PushKind.Webhook,"测试",true,emptySet(),PushFormat.Json,"",subscription=PushSubscription(records=setOf(RecordKind.Timeline)))
             val context=RuntimeEnvironment.getApplication()
             val runtime=SubscriptionRuntime(context.getSharedPreferences("night203-push",0),dir,{ch},{ch to mapOf("url" to "https://example.test/hook")},PushTransport(client),{_,_,_->},{_,_,_->},{1794906000000L},{ZoneId.of("UTC")})
-            runtime.source={_,_->PushSnapshot()}
+            runtime.withFixtureSource {_,_->PushSnapshot()}
             var reports=listOf(WeeklyReport(LocalDate(2026,11,9),3,"规则周报",null,"侧睡试试",false,0))
             runtime.nightWeekSource={reports}
             server.enqueue(MockResponse().setResponseCode(204))
             runtime.run(1,manual=false,dayFinal=true).getOrThrow()
-            assertEquals("night_week",JSONObject(server.takeRequest().body.readUtf8()).getString("type"))
+            assertEquals("night_week",JSONObject(server.takeRequestOrFail().body.readUtf8()).getString("type"))
             runtime.run(1,manual=false,dayFinal=true).getOrThrow();assertEquals(1,server.requestCount)
             reports=emptyList();server.enqueue(MockResponse().setResponseCode(204))
             runtime.run(1,manual=false,dayFinal=true).getOrThrow()
-            assertTrue(JSONObject(server.takeRequest().body.readUtf8()).getBoolean("deleted"))
+            assertTrue(JSONObject(server.takeRequestOrFail().body.readUtf8()).getBoolean("deleted"))
             runtime.run(1,manual=false,dayFinal=true).getOrThrow();assertEquals(2,server.requestCount)
         } finally {server.shutdown();dir.deleteRecursively()}
     }

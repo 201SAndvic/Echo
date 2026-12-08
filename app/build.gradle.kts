@@ -20,6 +20,7 @@ fun strategyKey(property: String): String {
 
 android {
     namespace = "app.resound"
+    sourceSets.getByName("test").java.srcDir("../tools/ask-smoke/kotlin")
     sourceSets.getByName("main").java.srcDir("vendor/tinypinyin/java")
     compileSdk = 36
 
@@ -37,8 +38,11 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 116
-        versionName = "2026.12.02-r3"
+        versionCode = 125
+        versionName = "2026.12.08" + (providers.gradleProperty("previewNumber").orNull?.let {
+            require(it.matches(Regex("[1-9][0-9]*"))) { "previewNumber 必须为正整数" }
+            "-preview.$it"
+        } ?: "")
         // 只给小米 14 Pro 用：只打包 64 位 ARM 的原生库
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -86,6 +90,20 @@ android {
         compose = true
     }
     testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions.unitTests.all { test ->
+        val run = System.getenv("TS_ASK_SMOKE_RUN").orEmpty()
+        test.inputs.property("askSmokeRun", run)
+        if (run.isNotBlank()) {
+            val root = (System.getenv("TS_ASK_SMOKE_ROOT")?.let(::File)
+                ?: File(System.getProperty("user.home"), "Developer/taosheng-testdata/ask-smoke")).canonicalFile
+            val dir = File(root, run).canonicalFile
+            require(dir.parentFile == root && dir.isDirectory)
+            // 只在评测 worker 内连续录制。即使无法 attach，磁盘 chunk 仍留在私有运行目录。
+            test.jvmArgs("-XX:+StartAttachListener", "-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints",
+                "-XX:FlightRecorderOptions=stackdepth=128,maxchunksize=2m,repository=${dir.path}",
+                "-XX:StartFlightRecording=name=ask-smoke,settings=profile,disk=true,maxage=10m,maxsize=64m")
+        }
+    }
 
     applicationVariants.all {
         val type = buildType.name

@@ -1,6 +1,8 @@
 @file:OptIn(kotlin.time.ExperimentalTime::class)
 package app.resound.digest.core
 
+import app.resound.digest.core.AnonSpeakers.withoutAnonSpeakers
+
 import app.resound.prompts.BuiltinPromptTemplates
 import app.resound.digest.*
 import app.resound.net.Obj as JSONObject
@@ -125,17 +127,26 @@ object DigestPrompt {
         val dueAt: Long?,
         val who: String?,
         val lineId: Long?,
+        val attributionUncertain: Boolean = false,
     )
 
+    /** 归属只看依据行：认出是负责人或来自语音输入才算明确。模型自报的归属不可靠，不采用。 */
+    internal fun attributionUncertain(source: TranscriptLineData?): Boolean =
+        source == null || (source.speakerName != "我" && source.voiceInputJson.isNullOrBlank())
+
     val CATEGORIES = setOf("待办", "约定", "备忘", "灵感", "关键信息", "决定", "知识")
+
+    /** 自动整理只收这些类别。备忘只能手动添加：自动提出的备忘几乎都没有负责人留记的意图。 */
+    val EXTRACTED_CATEGORIES = CATEGORIES - "备忘"
+    const val OTHERS_PROMISED = "别人答应我"
     internal val NO_ITEMS_SCENES = setOf("媒体")
 
     /**
      * 解析大模型回复。行号越界的忽略；事件按行号裁剪、去重叠；
      * 提取项挂到包含它那一行的事件上，找不到就挂最近的事件；媒体事件下的提取项丢弃。
-     * 格式完全不对时抛 [LlmException]（Format）。
+     * 事件补齐覆盖本批全部句子；格式完全不对、或有原话却没有任何有效事件时抛 [LlmException]（Format）。
      */
-    fun parse(content: String, lines: List<TranscriptLineData>, zone: TimeZone, unseparated: Set<Long> = emptySet()): Pair<List<ParsedEvent>, List<ParsedItem>> {
+    fun parse(content: String, lines: List<TranscriptLineData>, zone: TimeZone, unseparated: Set<Long> = emptySet(), requireEvidence: Boolean = false): Pair<List<ParsedEvent>, List<ParsedItem>> {
         val json = digestObject(content)
         val n = lines.size
         val rawEvents = json.optJSONArray("events") ?: throw LlmException(LlmError.Format)
@@ -150,43 +161,62 @@ object DigestPrompt {
         ranges.sortBy { it.first.first }
         // 去重叠：后一个事件从前一个的结束行之后开始
         var covered = 0
-        val events = mutableListOf<Pair<IntRange, JSONObject>>()
+        val kept = mutableListOf<Pair<IntRange, JSONObject>>()
         for ((range, e) in ranges) {
             val start = maxOf(range.first, covered + 1)
             if (start > range.last) continue
-            events += (start..range.last) to e
+            kept += (start..range.last) to e
             covered = range.last
         }
-        val parsedEvents = events.map { (range, e) ->
+        // 一段像样的对话却一件事都没给：当格式错误，交给重试和拆批，不能把整批标成已整理而什么都不留。
+        // 只有几句的零碎声音，模型不出事件是正常的，照旧放行。
+        if (n >= EMPTY_RESULT_MIN_LINES && kept.isEmpty()) throw LlmException(LlmError.Format)
+        // 模型漏掉的行不能就此消失：并入相邻事件，空档在停顿最长处分给前后两件
+        val events = coverAll(kept.map { it.first }, lines).zip(kept.map { it.second })
+        val parsedEvents = events.mapIndexed { index, (range, e) ->
             val slice = lines.subList(range.first - 1, range.last)
+            val refs = e.optJSONObject("evidence")
+            val modelRange = kept[index].first
+            fun statement(field: String): String = e.optStringOrNull(field).orEmpty().takeIf {
+                !requireEvidence || DigestEvidence.supported(refs?.optJSONArray(field), modelRange)
+            }.orEmpty()
+            val summary = statement("summary")
+            val points = if (requireEvidence) DigestEvidence.points(e, refs?.optJSONArray("points"), modelRange) else e.optJSONArray("points").strings()
             ParsedEvent(
                 lineIds = slice.map { it.id },
                 startAt = slice.first().startAt,
                 endAt = slice.maxOf { it.endAt },
-                scene = e.optString("scene").ifBlank { "其他" },
-                title = e.optString("title").ifBlank { "未命名" }.take(30),
-                summary = e.optString("summary"),
-                points = e.optJSONArray("points").strings(),
-                people = e.optJSONArray("people").strings().filterNot { it.startsWith("说话人") },
-                place = e.optStringOrNull("place"),
+                scene = scene(e.optString("scene"), requireEvidence),
+                // 标题只是话题标签，不按依据清空
+                title = e.optStringOrNull("title")?.trim().orEmpty().ifBlank { "未命名" }.take(30),
+                summary = summary,
+                points = points,
+                people = e.optJSONArray("people").strings().filterNot { it.startsWith("说话人") }.filter {
+                    !requireEvidence || DigestEvidence.named(it, slice, unseparated)
+                },
+                place = e.optStringOrNull("place")?.takeIf { place -> !requireEvidence || slice.any { place in it.text } },
                 emotion = e.optStringOrNull("emotion"),
                 intensity = e.optInt("intensity", 0).takeIf { it in 1..5 },
                 important = e.optBoolean("important", false),
-            )
+            ).withoutAnonSpeakers()
         }
         val rawItems = json.optJSONArray("items") ?: JSONArray()
         val items = mutableListOf<ParsedItem>()
         if (parsedEvents.isNotEmpty()) for (i in 0 until rawItems.length()) {
             val it = rawItems.optJSONObject(i) ?: continue
             val category = it.optString("category")
-            val content = it.optString("content").trim()
-            if (category !in CATEGORIES || content.isEmpty()) continue
-            val line = it.optInt("line", -1).takeIf { l -> l in 1..n }
+            val content = it.optStringOrNull("content").orEmpty()
+            if (category !in EXTRACTED_CATEGORIES || content.isEmpty()) continue
+            // 待办只记负责人自己要做的事；别人答应负责人的事不自动提取（手动添加不受影响）。
+            if (category == "待办" && it.optStringOrNull("kind") == OTHERS_PROMISED) continue
+            val line = it.optString("line").toIntOrNull()?.takeIf { l -> l in 1..n }
+            if (requireEvidence && (line == null || events.none { (range, _) -> line in range })) continue
             val eventIndex = line?.let { l -> events.indexOfFirst { (r, _) -> l in r } }?.takeIf { idx -> idx >= 0 }
                 ?: line?.let { l -> events.indices.minBy { idx -> minOf(kotlin.math.abs(events[idx].first.first - l), kotlin.math.abs(events[idx].first.last - l)) } }
                 ?: 0
             if (parsedEvents[eventIndex].scene in NO_ITEMS_SCENES) continue
             val due = it.optStringOrNull("due")
+            val source = line?.let { lines[it - 1] }
             items += ParsedItem(
                 eventIndex = eventIndex,
                 category = category,
@@ -194,11 +224,46 @@ object DigestPrompt {
                 content = content,
                 dueText = due,
                 dueAt = due?.let { d -> parseDue(d, zone) },
-                who = it.optStringOrNull("who"),
-                lineId = line?.let { l -> lines[l - 1].id },
+                who = it.optStringOrNull("who")?.takeIf { name ->
+                    category == "待办" || !requireEvidence || DigestEvidence.named(name, lines.slice(events[eventIndex].first.let { (it.first - 1) until it.last }), unseparated)
+                },
+                lineId = source?.id,
+                attributionUncertain = attributionUncertain(source),
             )
         }
         return parsedEvents to items
+    }
+
+    /** 本批至少这么多句时，空结果按失败处理 */
+    const val EMPTY_RESULT_MIN_LINES = 20
+
+    val SCENES = setOf("会议", "上课", "闲聊", "电话", "独白", "媒体", "其他")
+
+    /** 内置模板列出了固定场景，模型自造的场景记为“其他”，否则合并和会议判断都会失效；旧式自定义模板照旧保留原值。 */
+    internal fun scene(raw: String, enumerated: Boolean): String {
+        val value = raw.trim()
+        return when {
+            value.isEmpty() -> "其他"
+            value in SCENES || !enumerated -> value
+            else -> "其他"
+        }
+    }
+
+    /** 事件区间首尾相接覆盖全部行。两件事之间的空档在停顿最长处切开，前半归前一件、后半归后一件，停顿一样长时整段归前一件；开头和结尾的空档归最近的一件。 */
+    internal fun coverAll(ranges: List<IntRange>, lines: List<TranscriptLineData>): List<IntRange> {
+        if (ranges.isEmpty()) return ranges
+        val starts = ranges.map { it.first }.toMutableList().also { it[0] = 1 }
+        val ends = ranges.map { it.last }.toMutableList().also { it[it.lastIndex] = lines.size }
+        for (i in 0 until ranges.lastIndex) {
+            val gapFirst = ranges[i].last + 1
+            val gapLast = ranges[i + 1].first - 1
+            if (gapFirst > gapLast) continue
+            // 候选切点 k：第 k 行起归后一件。比较 k 与前一行之间的停顿
+            val cut = (ranges[i + 1].first downTo gapFirst).maxBy { k -> lines[k - 1].startAt - lines[k - 2].endAt }
+            ends[i] = cut - 1
+            starts[i + 1] = cut
+        }
+        return starts.indices.map { starts[it]..ends[it] }
     }
 
     /** "2026-10-28 14:00" 或 "2026-10-28"（只给日期时记为当天 0 点） */

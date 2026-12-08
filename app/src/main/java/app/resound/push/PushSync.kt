@@ -9,6 +9,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.StandardCopyOption
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
@@ -23,11 +25,12 @@ internal fun canonical(value: Any?): String = when (value) {
     else -> value.toString()
 }
 
-/** 保存本通道的指纹与已发布模板；模板用于摘要即时刷新时保留尚未触发更新的记录。绝不存凭据。 */
-internal class PushSyncState(private val file: File) {
-    val json: JSONObject = try {
+/** 保存本通道的指纹与已发布模板；模板记录上次成功投递的内容。绝不存凭据。 */
+internal class PushSyncState(private val file: File, indexed: Boolean=false, partial: Boolean=false) {
+    private val groups=listOf("records","recordDates","generatedPaths","files","templates","dayThreads","nightWeeks")
+    private fun readLegacy(file: File): JSONObject = try {
         (if (file.exists()) JSONObject(file.readText()) else JSONObject()).also { j ->
-            listOf("files", "records", "templates", "summaryCounts").forEach { if (j.has(it)) j.getJSONObject(it) }
+            listOf("files", "records", "templates").forEach { if (j.has(it)) j.getJSONObject(it) }
             if (j.has("since") && !j.isNull("since")) LocalDate.parse(j.getString("since"))
             j.optJSONObject("records")?.let { records -> records.keys().forEach { key ->
                 require(key.matches(Regex("(event|item|card|review|line):[0-9]+"))); records.getString(key)
@@ -39,14 +42,58 @@ internal class PushSyncState(private val file: File) {
         PushTrace.current()?.notices?.add("同步状态损坏，已重置该通道，下次全量重推")
         JSONObject().also { file.writeText(it.toString()) }
     }
+    private val index=if(indexed) PublicationStateFile(file,groups,::readLegacy) else null
+    init { if(!partial) index?.all() }
+    val json: JSONObject = index?.json ?: readLegacy(file)
+    fun loadAll() { index?.all() }
+    fun loadDays(dates: Set<LocalDate>) {
+        val days=dates.map(LocalDate::toString)
+        index?.keys("dayThreads",days)
+        index?.keys("nightWeeks",days)
+        val paths=dates.flatMap { listOf(MemoryFolder.dailyPath(it),MemoryFolder.transcriptPath(it),MemoryFolder.weekPath(it),
+            app.resound.night.NightWeeks.path(kotlinx.datetime.LocalDate.parse(it.toString()))) }+"README.md"
+        index?.keys("templates",paths)
+        index?.keys("files",paths)
+        index?.keys("generatedPaths",paths)
+    }
+    fun loadPaths(paths: Collection<String>) {
+        for (section in listOf("templates", "files", "generatedPaths")) index?.keys(section,paths)
+    }
+    fun loadRecordDates(dates:Set<LocalDate>) = index?.recordDates(dates.mapTo(mutableSetOf(),LocalDate::toString))
+    fun recordDate(value: JSONObject,zone: java.time.ZoneId): LocalDate = when {
+        value.has("startDate") -> LocalDate.parse(value.getString("startDate"))
+        value.has("date") -> LocalDate.parse(value.getString("date"))
+        else -> day(value.optLong("start",value.optLong("at")),zone)
+    }
+    fun acknowledgeRecords(current: Map<String,JSONObject>,zone: java.time.ZoneId,summaryOnly:Boolean=false) {
+        val dates=json.optJSONObject("recordDates") ?: JSONObject().also { json.put("recordDates",it) }
+        val removed=records.keys().asSequence().filter { key ->
+            (!summaryOnly || key.startsWith("card:") || key.startsWith("review:")) &&
+                key !in current && key !in PushTrace.current()?.skipped.orEmpty()
+        }.toList()
+        for(key in removed) { records.remove(key);dates.remove(key) }
+        for((key,value) in current) {
+            records.put(key,sha256(canonical(value)))
+            if(index!=null)dates.put(key,recordDate(value,zone).toString())
+        }
+        save()
+    }
     val files: JSONObject = json.optJSONObject("files") ?: JSONObject().also { json.put("files", it) }
     val records: JSONObject = json.optJSONObject("records") ?: JSONObject().also { json.put("records", it) }
     val templates: JSONObject = json.optJSONObject("templates") ?: JSONObject().also { json.put("templates", it) }
+    init {
+        if (json.has("deferredDays") || json.has("repairDay") || json.has("deferralCounts")) {
+            for (key in listOf("deferredDays", "repairDay", "deferralCounts")) json.remove(key)
+            index?.discardDeferrals()
+            save()
+        }
+    }
     fun save() {
+        if(index!=null)return index.save()
         file.parentFile!!.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.outputStream().use { out -> out.write(json.toString().toByteArray(Charsets.UTF_8)); out.fd.sync() }
-        check(tmp.renameTo(file)) { "同步状态保存失败" }
+        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
     fun since(subscription: PushSubscription, today: LocalDate, rebuild: Boolean = false): LocalDate? {
         if (rebuild || !json.has("since")) {
@@ -110,20 +157,20 @@ internal class FolderSync(private val remote: FolderStorage, private val state: 
             path.matches(Regex("weekly/[0-9]{4}-W[0-9]{2}_[0-9]{4}-[0-9]{4}_weekly-review\\.md")) ||
             path.matches(Regex("archive/[0-9]{4}/(?:ideas|decisions-and-facts)\\.md"))
     }
-    fun run(files: Map<String, String>, category: Boolean, now: Long, limit: Int = 20): SyncBatch {
+    fun run(files: Map<String, String>, category: Boolean, now: Long, limit: Int = 20, partial: Boolean=false): SyncBatch {
         require(files.keys.all(::owned))
         require(limit in 1..20)
         // 卡 210：没东西要传/删、目录也建过，就不连云端（原先每次先建目录，“更新 0 个文件”也要发好几次请求，容易被坚果云限流）
         val idle = state.json.optString("temporary").isEmpty() && !state.json.optBoolean("rebuilding") && state.json.optBoolean("directoriesReady") &&
-            state.files.keys().asSequence().none { PushTrace.current()?.skipped.isNullOrEmpty() && owned(it) && it !in files } &&
+            (partial || state.files.keys().asSequence().none { PushTrace.current()?.skipped.isNullOrEmpty() && owned(it) && it !in files }) &&
             files.all { (path, content) -> state.files.optJSONObject(path)?.optString("sourceHash") == sha256(content) }
         if (idle) return SyncBatch(0, 0, false)
-        return try { sync(files, category, now, limit) } catch (e: Exception) {
+        return try { sync(files, category, now, limit,partial) } catch (e: Exception) {
             // 出错后下次重新建目录，远端文件夹被删也能自己补回
             state.json.remove("directoriesReady"); state.save(); throw e
         }
     }
-    private fun sync(files: Map<String, String>, category: Boolean, now: Long, limit: Int): SyncBatch {
+    private fun sync(files: Map<String, String>, category: Boolean, now: Long, limit: Int, partial:Boolean): SyncBatch {
         state.json.optString("temporary").takeIf { it.isNotEmpty() }?.let { part ->
             if (owned(part.substringBefore(".part-")) && part.substringAfter(".part-", "").matches(Regex("[a-f0-9-]+"))) remote.delete(part)
             state.json.remove("temporary"); state.save()
@@ -133,7 +180,7 @@ internal class FolderSync(private val remote: FolderStorage, private val state: 
         state.json.put("directoriesReady", true); state.save()
         var deleted = 0; var updated = 0
         val rebuilding = state.json.optBoolean("rebuilding")
-        val stale = state.files.keys().asSequence().toList().filter { PushTrace.current()?.skipped.isNullOrEmpty() && owned(it) && (rebuilding || it !in files) }
+        val stale = if(partial) emptyList() else state.files.keys().asSequence().toList().filter { PushTrace.current()?.skipped.isNullOrEmpty() && owned(it) && (rebuilding || it !in files) }
         stale.take(20).forEach { path -> remote.delete(path); state.files.remove(path); state.templates.remove(path); state.save(); deleted++ }
         if (stale.size > 20) return SyncBatch(0, deleted, true)
         if (rebuilding) { state.json.remove("rebuilding"); state.save() }
@@ -150,9 +197,13 @@ internal class FolderSync(private val remote: FolderStorage, private val state: 
 }
 
 internal object RecordDelta {
-    suspend fun records(input: PushSnapshot, s: PushSubscription): Map<String, JSONObject> = buildMap {
+    suspend fun records(input: PushSnapshot, s: PushSubscription): Map<String, JSONObject> {
         val data = input.validated()
-        data.events.filter { RecordKind.Timeline in s.records || (RecordKind.Starred in s.records && it.starred) }.forEach { e ->
+        return selectedRecords(data, s, data.documentEvents(s))
+    }
+
+    fun selectedRecords(data: PushSnapshot, s: PushSubscription, timeline: List<app.resound.data.MemoryEventEntity>): Map<String, JSONObject> = buildMap {
+        timeline.forEach { e ->
             put("event:${e.id}", JSONObject().put("id", e.id).put("start", e.startAt).put("end", e.endAt).put("title", e.title).put("summary", e.summary)
                 .put("points", JSONArray(e.pointsJson)).put("people", JSONArray(e.peopleJson)).put("scene", e.scene).put("important", e.important).put("starred", e
                     .starred).put("starredAt", e.starredAt ?: JSONObject.NULL))
@@ -173,8 +224,4 @@ internal object RecordDelta {
         current.mapValues { SharedJson.parseToJsonElement(it.value.toString()) as kotlinx.serialization.json.JsonObject },
         old.keys().asSequence().associateWith { old.optString(it) }, PushTrace.current()?.skipped.orEmpty(),
         { key -> sha256(canonical(current.getValue(key))) }).toString())
-    fun acknowledge(current: Map<String, JSONObject>, state: PushSyncState) {
-        state.records.keys().asSequence().toList().filter { it !in PushTrace.current()?.skipped.orEmpty() }.forEach { state.records.remove(it) }
-        current.forEach { (key, data) -> state.records.put(key, sha256(canonical(data))) }; state.save()
-    }
 }

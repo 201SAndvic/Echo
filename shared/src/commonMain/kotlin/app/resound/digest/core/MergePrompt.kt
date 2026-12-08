@@ -2,6 +2,7 @@
 package app.resound.digest.core
 
 import app.resound.digest.*
+import app.resound.digest.core.AnonSpeakers.withoutAnonSpeakers
 import app.resound.net.Obj as JSONObject
 import app.resound.net.Arr as JSONArray
 import app.resound.net.NetLlmException as LlmException
@@ -76,14 +77,15 @@ object MergePrompt {
             emotion = detail.optStringOrNull("emotion"),
             intensity = detail.optInt("intensity").takeIf { it in 1..5 },
             important = detail.optBoolean("important"),
-        )
+        ).withoutAnonSpeakers()
         if (event.scene in DigestPrompt.NO_ITEMS_SCENES) return event to emptyList()
         val extracted = response.optJSONArray("items") ?: return event to emptyList()
         val items = (0 until extracted.length()).mapNotNull { index ->
             val row = extracted.optJSONObject(index) ?: return@mapNotNull null
             val kind = row.optString("category")
             val text = row.optString("content").trim()
-            if (kind !in DigestPrompt.CATEGORIES || text.isEmpty()) return@mapNotNull null
+            if (kind !in DigestPrompt.EXTRACTED_CATEGORIES || text.isEmpty()) return@mapNotNull null
+            if (kind == "待办" && row.optString("kind") == DigestPrompt.OTHERS_PROMISED) return@mapNotNull null
             val lineNumber = row.optInt("line", -1)
             val source = lineNumber.takeIf { it in 1..lines.size }?.let { lines[it - 1] }
             val deadline = row.optStringOrNull("due")
@@ -96,6 +98,7 @@ object MergePrompt {
                 dueAt = deadline?.let { DigestPrompt.parseDue(it, zone) },
                 who = row.optStringOrNull("who"),
                 lineId = source?.id,
+                attributionUncertain = DigestPrompt.attributionUncertain(source),
             )
         }
         return event to items

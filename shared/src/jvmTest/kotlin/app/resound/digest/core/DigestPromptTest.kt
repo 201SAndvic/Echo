@@ -55,6 +55,18 @@ class DigestPromptTest {
         assertEquals("某人", DigestPrompt.speaker(lines[0]))
     }
 
+    @Test fun attributionFollowsEvidenceLineNotModelClaim() {
+        val mixed = lines.mapIndexed { i, line ->
+            when (i) { 0 -> line.copy(speakerName = "我"); 1 -> line.copy(voiceInputJson = "{}"); else -> line }
+        }
+        val (_, items) = DigestPrompt.parse("""{"events":[{"from":1,"to":4}],"items":[
+            {"line":1,"category":"决定","content":"甲","attribution":"不确定"},
+            {"line":2,"category":"灵感","content":"乙","attribution":"不确定"},
+            {"line":3,"category":"知识","content":"丙","attribution":"明确"},
+            {"line":4,"category":"关键信息","content":"丁"}]}""", mixed, zone)
+        assertEquals(listOf(false, false, true, true), items.map { it.attributionUncertain })
+    }
+
     @Test fun normalJsonMapsIdsAndUsesFirstStartAndMaximumEnd() {
         val input = lines.take(3).mapIndexed { index, line ->
             if (index == 1) line.copy(endAt = base + 20_000) else line
@@ -74,7 +86,7 @@ class DigestPromptTest {
         assertEquals(listOf(DigestPrompt.ParsedItem(
             eventIndex = 0, category = "待办", kind = "行动", content = "提交方案",
             dueText = "2026-10-28 14:00", dueAt = Instant.parse("2026-10-28T06:00:00Z").toEpochMilli(),
-            who = "小王", lineId = 114L,
+            who = "小王", lineId = 114L, attributionUncertain = true,
         )), items)
     }
 
@@ -86,14 +98,23 @@ class DigestPromptTest {
         assertTrue(items.isEmpty())
     }
 
-    // 按任务卡保留期望行为：当前实现会裁剪并保留，详见 005-测试发现.md。
-    /** 部分越界：截到有效范围内保留（宁可留下这件事，也不让这几句没有归属） */
+    /** 卡 260：一段像样的对话却没有任何事件，按格式错误重试，不再静默标成已整理；零碎几句照旧放行 */
+    @Test fun emptyResultForARealConversationIsAFormatFailure() {
+        val many = (1..DigestPrompt.EMPTY_RESULT_MIN_LINES).map { n ->
+            TranscriptLineData(id = n.toLong(), segmentId = 1, startAt = base + n * 1000L, endAt = base + n * 1000L + 900, text = "第${n}句", speakerTag = null)
+        }
+        val e = assertThrows(LlmException::class.java) { DigestPrompt.parse("""{"events":[],"items":[]}""", many, zone) }
+        assertEquals(LlmError.Format, e.type)
+        assertTrue(DigestPrompt.parse("""{"events":[],"items":[]}""", many.dropLast(1), zone).first.isEmpty())
+    }
+
+    /** 部分越界：截到有效范围内保留；卡 260 起唯一的事件还会补齐本批全部句子，不让任何一句没有归属 */
     @Test fun clampsEventWhoseFromIsBelowOne() {
-        assertEquals(listOf(107L, 114L), parse("""{"events":[{"from":0,"to":2}]}""").first.single().lineIds)
+        assertEquals(lines.map { it.id }, parse("""{"events":[{"from":0,"to":2}]}""").first.single().lineIds)
     }
 
     @Test fun clampsEventWhoseToExceedsLineCount() {
-        assertEquals(listOf(149L, 156L), parse("""{"events":[{"from":7,"to":9}]}""").first.single().lineIds)
+        assertEquals(lines.map { it.id }, parse("""{"events":[{"from":7,"to":9}]}""").first.single().lineIds)
     }
 
     @Test fun sortsRangesTrimsOverlapAndDropsFullyCoveredEvent() {
@@ -102,7 +123,8 @@ class DigestPromptTest {
             {"from":1,"to":3,"title":"前事件"},
             {"from":2,"to":2,"title":"完全重叠"}]}""")
         assertEquals(listOf("前事件", "后事件"), events.map { it.title })
-        assertEquals(listOf(listOf(107L, 114L, 121L), listOf(128L, 135L)), events.map { it.lineIds })
+        // 结尾第 6～8 句模型没覆盖，补给最后一件（卡 260）
+        assertEquals(listOf(listOf(107L, 114L, 121L), listOf(128L, 135L, 142L, 149L, 156L)), events.map { it.lineIds })
         assertEquals(lines[3].startAt, events[1].startAt)
     }
 
@@ -118,13 +140,14 @@ class DigestPromptTest {
         val (_, items) = parse("""{"events":[{"from":2,"to":3},{"from":7,"to":7}],"items":[
             {"line":3,"category":"待办","kind":"行动","content":"包含于前事件"},
             {"line":7,"category":"约定","kind":"忽略","content":"包含于后事件"},
-            {"line":4,"category":"备忘","content":"靠近前事件"},
+            {"line":4,"category":"关键信息","content":"靠近前事件"},
             {"line":6,"category":"灵感","content":"靠近后事件"},
             {"line":1,"category":"决定","content":"在所有事件之前"},
             {"line":8,"category":"知识","content":"在所有事件之后"},
             {"line":2,"category":"关键信息","kind":"忽略","content":"  去空格  "}
         ]}""")
-        assertEquals(listOf(0, 1, 0, 1, 0, 1, 0), items.map { it.eventIndex })
+        // 卡 260：未覆盖的第 1 句并入前事件，第 4～6 句（停顿相同）整段归前事件
+        assertEquals(listOf(0, 1, 0, 0, 0, 1, 0), items.map { it.eventIndex })
         assertEquals(listOf(121L, 149L, 128L, 142L, 107L, 156L, 114L), items.map { it.lineId })
         assertEquals("行动", items[0].kind)
         assertTrue(items.drop(1).all { it.kind == null })
@@ -136,7 +159,8 @@ class DigestPromptTest {
             {"line":1,"category":"未知","content":"不能保留"},
             {"line":1,"category":"待办","content":""},
             {"line":1,"category":"待办","content":"  \n  "},
-            {"line":1,"category":"备忘","content":"有效"}]}""")
+            {"line":1,"category":"备忘","content":"备忘只能手动添加"},
+            {"line":1,"category":"知识","content":"有效"}]}""")
         assertEquals(listOf("有效"), items.map { it.content })
     }
 

@@ -3,7 +3,9 @@ package app.resound.data
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "voiceprint_samples", indices = [Index(value = ["segmentId", "groupKey"], unique = true)])
+private const val PENDING_RECOGNITION = "sourceId != 'voice-input' AND status = 'Done' AND voiceprintProcessedAt IS NULL AND (separateSpeakers IS NULL OR separateSpeakers = 1 OR (importChannel IS NOT NULL AND (speakerCount IS NULL OR speakerCount != 0)))"
+
+@Entity(tableName = "voiceprint_samples", indices = [Index(value = ["personId", "createdAt"]), Index("sourceLineId"), Index(value = ["source", "createdAt"]), Index(value = ["segmentId", "groupKey"], unique = true)])
 data class VoiceprintSampleEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val source: String, val sourceLineId: Long?, val segmentId: Long?, val groupKey: String?,
@@ -13,7 +15,7 @@ data class VoiceprintSampleEntity(
 @Entity(tableName = "voiceprint_exclusions", primaryKeys = ["segmentId", "groupKey"])
 data class VoiceprintExclusionEntity(val segmentId: Long, val groupKey: String, val createdAt: Long)
 
-@Entity(tableName = "voiceprint_people", indices = [Index(value = ["name"], unique = true)])
+@Entity(tableName = "voiceprint_people", indices = [Index(value = ["name"], unique = true), Index("createdAt")])
 data class VoiceprintPersonEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val createdAt: Long)
 
 /** 样本列表用：附带来源原话的文字和时间（原话已删则为 null） */
@@ -30,6 +32,8 @@ abstract class VoiceprintDao {
     @Query("DELETE FROM voiceprint_people WHERE id = :id") abstract suspend fun deletePerson(id: Long)
     @Query("SELECT v.id AS sampleId, CASE WHEN v.source = 'enroll' THEN 'mic' ELSE s.sourceId END AS sourceId FROM voiceprint_samples v LEFT JOIN segments s ON s.id = v.segmentId")
     abstract suspend fun sampleInputs(): List<VoiceprintSampleInput>
+    @Query("SELECT * FROM voiceprint_samples WHERE segmentId=:segment AND groupKey=:key ORDER BY id LIMIT 1")
+    abstract suspend fun segmentSample(segment: Long, key: String): VoiceprintSampleEntity?
     @Query("SELECT * FROM voiceprint_samples ORDER BY id") abstract suspend fun allSamples(): List<VoiceprintSampleEntity>
     @Query("SELECT * FROM voiceprint_samples ORDER BY id") abstract fun observeAllSamples(): Flow<List<VoiceprintSampleEntity>>
     @Query("DELETE FROM voiceprint_samples WHERE personId = :id") abstract suspend fun clearPersonSamples(id: Long)
@@ -66,11 +70,13 @@ abstract class VoiceprintDao {
     @Query("SELECT * FROM voiceprint_samples WHERE id = :id") abstract suspend fun sample(id: Long): VoiceprintSampleEntity?
     @Query("DELETE FROM voiceprint_samples WHERE id = :id") abstract suspend fun deleteSample(id: Long)
     // 人物筛选可能没有匹配行，按时间索引扫描并逐行回表反而更慢。
-    @Query("SELECT * FROM transcript_lines NOT INDEXED WHERE speakerPersonId = :id AND voiceInputJson IS NULL ORDER BY startAt DESC, id DESC LIMIT 100")
+    @Query("SELECT * FROM transcript_lines WHERE speakerPersonId = :id AND voiceInputJson IS NULL ORDER BY startAt DESC, id DESC LIMIT 100")
     abstract fun observePersonLines(id: Long): Flow<List<TranscriptLineEntity>>
     @Query("SELECT * FROM transcript_lines WHERE segmentId = :id ORDER BY startAt, id")
     abstract suspend fun lines(id: Long): List<TranscriptLineEntity>
-    @Query("SELECT * FROM segments WHERE sourceId != 'voice-input' AND status = 'Done' AND (separateSpeakers IS NULL OR separateSpeakers = 1) AND voiceprintProcessedAt IS NULL ORDER BY startAt, id")
+    @Query("SELECT EXISTS(SELECT 1 FROM segments WHERE $PENDING_RECOGNITION)")
+    abstract suspend fun hasPending(): Boolean
+    @Query("SELECT * FROM segments WHERE $PENDING_RECOGNITION ORDER BY startAt, id")
     abstract suspend fun pending(): List<SegmentEntity>
     @Query("UPDATE transcript_lines SET speakerName = CASE WHEN speakerName IS NULL OR speakerName = '我' THEN :name ELSE speakerName END, speakerScore = :score WHERE voiceInputJson IS NULL AND id IN (:ids)")
     abstract suspend fun result(ids: List<Long>, name: String?, score: Float?)
@@ -78,7 +84,7 @@ abstract class VoiceprintDao {
     abstract suspend fun processed(id: Long, at: Long)
     @Query("UPDATE segments NOT INDEXED SET voiceprintProcessedAt = NULL WHERE sourceId != 'voice-input' AND status = 'Done'")
     abstract suspend fun invalidate()
-    @Query("SELECT * FROM segments NOT INDEXED WHERE sourceId != 'voice-input' AND status = 'Done'")
+    @Query("SELECT * FROM segments WHERE localAudio IN (0,1) AND sourceId != 'voice-input' AND status = 'Done'")
     abstract suspend fun doneSegments(): List<SegmentEntity>
     /** 只让指定的段重新匹配（录音还在的那些；录音已删的段重跑也只是原样标记完成） */
     @Query("UPDATE segments SET voiceprintProcessedAt = NULL WHERE id IN (:ids)")

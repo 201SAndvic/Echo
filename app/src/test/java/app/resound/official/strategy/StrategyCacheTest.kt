@@ -37,13 +37,13 @@ class StrategyCacheTest {
         put("sha256", files.getValue(version).sha256().toHexString())
     }
 
-    private fun publish(number: Int, version: String, percent: Int = 100, fallback: String? = null, killed: Boolean = false) {
+    private fun publish(number: Int, version: String, percent: Int = 100, fallback: String? = null, killed: Boolean = false, module: String = "ask") {
         val raw = buildJsonObject {
             put("manifestVersion", number)
             put("issuedAt", "2026-01-01T00:00:00Z")
             put("killSwitch", killed)
             putJsonObject("modules") {
-                putJsonObject("ask") {
+                putJsonObject(module) {
                     metadata(version).forEach { (k, v) -> put(k, v) }
                     putJsonObject("rollout") {
                         put("salt", "ask-v1")

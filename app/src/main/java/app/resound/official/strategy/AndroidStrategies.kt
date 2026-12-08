@@ -40,7 +40,7 @@ internal class AndroidStrategies(
     }
 
     val provider = StrategyProvider(::builtin, { cache.active() }, { module, version, group, outcome ->
-        outcomes.report(module, version, group, outcome)
+        if (signature.configured) outcomes.report(module, version, group, outcome)
     })
     private val signals = Channel<Unit>(Channel.CONFLATED)
     private val advertised = AtomicLong()
@@ -91,10 +91,18 @@ internal class AndroidStrategies(
     fun diagnosticVersions(): String {
         val active = cache.active()
         val custom = if (AppGraph.isPromptsReady) AppGraph.prompts.list.value.filter { it.customized }.map { it.id } else emptyList()
-        return "官方策略版本 " + strategyModules.joinToString(" ") { module ->
-            val version = active[module]?.version?.takeUnless { module in custom } ?: "builtin"
+        val current = strategyModules.joinToString(" ") { module ->
+            val version = active[module]?.takeUnless {
+                module in custom && (module == "ask" || (it.overrides.params.isEmpty() && it.overrides.switches.isEmpty()))
+            }?.version ?: "builtin"
             "$module=$version"
         }
+        val used = featureModules.joinToString(" ") { module -> "$module=${prefs.getString("used:$module", null) ?: "暂无"}" }
+        return "官方策略版本 $current\n最近任务策略版本 $used"
+    }
+
+    fun recordUsed(module: String, version: String) {
+        prefs.edit().putString("used:$module", version).apply()
     }
 
     private fun builtin(module: String): StrategyValues {
@@ -102,8 +110,7 @@ internal class AndroidStrategies(
         val prompt = AppGraph.prompts.defaultText(module)
         val prompts = mapOf((if (module == "ask") "answer" else module) to prompt)
         return when (module) {
-            "ask" -> StrategyValues(prompts, mapOf("historyTurns" to 12, "evidenceChars" to 12000,
-                "maxSupplementRounds" to 1, "maxItemsPerSource" to 2), mapOf("strategy" to JsonPrimitive("prefetch")))
+            "ask" -> app.resound.ask.core.AskStrategyDefaults.values
             "digest" -> StrategyValues(prompts, mapOf("maxBatchLines" to DigestBatches.OFFICIAL_MAX_LINES,
                 "maxBatchChars" to DigestBatches.OFFICIAL_MAX_CHARS), mapOf("includeContext" to JsonPrimitive(true)))
             "merge" -> StrategyValues(prompts, mapOf("maxGapMinutes" to (DigestCoalesce.MAX_GAP_MS / 60000).toInt(),

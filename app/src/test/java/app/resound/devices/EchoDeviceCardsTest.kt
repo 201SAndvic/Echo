@@ -18,6 +18,7 @@ class EchoDeviceCardsTest {
         val cards = createDeviceCards(context)
         assertEquals(setOf("omi", "adeus-esp32c3"), cards.cards.value.map { it.card.id }.toSet())
         val omi = context.assets.open("devices/omi.json").bufferedReader().use { JSONObject(it.readText()) }
-        assertTrue(cards.parse(omi.put("minApp", "0.8.0").toString()).isFailure)
+        assertTrue(cards.parse(omi.put("minApp", "0.8.2").toString()).isSuccess)
+        assertTrue(cards.parse(omi.put("minApp", "0.8.3").toString()).isFailure)
     }
 }

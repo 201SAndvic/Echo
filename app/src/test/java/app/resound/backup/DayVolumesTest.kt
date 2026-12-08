@@ -33,6 +33,7 @@ class DayVolumesTest {
     private lateinit var disk: DirectoryVolumeStore
     private lateinit var store: VolumeStore
     private val writes = mutableListOf<String>()
+    private val operations = mutableListOf<String>()
     private var fail: String? = null
     private val now = at("2026-10-24")
     private fun at(day: String) = LocalDate.parse(day).atStartOfDay(DayVolumeRows.zone).toInstant().toEpochMilli()
@@ -48,8 +49,13 @@ class DayVolumesTest {
         store = object : VolumeStore by disk {
             override fun put(path: String, source: File) {
                 if (path == fail) throw BackupFailure("模拟断网", true)
-                writes += path; disk.put(path, source)
+                writes += path; operations += "put $path"; disk.put(path, source)
             }
+            override fun read(path: String, target: File) = disk.read(path, target).also { operations += "read $path $it" }
+            override fun exists(path: String) = disk.exists(path).also { operations += "exists $path $it" }
+            override fun delete(path: String) { operations += "delete $path"; disk.delete(path) }
+            override fun copy(from: String, to: String) { operations += "copy $from $to"; disk.copy(from, to) }
+            override fun legacy() = disk.legacy().also { operations += "legacy" }
         }
     }
     @After fun cleanup() { db.close(); root.deleteRecursively() }
@@ -62,6 +68,161 @@ class DayVolumesTest {
         DayVolumes.restore(context, store, work(), it, pass, null)
     }
     private fun update(id: Long) = db.testSql.execSQL("UPDATE ask_conversations SET title=title||' changed' WHERE id=?", arrayOf(id))
+
+    @Test fun incrementalBackupAcrossRetainedDays() {
+        var previous = 0
+        var stamp = now
+        val first = LocalDate.parse("2020-01-01")
+        // 卡 266：增量备份只该处理改动的那天。用确定的工作量判定，而不是毫秒：从库里导出的行、对目的端的
+        // 每一次读写删，都必须与已保留天数无关。状态清单本身逐日列出全部日卷（格式 39，见卡 266 交付说明），
+        // 读、写、压缩它的耗时按设计随天数线性增长，机器越慢这部分越多，固定毫秒余量会在慢机器上时好时坏。
+        var reference: List<List<String>>? = null
+        for (days in listOf(30,180,365)) {
+            for (index in previous until days) add(index + 1L, first.plusDays(index.toLong()).toString())
+            previous = days
+            sync(++stamp)
+            val elapsed = mutableListOf<Double>()
+            val scopes = mutableListOf<List<String>>()
+            repeat(5) {
+                writes.clear(); operations.clear()
+                update(1)
+                val work = work()
+                val begin = System.nanoTime()
+                DayVolumes.sync(context, db, store, work, null, ++stamp)
+                elapsed += (System.nanoTime()-begin)/1e6
+                assertEquals(listOf("days/resound-day-2020-01-01.zip"), writes.filter { it.startsWith("days/") })
+                val exported = File(work, "rows").listFiles().orEmpty().sortedBy { it.name }.map { "rows ${it.name} ${it.readLines().size}" }
+                scopes += exported + operations.map { it.replace(Regex("[.]previous-[0-9a-f]+"), ".previous-*") }
+            }
+            println("VOLUME266 $days ${elapsed.sorted()[2]} 1")
+            if (reference == null) reference = scopes else assertEquals("已保留 $days 天", reference, scopes)
+        }
+    }
+
+    @Test fun rowsHaveTheVersion46CanonicalBytes() {
+        val title = "合成\n引号\"和反斜线\\"
+        add(2, "2024-11-05", title)
+        add(1, "2024-11-05", "")
+        val day = "2024-11-05"
+        val expected = listOf(1L to "", 2L to title).joinToString("", postfix = "") { (id, text) ->
+            val values = JSONObject().put("id", id).put("createdAt", at(day)).put("title", text)
+            DayVolumeRows.canonical(JSONObject().put("table", "ask_conversations").put("values", values)) + "\n"
+        }
+        sync()
+        val dir = File(work(), "payload")
+        DayVolumes.unzip(File(remote, "days/resound-day-$day.zip"), dir) { it == "rows.jsonl" }
+        assertArrayEquals(expected.toByteArray(), File(dir, "rows.jsonl").readBytes())
+    }
+
+    @Test fun movedReplacedAndDeletedRowsMatchIndependentFullBackup() {
+        add(1, "2020-05-01", "旧")
+        add(2, "2021-06-02", "移除")
+        add(3, "2022-07-03", "保留")
+        sync()
+        db.testSql.execSQL("INSERT OR REPLACE INTO ask_conversations(id,createdAt,title) VALUES(1,?,?)",
+            arrayOf(at("2024-11-05"), "换行\n引号\""))
+        db.testSql.execSQL("DELETE FROM ask_conversations WHERE id=2")
+        update(3)
+        sync(now + 1000)
+        val incremental = restore()
+        val independent = DirectoryVolumeStore(work())
+        DayVolumes.sync(context, db, independent, work(), null, now + 1000)
+        val full = File(work(), "verified")
+        DayVolumes.restore(context, independent, work(), full, null, null)
+        fun rows(dir: File) = DayVolumeRows.write(File(dir, BackupArchive.DATABASE),
+            File(work(), "rows")).second.mapValues { it.value.readText() }
+        val expected = rows(full)
+        assertEquals(setOf("state", "2022-07-03", "2024-11-05"), expected.keys)
+        assertEquals(expected, rows(incremental))
+    }
+
+    private fun compareWithFull() {
+        val incremental = restore()
+        val independent = DirectoryVolumeStore(work())
+        DayVolumes.sync(context, db, independent, work(), null)
+        val full = File(work(), "verified")
+        DayVolumes.restore(context, independent, work(), full, null, null)
+        fun rows(dir: File) = DayVolumeRows.write(File(dir, BackupArchive.DATABASE), File(work(), "rows"))
+            .second.mapValues { it.value.readLines() }
+        assertEquals(rows(full), rows(incremental))
+    }
+
+    @Test fun addedExportColumnInvalidatesEveryTarget() {
+        val sql = db.testSql
+        sql.execSQL("DROP TABLE ask_conversations")
+        sql.execSQL("CREATE TABLE ask_conversations(id INTEGER PRIMARY KEY, createdAt INTEGER NOT NULL)")
+        sql.execSQL("INSERT INTO ask_conversations VALUES(1,?)", arrayOf(at("2020-05-01")))
+        sync()
+        val another = DirectoryVolumeStore(work())
+        DayVolumes.sync(context, db, another, work(), null)
+        sql.execSQL("ALTER TABLE ask_conversations ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+        update(1)
+        sync()
+        sql.query("SELECT COUNT(*) FROM volume_checkpoints").use { it.moveToFirst(); assertEquals(1,it.getInt(0)) }
+        compareWithFull()
+        update(1)
+        sync()
+        compareWithFull()
+    }
+
+    @Test fun rebuiltTableAndMissingTriggerRecoverPreviouslyMissedEdits() {
+        add(1, "2020-05-01")
+        sync()
+        val sql = db.testSql
+        sql.execSQL("CREATE TABLE rebuilt(id INTEGER PRIMARY KEY,createdAt INTEGER NOT NULL,title TEXT NOT NULL)")
+        sql.execSQL("INSERT INTO rebuilt SELECT id,createdAt,title FROM ask_conversations")
+        sql.execSQL("DROP TABLE ask_conversations")
+        sql.execSQL("ALTER TABLE rebuilt RENAME TO ask_conversations")
+        update(1)
+        sync()
+        compareWithFull()
+        sql.execSQL("DROP TRIGGER volume_ask_conversations_UPDATE")
+        update(1)
+        sync()
+        compareWithFull()
+    }
+
+    @Test fun trackedTablesCoverEveryExportedColumnAndOperation() {
+        sync()
+        assertEquals(CaptureDatabase.VERSION, db.testSql.version)
+        for (table in DayVolumeRows.dated.keys + DayVolumeRows.global) {
+            val exported = db.testSql.query("PRAGMA table_info(`$table`)").use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(1)) }
+            } - if (table == "segments") setOf("localAudio") else emptySet()
+            for (op in listOf("INSERT","DELETE","UPDATE")) {
+                db.testSql.query("SELECT sql FROM sqlite_master WHERE tbl_name='$table' AND type='trigger' AND name='volume_${table}_$op'").use {
+                    assertTrue("$table $op", it.moveToFirst())
+                    if (op == "UPDATE") {
+                        val columns = it.getString(0).substringAfter("BEFORE UPDATE OF ").substringBefore(" ON ")
+                            .split(",").map { name -> name.trim().trim('`') }.toSet()
+                        assertEquals(table, exported, columns)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun schema46ReaderCanInsertAllExportedFields() {
+        add(1, "2020-05-01")
+        sync()
+        val state = state()
+        assertEquals(46, state.manifest.getInt("schema"))
+        assertEquals(46, state.days.getJSONObject(0).getInt("schema"))
+        val old = JSONObject(File("../shared/schemas/app.resound.data.CaptureDatabase/46.json").readText())
+            .getJSONObject("database").getJSONArray("entities")
+        val entities = (0 until old.length()).map(old::getJSONObject).associateBy { it.getString("tableName") }
+        for (table in DayVolumeRows.dated.keys + DayVolumeRows.global) {
+            val fields = entities.getValue(table).getJSONArray("fields")
+            val expected = (0 until fields.length()).associate { i ->
+                val f = fields.getJSONObject(i)
+                f.getString("columnName") to f.getString("affinity")
+            }
+            val current = db.testSql.query("PRAGMA table_info(`$table`)").use { c ->
+                buildMap { while (c.moveToNext()) if (DayVolumeRows.inRowValues(table,c.getString(1))) put(c.getString(1),c.getString(2)) }
+            }
+            assertEquals(table,expected,current)
+        }
+    }
 
     @Test fun stableRowsAndBeijingBoundary() {
         add(2, "2026-10-24"); add(1, "2026-10-21")
@@ -108,6 +269,20 @@ class DayVolumesTest {
     @Test fun restoresRowsFtsFeaturesAndOmitsEmbeddings() = runBlocking {
         db.capture().segment(app.resound.data.SegmentEntity(1, now, now + 1000, "mic", "/old/audio.ogg", 100, "Done"))
         db.transcribe().insertLines(listOf(app.resound.data.TranscriptLineEntity(segmentId = 1, startAt = now, endAt = now + 1000, text = "hello world", speakerTag = null)))
+        db.imports().insert(app.resound.importer.ImportRecordRow(pendingId="volume-import",fileName="合成录音",kind="Normal",
+            startAt=now,endAt=now+1000,byChannel=false,importedAt=now+86400000))
+        db.testSql.execSQL("""INSERT INTO memory_items(id,category,content,status,createdAt,attributionUncertain)
+            VALUES(1,'决定','周末复盘','Pending',?,1)""", arrayOf(now))
+        db.testSql.execSQL("""INSERT INTO memory_events(id,startAt,endAt,scene,title,summary,pointsJson,peopleJson,
+            important,createdAt,model,strategy) VALUES(1,?,?,'工作','事件','','[]','[]',0,?,'fixture','merge:custom')""",
+            arrayOf(now, now + 1000, now))
+        val snapshot = File(work(), "copy.db")
+        BackupArchive.snapshot(db, snapshot)
+        val (_, volumes) = DayVolumeRows.write(snapshot, File(snapshot.parentFile, "rows"))
+        val event = volumes.getValue(DayVolumeRows.day(now)).readLines().map(::JSONObject)
+            .single { it.getString("table") == "memory_events" }
+        assertEquals("merge:custom", event.getString("strategy"))
+        assertFalse(event.getJSONObject("values").has("strategy"))
         val feature = File(context.applicationInfo.dataDir, BackupArchive.FEATURES + "a".repeat(64)).apply { parentFile!!.mkdirs(); writeBytes(byteArrayOf(1, 2, 3)) }
         // 自定义技能和改过的要求也在备份里（原卡 031 的整包往返测试移到这里）
         val skill = File(context.filesDir, "skills/mine/my_meeting/prompt.md").apply { parentFile!!.mkdirs(); writeText("自定义要求") }
@@ -117,6 +292,9 @@ class DayVolumesTest {
         val room = CaptureDatabase.open(context, File(saved, BackupArchive.DATABASE).path)
         try {
             val sql = room.testSql
+            assertTrue(room.memory().itemIncludingDeleted(1)!!.attributionUncertain)
+            assertEquals("merge:custom", room.memory().event(1)?.strategy)
+            assertEquals(now+86400000,room.imports().byPending("volume-import")?.importedAt)
             sql.query("SELECT text FROM transcript_lines").use { assertTrue(it.moveToFirst()); assertEquals("hello world", it.getString(0)) }
             sql.query("SELECT rowid FROM lines_fts WHERE lines_fts MATCH 'hello'").use { assertTrue(it.moveToFirst()) }
             sql.query("SELECT COUNT(*) FROM embeddings").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
@@ -134,12 +312,13 @@ class DayVolumesTest {
         DayVolumeRows.rebuild(context, target, 1, state, listOf(rows))
         val room = CaptureDatabase.open(context, target.path)
         try {
-            room.testSql.query("SELECT starred,starredAt,important FROM memory_events").use {
+            room.testSql.query("SELECT starred,starredAt,important,strategy FROM memory_events").use {
                 assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0)); assertTrue(it.isNull(1)); assertEquals(1, it.getInt(2))
+                assertTrue(it.isNull(3))
             }
             room.testSql.query("SELECT attempts,playbackMillis FROM segments").use { it.moveToFirst(); assertEquals(0, it.getInt(0)); assertEquals(0, it.getInt(1)) }
-            room.testSql.query("SELECT content,mergedInto,noMerge FROM memory_items").use {
-                assertTrue(it.moveToFirst()); assertEquals("旧灵感", it.getString(0)); assertTrue(it.isNull(1)); assertEquals(0, it.getInt(2))
+            room.testSql.query("SELECT content,mergedInto,noMerge,attributionUncertain FROM memory_items").use {
+                assertTrue(it.moveToFirst()); assertEquals("旧灵感", it.getString(0)); assertEquals(0, it.getInt(3)); assertTrue(it.isNull(1)); assertEquals(0, it.getInt(2))
             }
         }
         finally { room.close() }

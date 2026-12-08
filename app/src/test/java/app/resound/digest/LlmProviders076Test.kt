@@ -1,5 +1,6 @@
 package app.resound.digest
 
+import app.resound.testing.takeRequestOrFail
 import android.content.Context
 import app.resound.backup.BackupSettings
 import app.resound.skills.SkillFiles
@@ -134,11 +135,11 @@ class LlmProviders076Test {
             val before = prefs("llm-providers").all.toMap(); val secretBefore = keys.values.toMap()
             server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"""))
             assertTrue(p.test(id, server.url("/v1").toString(), "draft-model", null).isSuccess)
-            val request = server.takeRequest(); assertEquals("Bearer fixture-key", request.getHeader("Authorization"))
+            val request = server.takeRequestOrFail(); assertEquals("Bearer fixture-key", request.getHeader("Authorization"))
             assertEquals("draft-model", JSONObject(request.body.readUtf8()).getString("model"))
             server.enqueue(MockResponse().setBody("""{"data":[{"id":"b"},{"id":"a"}]}"""))
             assertEquals(listOf("a", "b"), p.models(id, server.url("/v1").toString(), null))
-            assertEquals("/v1/models", server.takeRequest().path)
+            assertEquals("/v1/models", server.takeRequestOrFail().path)
             server.enqueue(MockResponse().setResponseCode(401).setBody("never expose server detail"))
             assertEquals(emptyList<String>(), p.models(id, server.url("/v1").toString(), null))
             assertEquals(before, prefs("llm-providers").all); assertEquals(secretBefore, keys.values)
@@ -224,6 +225,26 @@ class LlmProviders076Test {
         assertEquals(LlmClient.MAX_JSON_OUTPUT_TOKENS, body("https://api.deepseek.com", "deepseek-flash", false).getInt("max_tokens"))
         assertFalse(body("https://api.example.com/v1", "qwen-plus", true).has("thinking"))
     }
+    /** 卡 260：百炼千问 Flash/Plus 以前一律关思考，“整理前先思考”不起作用；开思考时不分服务商都不再要求 JSON 结构化输出 */
+    @Test fun bailianQwenFollowsThinkingSwitchAndDropsJsonModeWhenThinking() {
+        fun body(url: String, model: String, thinking: Boolean) = JSONObject().put("max_tokens", LlmClient.MAX_JSON_OUTPUT_TOKENS)
+            .put("response_format", JSONObject().put("type", "json_object"))
+            .also { applyLlmOptions(LlmPreset("x", "x", url, model), it, thinking) }
+        for ((url, model) in listOf("https://dashscope.aliyuncs.com/compatible-mode/v1" to "qwen-flash",
+            "https://ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" to "qwen-plus")) {
+            val off = body(url, model, false)
+            assertFalse(model, off.getBoolean("enable_thinking"))
+            assertTrue(model, off.has("response_format"))
+            assertEquals(LlmClient.MAX_JSON_OUTPUT_TOKENS, off.getInt("max_tokens"))
+            val on = body(url, model, true)
+            assertTrue(model, on.getBoolean("enable_thinking"))
+            assertFalse(model, on.has("response_format"))
+            assertEquals(LlmClient.THINKING_JSON_OUTPUT_TOKENS, on.getInt("max_tokens"))
+        }
+        // DeepSeek 等其他服务商同理：开思考去掉 JSON 约束，关思考保留
+        assertFalse(body("https://api.deepseek.com", "deepseek-flash", true).has("response_format"))
+        assertTrue(body("https://api.deepseek.com", "deepseek-flash", false).has("response_format"))
+    }
     @Test fun glmHybridModelsFollowThinkingSwitch() {
         fun body(url: String, model: String, thinking: Boolean) = JSONObject().put("max_tokens", LlmClient.MAX_JSON_OUTPUT_TOKENS)
             .also { applyLlmOptions(LlmPreset("x", "x", url, model), it, thinking) }
@@ -284,7 +305,7 @@ class LlmProviders076Test {
             assertEquals("查到了", answer)
             assertEquals("private reasoning", reply.message().getString("reasoning_content"))
             assertEquals("call-1", reply.calls.single().id)
-            assertEquals("/v1/chat/completions", server.takeRequest().path)
+            assertEquals("/v1/chat/completions", server.takeRequestOrFail().path)
         }
     }
 }

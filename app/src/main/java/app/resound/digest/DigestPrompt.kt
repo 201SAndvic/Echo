@@ -45,6 +45,7 @@ object DigestPrompt {
         val emotion: String?,
         val intensity: Int?,
         val important: Boolean,
+        val strategy: String? = null,
     )
 
     data class ParsedItem(
@@ -57,12 +58,13 @@ object DigestPrompt {
         val dueAt: Long?,
         val who: String?,
         val lineId: Long?,
+        val attributionUncertain: Boolean = false,
     )
 
     fun parse(content: String, lines: List<TranscriptLineEntity>, zone: ZoneId = ZoneId.systemDefault(), unseparated: Set<Long> = emptySet(),
-        diagnostics: LlmResponseTrace? = null): Pair<List<ParsedEvent>, List<ParsedItem>> {
+        diagnostics: LlmResponseTrace? = null, requireEvidence: Boolean = false): Pair<List<ParsedEvent>, List<ParsedItem>> {
         return try {
-            val result = promptResult { Core.parse(content, lines.map { it.snapshot() }, zone.sharedZone(), unseparated) }.let { (events, items) -> events.map { it
+            val result = promptResult { Core.parse(content, lines.map { it.snapshot() }, zone.sharedZone(), unseparated, requireEvidence) }.let { (events, items) -> events.map { it
                 .android() } to items.map { it.android() } }
             runCatching {
                 val raw = responseObject(content)
@@ -98,6 +100,12 @@ internal fun Core.ParsedEvent.android() = DigestPrompt.ParsedEvent(lineIds, star
 
 internal fun DigestPrompt.ParsedEvent.core() = Core.ParsedEvent(lineIds, startAt, endAt, scene, title, summary, points, people, place, emotion, intensity, important)
 
-internal fun DigestPrompt.ParsedItem.core() = Core.ParsedItem(eventIndex, category, kind, content, dueText, dueAt, who, lineId)
+internal fun DigestPrompt.ParsedItem.core() = Core.ParsedItem(eventIndex, category, kind, content, dueText, dueAt, who, lineId, attributionUncertain)
 
-internal fun Core.ParsedItem.android() = DigestPrompt.ParsedItem(eventIndex, category, kind, content, dueText, dueAt, who, lineId)
+internal fun Core.ParsedItem.android() = DigestPrompt.ParsedItem(eventIndex, category, kind, content, dueText, dueAt, who, lineId, attributionUncertain)
+
+internal fun DigestPrompt.ParsedItem.pendingEntity(eventId: Long, at: Long) = MemoryItemEntity(
+    eventId = eventId, category = category, kind = kind, content = content,
+    dueText = dueText, dueAt = dueAt, who = who, lineId = lineId,
+    status = ItemStatus.Pending.name, createdAt = at, attributionUncertain = attributionUncertain,
+)

@@ -33,12 +33,12 @@ Echo 是一款安卓录音与记忆应用。手机可以持续收音、检测人
 
 ## 构建
 
-本地分支基于上游 `main` 的 `59f18365`。Android 应用 ID 为 `app.echo.memory`，可与上游安装包并存。支持 Android 10 及以上的 ARM64 手机。使用 JDK 21 和 Android SDK 36。
+本地分支基于上游 `main` 的 `0fa45bca`。Android 应用 ID 为 `app.echo.memory`，可与上游安装包并存。支持 Android 10 及以上的 ARM64 手机。使用 JDK 21 和 Android SDK 36。
 
 ```powershell
 .\gradlew.bat :app:assembleRelease
 ```
 
-本版发行标题为 **Echo 2026.12.02-r3**，APK 位于 `app/build/outputs/apk/release/Echo-2026.12.02-r3.apk`，标签为 `v2026.12.02-r3`。版本使用北京时间交付日期，同日第二次正式交付起加 `-r2`、`-r3`，Android 版本码独立递增。Windows 上如果目录联接指向含中文的路径，给 Gradle 加 `-Pandroid.overridePathCheck=true`。
+本版发行标题为 **Echo 2026.12.08**，APK 位于 `app/build/outputs/apk/release/Echo-2026.12.08.apk`，标签为 `v2026.12.08`。版本使用北京时间交付日期，同日第二次正式交付起加 `-r2`、`-r3`，Android 版本码独立递增。Windows 上如果目录联接指向含中文的路径，给 Gradle 加 `-Pandroid.overridePathCheck=true`。
 
 [Rust 架构评估](docs/Rust架构评估.md) · [许可证](LICENSE.md) · [版权及第三方声明](NOTICE.md)
