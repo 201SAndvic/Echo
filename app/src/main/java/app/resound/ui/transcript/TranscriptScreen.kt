@@ -771,7 +771,10 @@ private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Bo
                 style = RsType.subhead,
                 color = c.textSecondary,
                 modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
+            seg.asrSource?.let { TranscriptionSourceBadge(it) }
             StatusChip(seg)
             // 长按才有的操作放一个看得见的入口：播放、复制、多选，并提示长按一句话还能做什么
             if (selected == null) SegmentMenu(seg, onPlay, onCopy, onSelect)
@@ -796,6 +799,14 @@ private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Bo
     if (selected != null) Box(Modifier.matchParentSize().combinedClickable(
         interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onTap, onLongClick = onLongPress))
     }
+}
+
+@Composable
+private fun TranscriptionSourceBadge(source: TranscribeSource) {
+    val c = Rs.colors
+    Text(source.title, style = RsType.caption, color = c.accent, maxLines = 1,
+        modifier = Modifier.padding(horizontal = 6.dp).clip(CircleShape).background(c.accentSoft)
+            .padding(horizontal = 6.dp, vertical = 2.dp))
 }
 
 @Composable
@@ -870,7 +881,7 @@ fun runLabel(done: Int, total: Int, verb: String = "转写中") = if (total > 0)
 
 /** 原话：同一说话人连续的句子并成一组，左侧是说话人标记。 */
 @Composable
-fun SpeakerLines(lines: List<TranscriptLine>) {
+fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
     val c = Rs.colors
     val voiceprint = LocalVoiceprint.current
     val context = LocalContext.current
@@ -960,6 +971,7 @@ fun SpeakerLines(lines: List<TranscriptLine>) {
                                 Spacer(Modifier.width(6.dp))
                             }
                             Text(lineTime(first.startAt), style = RsType.caption, color = c.textTertiary)
+                            if (showSource) first.asrSource?.let { TranscriptionSourceBadge(it) }
                             if (first.segmentId in playable) {
                                 Spacer(Modifier.width(6.dp))
                                 Text("▶", style = RsType.caption, color = c.accent)

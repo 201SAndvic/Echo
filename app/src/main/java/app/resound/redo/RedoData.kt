@@ -50,6 +50,7 @@ internal class RedoSnapshot(private val db: CaptureDatabase) {
             val rows = data.getJSONArray(table)
             for (i in 0 until rows.length()) {
                 val row = rows.getJSONObject(i)
+                if (table == "segments" && !row.has("completedAsrSource")) row.put("completedAsrSource", JSONObject.NULL)
                 val keys = row.keys().asSequence().filterNot { table == "segments" && it == "sentMillis" }.toList()
                 val values = keys.map { if (row.isNull(it)) null else row.get(it) }.toTypedArray()
                 if (table == "segments") {
@@ -86,7 +87,10 @@ internal class RedoSnapshot(private val db: CaptureDatabase) {
                 if (table == "memory_events") listOf("transcriptEditedAt", "peopleEditsJson", "strategy").forEach {
                     if (row.isNull(it)) row.remove(it)
                 }
-                if (table == "segments") row.remove("sentMillis")
+                if (table == "segments") {
+                    row.remove("sentMillis")
+                    if (row.isNull("completedAsrSource")) row.remove("completedAsrSource")
+                }
                 if (table == "skill_cards") {
                     row.remove("phoneNotificationPending")
                     if (row.isNull("editedValuesJson")) row.remove("editedValuesJson")

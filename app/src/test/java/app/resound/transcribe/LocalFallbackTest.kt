@@ -65,10 +65,18 @@ class LocalFallbackTest {
         assertEquals(listOf(TranscribeSource.Custom, TranscribeSource.Local), calls)
         assertEquals("Done", dao.segment(id).status)
         assertNull(dao.segment(id).error)
+        assertEquals(TranscribeSource.Local.name, dao.segment(id).completedAsrSource)
         assertEquals("本机转出来的", dao.linesForRedo(id).single().text)
         assertEquals(listOf("Failed", "Done"), dao.recentAttempts().reversed().map { it.result })
         assertEquals(listOf(3000L, 0L), dao.recentAttempts().reversed().map { it.sentMillis })
         assertEquals(listOf(TranscribeSource.Custom to "千问接口返回错误（CLIENT_ERROR）"), notices)
+    }
+
+    @Test fun successfulCustomTranscriptionRecordsItsSource() = runBlocking {
+        val id = insert()
+        cloud = { AsrResult(listOf(AsrSentence(0, 1500, "自定义转写", null)), 3000, null) }
+        assertFalse(runner().run())
+        assertEquals(TranscribeSource.Custom.name, dao.segment(id).completedAsrSource)
     }
 
     @Test fun authFailureAlsoFallsBack() = runBlocking {

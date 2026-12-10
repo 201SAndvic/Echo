@@ -1133,7 +1133,7 @@ internal fun EventSheet(event: MemoryEvent, memory: MemoryRepository, onClose: (
             Spacer(Modifier.height(10.dp))
             RsCard(padding = PaddingValues(16.dp)) {
                 if (lines.isEmpty()) Text("原话加载中…", style = RsType.subhead, color = c.textTertiary)
-                else androidx.compose.runtime.CompositionLocalProvider(app.resound.ui.transcript.LocalPlaySource provides app.resound.ui.transcript.PlaySource.Event(shown)) { SpeakerLines(lines) }
+                else androidx.compose.runtime.CompositionLocalProvider(app.resound.ui.transcript.LocalPlaySource provides app.resound.ui.transcript.PlaySource.Event(shown)) { SpeakerLines(lines, showSource = true) }
             }
 
             Spacer(Modifier.height(20.dp))

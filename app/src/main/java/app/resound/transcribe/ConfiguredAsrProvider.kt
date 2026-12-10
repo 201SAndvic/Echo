@@ -59,7 +59,7 @@ class CustomAsrProvider(private val settings: AndroidTranscribeSettings, private
         // 议题 #46：慢速链路（如约 7 KB/s 的中继）上传一段录音要几十秒，中途偶尔卡住；
         // 上传不能沿用默认的 10 秒写入限制，总时限也要容得下“上传 + 服务端转写”。固定值，避免每次新建一套网络客户端。
         val http = defaultAndroidHttp.newBuilder().connectTimeout(30,TimeUnit.SECONDS).writeTimeout(2,TimeUnit.MINUTES)
-            .readTimeout(8,TimeUnit.MINUTES).callTimeout(15,TimeUnit.MINUTES).retryOnConnectionFailure(false)
+            .readTimeout(12,TimeUnit.MINUTES).callTimeout(15,TimeUnit.MINUTES).retryOnConnectionFailure(false)
             .followRedirects(false).followSslRedirects(false).build()
         val network = androidNetwork(http)
         try {

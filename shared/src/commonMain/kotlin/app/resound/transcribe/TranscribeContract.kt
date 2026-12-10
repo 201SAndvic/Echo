@@ -57,6 +57,7 @@ data class TranscriptLine(
     val edited: Boolean = false,
     /** 卡 211：整理进了哪件事；没整理为 null（改完提示“重新整理这件事”用） */
     val eventId: Long? = null,
+    val asrSource: TranscribeSource? = null,
 )
 
 /** 卡 048：语音输入的来源与当时屏幕上的上下文 */
@@ -96,6 +97,7 @@ data class SegmentTranscript(
     val audioAvailable: Boolean,
     /** 外放片段转写后，是否仍需用户确认才能参加整理。 */
     val playbackDigestReview: PlaybackDigestReview = PlaybackDigestReview.NotRequired,
+    val asrSource: TranscribeSource? = null,
 )
 
 data class TranscribeQueueState(

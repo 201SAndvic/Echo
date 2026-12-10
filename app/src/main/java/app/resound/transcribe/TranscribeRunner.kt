@@ -198,11 +198,16 @@ class TranscribeRunner(
                         replacement.response
                     } else primary
                     outcome = if (result.sentences.isEmpty()) "Empty" else "Done"
+                    val completedSource = when {
+                        fellBack != null || usedLocal -> TranscribeSource.Local
+                        replacement != null -> TranscribeSource.Custom
+                        else -> selected
+                    }
                     val lines = result.sentences.map { line ->
                         TranscriptLineEntity(segmentId = candidate.id, startAt = candidate.startAt + line.startMillis,
                             endAt = candidate.startAt + line.endMillis, text = line.text, speakerTag = candidate.importChannel?.takeIf { !distinguish && candidate.speakerCount != 0 }?.let { "channel:$it" } ?: line.speakerTag.takeIf { distinguish }, originalText = line.originalText)
                     }
-                    dao.findSegment(candidate.id)?.let { current -> val completed = current.copy(status = outcome, completedAt = now(), error = null, nextRetryAt = null, logId = logId, voiceprintProcessedAt = if (distinguish || (candidate.importChannel != null && candidate.speakerCount != 0)) null else now(), firstFailedAt = null)
+                    dao.findSegment(candidate.id)?.let { current -> val completed = current.copy(status = outcome, completedAt = now(), completedAsrSource = completedSource?.name, error = null, nextRetryAt = null, logId = logId, voiceprintProcessedAt = if (distinguish || (candidate.importChannel != null && candidate.speakerCount != 0)) null else now(), firstFailedAt = null)
                         if (current.redoPending) dao.completeRedo(completed, lines, now()) else dao.complete(completed, lines)
                         if (usedLocal || selected == TranscribeSource.OfficialCloud) localResume?.success(candidate.id)
                         if (lines.isNotEmpty()) producedLines = true }

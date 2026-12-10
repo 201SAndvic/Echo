@@ -117,6 +117,7 @@ class TranscriptStoreRepository(
                         lines = transcript,
                         error = segment.error,
                         audioAvailable = audioAvailable,
+                        asrSource = TranscribeSource.displayOrder.firstOrNull { it.name == segment.completedAsrSource },
                         playbackDigestReview = when (segment.playbackDigest) {
                             TRANSCRIBE_ONLY -> PlaybackDigestReview.AwaitingApproval
                             else -> PlaybackDigestReview.NotRequired

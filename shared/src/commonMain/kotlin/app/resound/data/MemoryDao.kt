@@ -5,6 +5,8 @@ import app.resound.topic.OUTSIDE_TOPICS
 import app.resound.usage.UsagePurpose
 import kotlinx.coroutines.flow.Flow
 
+data class EventTranscriptRow(@Embedded val line: TranscriptLineEntity, val completedAsrSource: String?)
+
 /** 大模型切出的一件事。points / people 存 JSON 数组文本。 */
 @Entity(tableName = "memory_events", indices = [Index(value = ["createdAt"]), Index(value = ["starred", "starredAt"]), Index(value = ["important", "startAt"]), Index("startAt")])
 data class MemoryEventEntity(
@@ -333,6 +335,10 @@ abstract class MemoryDao {
     @Transaction
     @Query("SELECT * FROM transcript_lines WHERE eventId = :eventId ORDER BY startAt, id")
     abstract fun eventLines(eventId: Long): Flow<List<TranscriptLineEntity>>
+
+    @Query("""SELECT l.*, s.completedAsrSource FROM transcript_lines l
+        JOIN segments s ON s.id = l.segmentId WHERE l.eventId = :eventId ORDER BY l.startAt, l.id""")
+    abstract fun eventTranscript(eventId: Long): Flow<List<EventTranscriptRow>>
 
     @Transaction
     @Query(

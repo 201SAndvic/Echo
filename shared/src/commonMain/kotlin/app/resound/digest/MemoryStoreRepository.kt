@@ -106,8 +106,12 @@ class MemoryStoreRepository(
     override suspend fun sourceLines(lineId: Long): List<TranscriptLine> = kotlinx.coroutines.withContext(io) {
         dao.segmentLinesOf(lineId).map { TranscriptLine(it.id, it.startAt, it.endAt, it.text, it.speakerTag, it.speakerName, it.speakerScore, it.segmentId, readVoiceInput(it.voiceInputJson), it.textEditedAt != null, it.eventId) }
     }
-    override fun eventLines(eventId: Long): Flow<List<TranscriptLine>> = dao.eventLines(eventId).map { rows ->
-        rows.map { TranscriptLine(it.id, it.startAt, it.endAt, it.text, it.speakerTag, it.speakerName, it.speakerScore, it.segmentId, readVoiceInput(it.voiceInputJson), it.textEditedAt != null, it.eventId) }
+    override fun eventLines(eventId: Long): Flow<List<TranscriptLine>> = dao.eventTranscript(eventId).map { rows ->
+        rows.map { (line, source) ->
+            TranscriptLine(line.id, line.startAt, line.endAt, line.text, line.speakerTag, line.speakerName,
+                line.speakerScore, line.segmentId, readVoiceInput(line.voiceInputJson), line.textEditedAt != null,
+                line.eventId, app.resound.transcribe.TranscribeSource.displayOrder.firstOrNull { it.name == source })
+        }
     }.flowOn(io)
 
     override fun pendingItems(): Flow<List<MemoryItem>> = listed(dao.pendingItems())

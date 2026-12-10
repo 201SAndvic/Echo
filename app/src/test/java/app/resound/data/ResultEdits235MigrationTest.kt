@@ -2,6 +2,7 @@ package app.resound.data
 
 import android.app.Application
 import android.content.Context
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -69,6 +70,26 @@ class ResultEdits235MigrationTest {
                     null, null, null, true, createdAt = 21, model = "fixture",
                     starred = true, starredAt = 22, transcriptEditedAt = 23), db.memory().event(1))
                 assertEquals(PendingDigest("batch", "3", "{}", "2026-01-01", 1, 2, null), db.memory().pendingDigest("batch"))
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun version50PreservesOldTranscriptsAndCanJoinNewSourceToEventLines() = runBlocking {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val name = "transcription-source.db"
+        context.deleteDatabase(name)
+        try {
+            createOld(context, name, 50) { old ->
+                old.execSQL("INSERT INTO segments(id,startAt,endAt,sourceId,path,sizeBytes,status) VALUES(1,1,2,'mic','test',0,'Done')")
+                old.execSQL("INSERT INTO transcript_lines(id,segmentId,startAt,endAt,text,eventId) VALUES(1,1,1,2,'旧逐字稿',7)")
+            }
+            CaptureDatabase.open(context, name).use { db ->
+                val original = db.transcribe().segment(1)
+                assertNull(original.completedAsrSource)
+                db.transcribe().update(original.copy(completedAsrSource = "Custom"))
+                val result = db.memory().eventTranscript(7).first().single()
+                assertEquals("旧逐字稿", result.line.text)
+                assertEquals("Custom", result.completedAsrSource)
             }
         } finally { context.deleteDatabase(name) }
     }
