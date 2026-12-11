@@ -250,7 +250,7 @@ class ResoundApp : Application() {
         transcribeRunner = TranscribeRunner(speechDao, asrProvider,
             settings::credential, transcripts::updateState,
             sourceReady = settings::ready, sourceKey = settings::credential, sourceNetwork = sourceNetwork, recordSpeed = asrChooser::record,
-            localFallbackReady = { settings.ready(TranscribeSource.Local) },
+            localFallbackReady = { !settings.customOnly.value && settings.ready(TranscribeSource.Local) },
             onLocalFallback = { source, reason -> app.resound.transcribe.LocalFallbackNotice.record(source, reason) },
             recordTiming = { PipelineTimes.recordSegment(this, it) },
             defaultSource = { settings.queueSource }, separateSpeakers = asrSpeed::effectiveSeparateSpeakers, topicTraining = database.topics()::trainingAt,

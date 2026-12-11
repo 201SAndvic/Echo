@@ -177,6 +177,12 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     val endpointMode get() = customSettings.endpointMode
     val customEndpointMode get() = customSettings.endpointMode.value
     val customPrompt get() = customSettings.customPrompt
+    private val _customOnly = MutableStateFlow(prefs.getBoolean("customOnly", false))
+    val customOnly = _customOnly.asStateFlow()
+    fun setCustomOnly(enabled: Boolean) {
+        prefs.edit().putBoolean("customOnly", enabled).apply()
+        _customOnly.value = enabled
+    }
     fun setLanguage(value: LocalAsrLanguage) = preferences.setLanguage(value)
     fun npuCheck(key: String) = preferences.npuCheck(key)
     fun recordNpuCheck(key: String, ok: Boolean) {

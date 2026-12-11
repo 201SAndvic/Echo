@@ -1217,6 +1217,7 @@ private fun CustomTranscribeForm(advanced: app.resound.transcribe.AndroidTranscr
     val capability by advanced.customCapability.collectAsStateWithLifecycle()
     val speaker by advanced.customSpeakerFormat.collectAsStateWithLifecycle()
     val qwen = api == app.resound.transcribe.CustomAsrApi.Qwen
+    val customOnly by advanced.customOnly.collectAsStateWithLifecycle()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("接口格式", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
         app.resound.ui.skills.Segments(listOf("OpenAI 兼容", "阿里百炼"), if (qwen) 1 else 0) {
@@ -1235,6 +1236,14 @@ private fun CustomTranscribeForm(advanced: app.resound.transcribe.AndroidTranscr
         Text(if (diarized) "要 diarized_json 格式，需模型支持（如 OpenAI 的 gpt-4o-transcribe-diarize），不支持时会提示改回自动。热词另放在 definition 字段，服务不认会自动不带。"
             else "按服务默认格式返回；多数模型只出文字，带逐句时间。", style = RsType.caption, color = c.textTertiary)
     } }
+    Spacer(Modifier.height(14.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("仅使用自定义转写", style = RsType.body, color = c.text)
+            Text("服务出错时保留失败记录，支持重试的错误仍由自定义服务重试。", style = RsType.caption, color = c.textSecondary)
+        }
+        Toggle(customOnly, advanced::setCustomOnly)
+    }
     Spacer(Modifier.height(14.dp))
     // 换接口时整张表单按那一套的已存值重新载入，输入框里没保存的内容不带过去
     key(api) {

@@ -86,6 +86,25 @@ class LocalFallbackTest {
         assertEquals("Done", dao.segment(id).status)
     }
 
+    @Test fun customOnlyPersistsAndKeepsRetriesOnCustomProvider() = runBlocking {
+        val id = insert(attempts = 1)
+        val settings = AndroidTranscribeSettings(context)
+        assertFalse(settings.customOnly.value)
+        settings.setCustomOnly(true)
+        val restored = AndroidTranscribeSettings(context)
+        assertTrue(restored.customOnly.value)
+
+        cloud = { throw AsrException(AsrError.Timeout) }
+        val runner = runner(localReady = !restored.customOnly.value)
+        runner.run()
+        assertEquals("Failed", dao.segment(id).status)
+        clock = requireNotNull(dao.segment(id).nextRetryAt)
+        runner.run()
+        assertEquals(listOf(TranscribeSource.Custom, TranscribeSource.Custom), calls)
+        assertTrue(notices.isEmpty())
+        assertTrue(dao.linesForRedo(id).isEmpty())
+    }
+
     @Test fun withoutLocalModelKeepsCloudFailure() = runBlocking {
         val id = insert()
         cloud = { throw AsrException(AsrError.Protocol, detail = "千问接口返回错误（CLIENT_ERROR）") }

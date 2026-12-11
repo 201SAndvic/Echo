@@ -78,7 +78,7 @@ class TranscribeRunner(
             val queued = dao.candidates(now())
             val candidates = if (deferLocal == null) queued else queued.filterNot {
                 val waiting = sourceOf(it)?.canRunOffline == true ||
-                    (it.status == "Pending" && it.error == WAITING_FOR_LOCAL_FALLBACK)
+                    (it.status == "Pending" && it.error == WAITING_FOR_LOCAL_FALLBACK && localFallbackReady())
                 if (waiting) deferLocal.needsBatch = true
                 waiting
             }
