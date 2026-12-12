@@ -63,7 +63,7 @@ class LocalOriginalAudio(
         if (!keep) scope.launch { cleanup() }
     }
     private fun pending(s: SegmentEntity) = when (s.status) {
-        "Failed" -> s.nextRetryAt != null && s.attempts < 5
+        "Failed" -> s.nextRetryAt != null
         "Done" -> s.completedAt == null || s.voiceprintProcessedAt == null
         "Empty", "SkippedPlayback", "SkippedEnv", "Abandoned", "Quiet" -> s.completedAt == null
         else -> true

@@ -67,6 +67,7 @@ fun VoiceprintCard(repo: VoiceprintRepository) {
         Text("在原话里长按一句，选“这是谁”，就能指定人物并学习声音。身边常说话的人标得越多，越容易认出哪句是你说的。", style = RsType.caption, color = c.textTertiary,
             modifier = Modifier.padding(horizontal = 4.dp))
         Spacer(Modifier.height(10.dp))
+        SpeakerGestureCard(people)
         SpeakerSegmentationSettings()
         SampleAudioCard(repo)
         if (state.ready) RecomputeCard()

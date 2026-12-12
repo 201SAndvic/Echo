@@ -54,8 +54,8 @@ class LocalFallbackTest {
             sizeBytes = 0, separateSpeakers = false, redoPending = redo, attempts = attempts))
         return dao.observeSegments().first().single().id
     }
-    private fun runner(localReady: Boolean = true) = TranscribeRunner(dao, provider, { "custom-key" }, { _, _ -> },
-        now = { clock }, defaultSource = { TranscribeSource.Custom }, localFallbackReady = { localReady },
+    private fun runner(localReady: Boolean = true, policy: CustomRetry = CustomRetry()) = TranscribeRunner(dao, provider, { "custom-key" }, { _, _ -> },
+        now = { clock }, defaultSource = { TranscribeSource.Custom }, customRetry = { policy }, localFallbackReady = { localReady },
         onLocalFallback = { source, reason -> notices += source to reason })
 
     @Test fun qwenErrorIsTranscribedLocally() = runBlocking {
@@ -105,10 +105,48 @@ class LocalFallbackTest {
         assertTrue(dao.linesForRedo(id).isEmpty())
     }
 
-    @Test fun withoutLocalModelKeepsCloudFailure() = runBlocking {
+    @Test fun oldProtocolFailureMovesIntoQueueAndCanBeDisabled() = runBlocking {
+        val id = insert(attempts = 1)
+        dao.update(dao.segment(id).copy(status = "Failed", error = AsrError.Protocol.human))
+        dao.rescheduleCustomFailures("Custom", 5, clock + 300_000)
+        assertEquals(clock + 300_000, dao.earliestRetry())
+        dao.rescheduleCustomFailures("Custom", 1, clock + 300_000)
+        assertNull(dao.earliestRetry())
+    }
+
+    @Test fun protocolFailureWaitsForConfiguredDeadlineThenStopsAtLimit() = runBlocking {
+        val id = insert()
+        cloud = { throw AsrException(AsrError.Protocol) }
+        val run = runner(false, CustomRetry(7, 1))
+        assertTrue(run.run())
+        assertEquals(clock + 420_000L, dao.segment(id).nextRetryAt)
+        clock += 419_999L
+        run.run()
+        assertEquals(1, calls.size)
+        clock++
+        assertFalse(run.run())
+        assertEquals(2, calls.size)
+        assertNull(dao.earliestRetry())
+    }
+
+    @Test fun unlimitedRetriesSurviveFiveAttemptsAndExpiryThenSucceed() = runBlocking {
+        val id = insert()
+        cloud = { throw AsrException(AsrError.Protocol) }
+        val run = runner(false, CustomRetry(1440, -1))
+        repeat(7) {
+            assertTrue(run.run())
+            clock = requireNotNull(dao.earliestRetry())
+        }
+        cloud = { AsrResult(listOf(AsrSentence(0, 1500, "已恢复", null)), 3000, null) }
+        assertFalse(run.run())
+        assertEquals("Done", dao.segment(id).status)
+        assertNull(dao.earliestRetry())
+    }
+
+    @Test fun disablingAutomaticRetriesKeepsCloudFailure() = runBlocking {
         val id = insert()
         cloud = { throw AsrException(AsrError.Protocol, detail = "千问接口返回错误（CLIENT_ERROR）") }
-        val runner = runner(localReady = false)
+        val runner = runner(localReady = false, policy = CustomRetry(5, 0))
         assertFalse(runner.run())
         assertFalse(runner.run(retryLocalFailures = true))
         assertEquals(listOf(TranscribeSource.Custom), calls)

@@ -31,6 +31,17 @@ class TranscribeScheduler(private val context: Context, private val settings: Tr
     /** 唯一周期兜底仅提供执行机会，网络与各模式到期条件由流水线入口采样。 */
     fun schedule() = scheduleDigest()
 
+    // 同一截止时间只排一个任务。旧任务醒来时会复查数据库，不取消正在上传的录音。
+    internal fun scheduleRetry(at: Long) {
+        val request = OneTimeWorkRequestBuilder<TranscribeWork>()
+            .setInputData(workDataOf(TranscribeWork.MODE to TranscribeWork.MODE_RETRY))
+            .setConstraints(constraints())
+            .setInitialDelay((at - System.currentTimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
+            .addTag(TAG).build()
+        manager.enqueueUniqueWork("transcription-retry-$at", ExistingWorkPolicy.KEEP, request)
+    }
+
     private fun scheduleFallback() {
         for (legacy in listOf(PERIODIC, DIGEST_PERIODIC, TIMED_GUARD)) manager.cancelUniqueWork(legacy)
         manager.enqueueUniquePeriodicWork(PIPELINE_PERIODIC, ExistingPeriodicWorkPolicy.KEEP,

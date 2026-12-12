@@ -41,6 +41,7 @@ class TranscribeRunner(
     private val customFallbackCredential: () -> String? = { null },
     /** 本机模型是否可用；可用时云端服务出错改用本机转写。 */
     private val localFallbackReady: () -> Boolean = { false },
+    private val customRetry: () -> CustomRetry = { CustomRetry() },
     private val onLocalFallback: (TranscribeSource, String) -> Unit = { _, _ -> },
 ) {
     internal var localResume: app.resound.transcribe.local.LocalResumeQueue? = null
@@ -54,7 +55,7 @@ class TranscribeRunner(
             val timestamp = now()
             val queueSource = defaultSource()
             localResume?.prepare(dao,queueSource)
-            dao.recoverInterrupted(timestamp, queueSource?.name)
+            dao.recoverInterrupted(timestamp, queueSource?.name, customRetry().attemptLimit)
             cleanupImportedAudio(dao, timestamp)
         } finally { gate.unlock() }
     }
@@ -68,7 +69,7 @@ class TranscribeRunner(
             val configuration = runCatching { identity() }.getOrDefault("")
             val queueSource = defaultSource()
             localResume?.prepare(dao,queueSource)
-            dao.recoverInterrupted(now(), queueSource?.name)
+            dao.recoverInterrupted(now(), queueSource?.name, customRetry().attemptLimit)
             if (retryLocalFailures) dao.retryLocalFailures(now(), queueSource?.name)
             cleanupImportedAudio(dao, now())
             val started = now()
@@ -223,11 +224,16 @@ class TranscribeRunner(
                     // 发音前的断网不耗费次数；已提交的请求即使断网也可能计费。
                     val canRefundAttempt = !uploadReserved || selected == null || selected == TranscribeSource.Local
                     val hasLocalProgress = usedLocal && localResume?.failed(candidate.id, e) == true
-                    val attempts = if (canRefundAttempt && (hasLocalProgress || error == AsrError.Network)) candidate.attempts else running.attempts
+                    val attempts = if (canRefundAttempt && (hasLocalProgress || (error == AsrError.Network && selected != TranscribeSource.Custom))) candidate.attempts else running.attempts
                     val resume = hasLocalProgress && (canRefundAttempt || attempts < 5)
                     val failedAt = now()
                     val abandoned = error == AsrError.Audio || (e as? AsrException)?.detail == "录音文件已不存在"
-                    val quiet = !abandoned && candidate.firstFailedAt?.let { failedAt - it > 259_200_000L } == true
+                    val retryAt = when {
+                        resume || abandoned -> null
+                        selected == TranscribeSource.Custom -> customRetry().next(error, attempts, failedAt)
+                        else -> TranscribePolicy.retryAt(error, attempts.coerceAtLeast(1), failedAt)
+                    }
+                    val quiet = !abandoned && (retryAt == null || selected != TranscribeSource.Custom) && candidate.firstFailedAt?.let { failedAt - it > 259_200_000L } == true
                     outcome = if (abandoned) "Abandoned" else if (quiet) "Quiet" else if (resume) "Pending" else "Failed"
                     val reason = when {
                         abandoned -> if (!File(candidate.path).isFile) "录音文件已不存在" else "录音损坏，无法转写"
@@ -237,7 +243,7 @@ class TranscribeRunner(
                     withContext(NonCancellable) {
                         dao.findSegment(candidate.id)?.let { current -> dao.update(current.copy(status = outcome, completedAt = if (abandoned || quiet) failedAt else null, error = reason,
                             firstFailedAt = if (resume) candidate.firstFailedAt else current.firstFailedAt ?: failedAt,
-                            attempts = attempts, nextRetryAt = if (resume || abandoned || quiet) null else TranscribePolicy.retryAt(error, attempts.coerceAtLeast(1), failedAt), logId = logId)) }
+                            attempts = attempts, nextRetryAt = if (quiet) null else retryAt, logId = logId)) }
                         updateState(started, (e as? AsrException)?.detail ?: error.human)
                     }
                     if (e is CancellationException) throw e

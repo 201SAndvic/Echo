@@ -32,6 +32,7 @@ internal class RedoEngine(
     private val regenerate: suspend (List<SkillCardRow>, List<Pair<MemoryEventEntity, List<Long>>>, List<TranscriptLineEntity>) -> List<SkillCardRow> = { _, _, _ -> emptyList() },
     private val now: () -> Long = System::currentTimeMillis,
     /** 停多久算说完（与自动整理同一设置）；选中的相邻事件间隔不超过它就并成一段一起重新整理 */
+    private val customRetry: () -> CustomRetry = { CustomRetry() },
     private val pauseMillis: () -> Long = { DigestRunner.GAP_MS },
 ) {
     private val dao = db.redoData()
@@ -198,11 +199,12 @@ internal class RedoEngine(
                 catch (e: AsrException) {
                     db.writeTransaction {
                         check(snapshots.unchanged(payload.getJSONObject("after"))) { "记录已被修改，请重新重做" }
-                        val attempts = segment.attempts + 1
+                        val attempts = 1
                         db.transcribe().findSegment(segment.id)?.let { db.transcribe().update(it.copy(status = if (e.type == AsrError.Audio) "Abandoned" else "Failed",
                             attempts = attempts, error = e.type.human, firstFailedAt = it.firstFailedAt ?: now(),
                             redoPending = true, asrSource = source.name, logId = official?.requestId ?: it.logId,
-                            nextRetryAt = TranscribePolicy.retryAt(e.type, attempts, now()))) }
+                            nextRetryAt = if (source == TranscribeSource.Custom) customRetry().next(e.type, attempts, now())
+                                else TranscribePolicy.retryAt(e.type, attempts, now()))) }
                         saveAfter()
                     }
                     throw e

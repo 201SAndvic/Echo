@@ -59,7 +59,7 @@ class TranscriptStoreRepository(
             combine(dao.observeFailedSegments().distinctUntilChanged(), calendar) { rows, _ -> rows }
                 .collectLatest { rows ->
                     if (rows.isEmpty()) return@collectLatest
-                    val deadline = BackgroundRefreshPolicy.failureDeadline(rows.map { it.firstFailedAt })
+                    val deadline = BackgroundRefreshPolicy.failureDeadline(rows.filter { it.nextRetryAt == null }.map { it.firstFailedAt })
                     flowOf(deadline).refreshAtDeadline(now::now) { dao.refreshFailures(now.now()) }
                 }
         }
@@ -117,6 +117,8 @@ class TranscriptStoreRepository(
                         lines = transcript,
                         error = segment.error,
                         audioAvailable = audioAvailable,
+                        attempts = segment.attempts,
+                        nextRetryAt = segment.nextRetryAt,
                         asrSource = TranscribeSource.displayOrder.firstOrNull { it.name == segment.completedAsrSource },
                         playbackDigestReview = when (segment.playbackDigest) {
                             TRANSCRIBE_ONLY -> PlaybackDigestReview.AwaitingApproval

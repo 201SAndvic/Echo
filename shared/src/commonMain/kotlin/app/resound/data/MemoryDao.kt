@@ -157,7 +157,7 @@ abstract class MemoryDao {
     /** 某时间范围内还没转写完的录音段数（会补进来的，整理要等它们） */
     @Query(
         """SELECT COUNT(*) FROM segments WHERE startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND endAt > :start AND startAt < :end
-           AND (status IN ('Pending', 'Running') OR (status = 'Failed' AND attempts < 5))""",
+           AND (status IN ('Pending', 'Running') OR (status = 'Failed' AND nextRetryAt IS NOT NULL))""",
     )
     abstract suspend fun unfinishedSegments(start: Long, end: Long): Int
 

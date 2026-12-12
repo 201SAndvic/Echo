@@ -30,7 +30,7 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
     situation: SituationLookup? = null,
     files: SkillFiles = SkillFiles(context),
 ): RedoEngine {
-    return RedoEngine(db, chooser, recognize = { segment, source ->
+    return RedoEngine(db, chooser, customRetry = { settings.customRetry.value }, recognize = { segment, source ->
         val timing = SegmentTimings(segment.id, source, segment.endAt - segment.startAt)
         withContext(timing) {
         if (!network(source)) throw AsrException(AsrError.Network)

@@ -13,6 +13,7 @@ import androidx.work.*
 import app.resound.ResoundApp
 import app.resound.diagnostics.FailureNotes
 import app.resound.scheduling.PipelineModes
+import app.resound.scheduling.PipelineOffer
 import app.resound.scheduling.PipelineRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -41,10 +42,15 @@ class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWork
         val request = request(inputData, tags)
         val mode = request.mode
         val periodic = request.periodic
+        if (mode == MODE_RETRY) {
+            val due = app.database.transcribe().earliestRetry() ?: return Result.success()
+            if (due > System.currentTimeMillis()) return Result.retry()
+        }
         val source = when {
             periodic -> "系统周期"
             mode == MODE_TIMED -> "系统补漏"
             mode == MODE_REALTIME -> "实时转写"
+            mode == MODE_RETRY -> "转写重试"
             request.manual -> "手动"
             else -> "后台补处理"
         }
@@ -80,6 +86,10 @@ class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
         }
+        if (mode == MODE_RETRY && result is PipelineOffer.Completed) {
+            val next = app.database.transcribe().earliestRetry()
+            return if (next != null && next <= System.currentTimeMillis()) Result.retry() else Result.success()
+        }
         return if (result.retry || !batchEnqueued) Result.retry() else Result.success()
     }
 
@@ -98,6 +108,7 @@ class TranscribeWork(context: Context, params: WorkerParameters) : CoroutineWork
         internal fun isPeriodic(mode: String, guard: Boolean) = PipelineModes.periodic(mode, guard)
         const val MODE = "mode"
         const val MODE_REALTIME = PipelineModes.REALTIME
+        internal const val MODE_RETRY = "retry-transcription"
         internal const val BATCHED = "earlyBatched"
         const val MODE_TRANSCRIBE = PipelineModes.TRANSCRIBE
         const val MODE_DIGEST = PipelineModes.DIGEST

@@ -160,7 +160,9 @@ class Redo071Test {
                 return AsrResult(listOf(AsrSentence(0, 2000, "重试后的原话", null)), 2000, null)
             }
         }
-        TranscribeRunner(db.transcribe(), provider, { "default" }, { _, _ -> }, now = { 100000 },
+        val retryAt = requireNotNull(db.transcribe().segment(1).nextRetryAt)
+        assertEquals(300_100L, retryAt)
+        TranscribeRunner(db.transcribe(), provider, { "default" }, { _, _ -> }, now = { retryAt },
             beforeTranscribe = { error("重做重试不能再跑环境音") }, sourceKey = { it.name }).run()
         assertFalse(db.transcribe().segment(1).redoPending)
         assertEquals(eventsBeforeRetry, db.redoData().events(0, 10000))

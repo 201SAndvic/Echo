@@ -179,6 +179,15 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     val customPrompt get() = customSettings.customPrompt
     private val _customOnly = MutableStateFlow(prefs.getBoolean("customOnly", false))
     val customOnly = _customOnly.asStateFlow()
+    private val _customRetry = MutableStateFlow(CustomRetry(
+        prefs.getInt("retryMinutes", 5).coerceIn(1, 1440),
+        prefs.getInt("maxRetries", 4).coerceIn(-1, 999)))
+    val customRetry = _customRetry.asStateFlow()
+    fun setCustomRetry(value: CustomRetry) {
+        prefs.edit().putInt("retryMinutes", value.minutes).putInt("maxRetries", value.maxRetries).apply()
+        _customRetry.value = value
+    }
+
     fun setCustomOnly(enabled: Boolean) {
         prefs.edit().putBoolean("customOnly", enabled).apply()
         _customOnly.value = enabled

@@ -489,6 +489,8 @@ private fun SettingsCard(settings: TranscribeSettings) {
         if (advanced != null && source == TranscribeSource.Custom) app.resound.ui.settings.TranscribeHeaders(source)
     }
 
+    if (advanced != null && source == TranscribeSource.Custom) CustomRetryCard(advanced)
+
     // ② 什么时候转
     RsCard(padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
         CardTitle("什么时候转")
@@ -786,7 +788,10 @@ private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Bo
                 TranscriptStatus.Running -> Placeholder()
                 TranscriptStatus.Pending -> Note(if (realtime) "马上转写" else "等下一轮转写")
                 TranscriptStatus.Empty -> Note("只有声音，没识别出说话内容")
-                TranscriptStatus.Failed -> Note(seg.error ?: "没转成功，可以在上面点重试", c.critical)
+                TranscriptStatus.Failed -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Note(seg.error ?: "没转成功，可以在上面点重试", c.critical)
+                    RetryStatus(seg)
+                }
                 TranscriptStatus.SkippedPlayback -> SkippedPlaybackActions(seg, onPlaybackAction)
                 // 修不好的：灰色说明 + 删除；不再挂红字提醒
                 TranscriptStatus.Abandoned -> FailedActions(seg.error ?: "录音损坏，无法转写", retry = null, onDelete = onDelete)
@@ -885,6 +890,7 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
     val c = Rs.colors
     val voiceprint = LocalVoiceprint.current
     val context = LocalContext.current
+    val gestures = app.resound.ui.voiceprint.rememberSpeakerGestures()
     val groups = remember(lines) {
         lines.fold(mutableListOf<MutableList<TranscriptLine>>()) { acc, line ->
             val last = acc.lastOrNull()
@@ -949,7 +955,9 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
         groups.forEach { group ->
             val first = group.first()
             val labeled = multi || first.speakerTag != null || first.speakerName != null || first.maybeMe()
+            val swipeRepo = voiceprint.takeIf { editing == null && first.voiceInput == null && first.segmentId > 0 }
             Box {
+                app.resound.ui.voiceprint.SpeakerSwipeRow(first.id, swipeRepo, gestures) {
                 // 长按一段话：纠正“这是我 / 不是我”，声纹会记住
                 Row(
                     Modifier.fillMaxWidth().combinedClickable(
@@ -1012,6 +1020,7 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
                             }
                         }
                     }
+                }
                 }
                 run {
                     val selected = group.find { it.id == menuFor } ?: first

@@ -98,6 +98,8 @@ data class SegmentTranscript(
     /** 外放片段转写后，是否仍需用户确认才能参加整理。 */
     val playbackDigestReview: PlaybackDigestReview = PlaybackDigestReview.NotRequired,
     val asrSource: TranscribeSource? = null,
+    val attempts: Int = 0,
+    val nextRetryAt: Long? = null,
 )
 
 data class TranscribeQueueState(

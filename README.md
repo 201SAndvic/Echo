@@ -39,6 +39,6 @@ Echo 是一款安卓录音与记忆应用。手机可以持续收音、检测人
 .\gradlew.bat :app:assembleRelease
 ```
 
-本版发行标题为 **Echo 2026.12.11**，APK 位于 `app/build/outputs/apk/release/Echo-2026.12.11.apk`，标签为 `v2026.12.11`。版本使用北京时间交付日期，同日第二次正式交付起加 `-r2`、`-r3`，Android 版本码独立递增。Windows 上如果目录联接指向含中文的路径，给 Gradle 加 `-Pandroid.overridePathCheck=true`。
+本版发行标题为 **Echo 2026.12.12**，APK 位于 `app/build/outputs/apk/release/Echo-2026.12.12.apk`，标签为 `v2026.12.12`。版本使用北京时间交付日期，同日第二次正式交付起加 `-r2`、`-r3`，Android 版本码独立递增。Windows 上如果目录联接指向含中文的路径，给 Gradle 加 `-Pandroid.overridePathCheck=true`。
 
 [Rust 架构评估](docs/Rust架构评估.md) · [许可证](LICENSE.md) · [版权及第三方声明](NOTICE.md)

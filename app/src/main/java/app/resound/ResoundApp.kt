@@ -250,6 +250,7 @@ class ResoundApp : Application() {
         transcribeRunner = TranscribeRunner(speechDao, asrProvider,
             settings::credential, transcripts::updateState,
             sourceReady = settings::ready, sourceKey = settings::credential, sourceNetwork = sourceNetwork, recordSpeed = asrChooser::record,
+            customRetry = { settings.customRetry.value },
             localFallbackReady = { !settings.customOnly.value && settings.ready(TranscribeSource.Local) },
             onLocalFallback = { source, reason -> app.resound.transcribe.LocalFallbackNotice.record(source, reason) },
             recordTiming = { PipelineTimes.recordSegment(this, it) },
@@ -269,6 +270,24 @@ class ResoundApp : Application() {
             } finally { file.delete() }
         }
         settings.onChanged = { scheduler.settingsChanged(scope) }
+        scope.launch {
+            speechDao.observeNextRetry().distinctUntilChanged().collect { at ->
+                if (at != null) scheduler.scheduleRetry(at)
+            }
+        }
+        scope.launch {
+            val prefs = getSharedPreferences("transcribe", MODE_PRIVATE)
+            settings.customRetry.collect { policy ->
+                val key = "${policy.minutes}:${policy.maxRetries}"
+                if (prefs.getString("appliedRetryPolicy", null) != key) {
+                    transcribeRunner.withIdleAudio {
+                        speechDao.rescheduleCustomFailures(settings.queueSource.name, policy.attemptLimit,
+                            policy.deadline(System.currentTimeMillis()))
+                        prefs.edit().putString("appliedRetryPolicy", key).apply()
+                    }
+                }
+            }
+        }
         scope.launch {
             queuedOfficialAsr.drop(1).collect { scheduler.settingsChanged(scope) }
         }

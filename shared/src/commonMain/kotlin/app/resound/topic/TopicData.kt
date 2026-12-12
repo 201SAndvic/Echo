@@ -113,7 +113,7 @@ interface TopicDao {
     @Query("DELETE FROM skill_cards WHERE id = :id") suspend fun deleteCard(id: Long)
     @Query("""SELECT MAX(endAt) FROM segments WHERE sourceId != 'voice-input' AND status NOT IN ('SkippedPlayback', 'SkippedEnv', 'Empty')
         AND startAt >= :start AND startAt < :end""") suspend fun lastRecording(start: Long, end: Long): Long?
-    @Query("UPDATE segments SET nextRetryAt = 0 WHERE id IN (:ids) AND status = 'Failed' AND attempts < 5")
+    @Query("UPDATE segments SET nextRetryAt = 0 WHERE id IN (:ids) AND status = 'Failed' AND nextRetryAt IS NOT NULL")
     suspend fun prioritize(ids: List<Long>)
     @Query("""SELECT COUNT(*) FROM segments s WHERE s.status = 'Pending' AND EXISTS
         (SELECT 1 FROM topic_spans ts CROSS JOIN topics t ON t.id = ts.topicId
