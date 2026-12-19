@@ -85,9 +85,9 @@ class TranscriptStoreRepository(
         val zone = TimeZone.of(zoneProvider.zoneId())
         val start = date.atStartOfDayIn(zone).toEpochMilliseconds()
         val end = date.plus(1, DateTimeUnit.DAY).atStartOfDayIn(zone).toEpochMilliseconds()
-        return combine(dao.day(start, end), clock) { rows, _ ->
+        return combine(dao.dayTranscripts(start, end), clock) { rows, _ ->
             buildList {
-                for ((segment, lines) in rows) {
+                for ((segment, lines, importName, originId) in rows) {
                     if (segment.status == "SkippedEnv") continue
                     val status = TranscriptStatus.valueOf(segment.status)
                     val transcript = lines.sortedWith(compareBy({ it.startAt }, { it.id })).map { line ->
@@ -124,6 +124,8 @@ class TranscriptStoreRepository(
                             TRANSCRIBE_ONLY -> PlaybackDigestReview.AwaitingApproval
                             else -> PlaybackDigestReview.NotRequired
                         },
+                        importRecordId = originId, importName = importName,
+                        phonePlayback = segment.playbackMillis >= (segment.endAt - segment.startAt + 1) / 2,
                     ))
                 }
             }

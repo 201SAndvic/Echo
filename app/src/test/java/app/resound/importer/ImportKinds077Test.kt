@@ -8,8 +8,15 @@ import androidx.room.Room
 import app.resound.backup.BackupArchive
 import app.resound.backup.DayVolumeRows
 import app.resound.data.*
+import app.resound.digest.LlmError
+import app.resound.digest.LlmException
 import app.resound.digest.LlmReply
 import app.resound.privacy.RoomPrivacyActions
+import app.resound.push.snapshot
+import app.resound.ask.AskTools
+import app.resound.ask.AskSource
+import app.resound.ask.core.AskRange
+import app.resound.ask.sources.SourceDatabase
 import app.resound.skills.*
 import app.resound.transcribe.*
 import kotlinx.coroutines.*
@@ -36,7 +43,7 @@ class ImportKinds077Test {
     private lateinit var scope: CoroutineScope
     @Before fun setup() {
         db = Room.inMemoryDatabaseBuilder(context, CaptureDatabase::class.java).setDriver(androidx.sqlite.driver.AndroidSQLiteDriver()).allowMainThreadQueries()
-            .addCallback(ImportRecordSchema.callback).build()
+            .addCallback(ImportRecordSchema.callback).addCallback(app.resound.search.SearchIndex.callback).build()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         context.getSharedPreferences("imports", 0).edit().clear().commit()
     }
@@ -46,12 +53,18 @@ class ImportKinds077Test {
         return SkillJson.parse(File("src/main/assets/skills/$id/skill.json").readText(), SkillOrigin.Builtin).skill to
             File("src/main/assets/skills/$id/prompt.md").readText()
     }
-    private fun reply(action: String = "提交报告", line: String = "L1") = LlmReply(JSONObject()
-        .put("cards", JSONArray().put(JSONObject().put("title", "测试纪要").put("entity", "file").put("at", "09:00")
-            .put("summary", "测试摘要").put("values", JSONObject().put("topic", "测试主题").put("conclusion", "已确定")
-                .put("actions", JSONArray().put(action)).put("practice", JSONArray().put(action)).put("mine", JSONArray().put(action)))))
-        .put("todos", JSONArray().put(JSONObject().put("line", line).put("content", action))).toString(), 100, 50)
-    private fun summary(request: suspend (String, String) -> LlmReply = { _, _ -> reply() }) = ImportSummary(::template, request)
+    private fun reply(action: String = "提交报告") = LlmReply(
+        """{"sections":[{"title":"会议安排","notes":[{"head":"安排","text":"会议定在周五","lines":[1]}]}],
+            "decisions":[],"actions":[{"text":"$action","who":"我","due":"","lines":[1]}]}""", 0, 0)
+
+    private fun outline(user: String): LlmReply {
+        val sections = Regex("(?m)^S([0-9]+) ").findAll(user).map { it.groupValues[1] }.toList()
+        val assign = sections.joinToString(",") { """{"s":$it,"c":"安排"}""" }
+        return LlmReply("""{"chapters":["安排"],"assign":[$assign],"title":"会议安排","summary":"会议定在周五",
+            "highlights":["重点甲","重点乙","重点丙"],"todos":[]}""", 0, 0)
+    }
+    private fun summary(checkpoints: app.resound.topic.TopicCheckpointStore = app.resound.topic.MemoryTopicCheckpoints(),
+        request: suspend (String, String) -> LlmReply = { _, _ -> reply() }) = ImportSummary(::template, request, checkpoints = checkpoints)
     private suspend fun record(kind: ImportKind = ImportKind.Meeting, complete: Boolean = true): ImportRecordRow {
         val row = ImportRecordRow(pendingId = "file-${db.imports().ids().size}", fileName = "测试录音", kind = kind.name,
             startAt = 1000, endAt = 6000, byChannel = false, ingestComplete = complete)
@@ -84,6 +97,28 @@ class ImportKinds077Test {
         assertArrayEquals(samples.filterIndexed { i, _ -> i % 2 == 1 }.toShortArray(), chunks.flatMap { right.accept(it.toShortArray()).toList() }.toShortArray())
         assertTrue(StereoEvidence().apply { accept(samples, 2) }.distinct())
         assertFalse(StereoEvidence().apply { accept(ShortArray(64_000) { if (it % 2 == 0) 3000 else -1500 }, 2) }.distinct())
+    }
+
+    @Test fun callAlignmentComputesOutsideLockAndKeepsChangesMadeMeanwhile() = runBlocking {
+        val row = record(ImportKind.Call); segment(row, 1); segment(row, 2)
+        val lock = kotlinx.coroutines.sync.Mutex()
+        var reads = 0
+        val speakers = ImportSpeakers(db, { _ ->
+            assertFalse(lock.isLocked)
+            // 计算期间整理写回了归属，用户又手动改了第二句。
+            if (reads++ == 0) {
+                val lines = db.imports().lines(row.id)
+                db.imports().line(lines[0].copy(digestedAt = 7))
+                db.imports().line(lines[1].copy(speakerManual = true, speakerName = "小王"))
+            }
+            ShortArray(32_000) { 1000 }
+        }, { app.resound.voiceprint.SpeakerEmbedding { FloatArray(192).also { it[0] = 1f } } },
+            commit = { block -> lock.lock(); try { block() } finally { lock.unlock() } })
+        assertNull(speakers.prepare(row))
+        assertEquals(2, reads)
+        val (first, second) = db.imports().lines(row.id)
+        assertEquals(7L, first.digestedAt); assertTrue(first.speakerTag!!.startsWith("call:"))
+        assertEquals("小王", second.speakerName); assertEquals("0", second.speakerTag)
     }
 
     @Test fun trainingDisablesSpeakersAndCallPassesFixedTwoToAsr() = runBlocking {
@@ -123,18 +158,53 @@ class ImportKinds077Test {
         assertEquals(listOf("左声道", "右声道", "左声道"), ImportSpeakerGroups.channelNames(lines.map { it.copy(speakerName = null) }).map { it.speakerName })
     }
 
+    @Test fun importKeepsOneLedgerRunAcrossRestartAndNumbersPartsByTime() = runBlocking {
+        val length = app.resound.topic.core.TopicBlocks.MILLIS
+        val row = record().copy(endAt = 1000 + 2 * length)
+        val lines = (0..1).map { i -> TranscriptLineEntity(i + 1L, 1, 1000 + i * length, 2000 + i * length, "段落${i + 1}", "0", "我") }
+        val second = CompletableDeferred<Unit>()
+        val sent = mutableListOf<JSONObject>()
+        val store = app.resound.topic.MemoryTopicCheckpoints()
+        var broken = true
+        suspend fun attempt() = withTimeout(5000) {
+            summary(checkpoints = store) { system, user ->
+                val run = JSONObject(requireNotNull(currentCoroutineContext()[app.resound.official.LedgerRun]).wire().toString())
+                if ("排目录" in system) {
+                    sent += run
+                    if (broken) throw LlmException(LlmError.Auth)
+                    outline(user)
+                } else {
+                    // 让第 2 段先完成，编号仍按录音时间
+                    if ("段落2" in user) second.complete(Unit) else second.await()
+                    sent += run
+                    reply()
+                }
+            }.generate(row, lines)
+        }
+        assertTrue(runCatching { attempt() }.isFailure)
+        broken = false
+        attempt()
+        assertEquals(listOf(2, 1, 0), sent.take(3).map { it.optInt("part") })
+        assertEquals("summary", sent.last().getString("stage"))
+        assertEquals(setOf("import_meeting"), sent.map { it.getString("name") }.toSet())
+        assertEquals(1, sent.map { it.getString("id") }.distinct().size)
+    }
+
     @Test fun longRecordingSummarizesEveryChunkAndPreservesBoundaryActions() = runBlocking {
-        val row = record().copy(endAt = 3 * ImportChunks.MILLIS)
-        val lines = (0..2).map { i -> TranscriptLineEntity(i + 1L, 1, 1000 + i * ImportChunks.MILLIS,
-            2000 + i * ImportChunks.MILLIS, "第${i + 1}块结论与行动", "0", "我") }
+        val row = record().copy(endAt = 1000 + 3 * app.resound.topic.core.TopicBlocks.MILLIS)
+        val lines = (0..2).map { i -> TranscriptLineEntity(i + 1L, 1, 1000 + i * app.resound.topic.core.TopicBlocks.MILLIS,
+            2000 + i * app.resound.topic.core.TopicBlocks.MILLIS, "第${i + 1}块结论与行动", "0", "我") }
         val inputs = mutableListOf<String>()
-        val result = summary { _, user -> inputs += user; reply("行动${inputs.size}", "L${inputs.size.coerceAtMost(3)}") }.generate(row, lines)
+        val result = summary { system, user ->
+            inputs += user
+            if ("排目录" in system) outline(user) else reply("行动${inputs.size}")
+        }.generate(row, lines)!!
         assertEquals(4, inputs.size)
         lines.forEach { line -> assertTrue(inputs.any { it.contains(line.text) }) }
-        assertTrue(inputs[1].contains("上一块末句"))
-        val actions = SkillJson.values(JSONObject(result.card.valuesJson)).getValue("actions").items
-        assertTrue(actions.containsAll(listOf("行动1", "行动2", "行动3")))
-        assertEquals(row.endAt, result.card.endAt); assertEquals(4, result.todos.size)
+        assertTrue(inputs[1].contains("前情："))
+        val actions = SkillJson.values(JSONObject(result.card!!.valuesJson)).getValue("actions").items
+        assertEquals(listOf("行动1", "行动2", "行动3"), actions.map { it.substringBefore("（") })
+        assertEquals(row.endAt, result.card!!.endAt); assertEquals(3, result.items.size)
     }
 
     @Test fun typeChangeDeletesOldCardAndRequeuesOnlyWhenSpeakerModeNeedsAudio() = runBlocking {
@@ -188,7 +258,7 @@ class ImportKinds077Test {
         val groups = ImportKindPolicy.batch(inputs, true)
         assertEquals(listOf(listOf("a", "c", "b"), listOf("d")), groups.map { it.map { it.id } })
         assertEquals(3000L, groups.first()[1].start); assertEquals(4, ImportKindPolicy.batch(inputs, false).size)
-        fun importer() = AndroidAudioImporter(context, scope, inspect = { AudioMetadata(1000, null) }, describe = { SharedAudio("音频", null) }, enqueue = {})
+        fun importer() = AndroidAudioImporter(context, scope, inspect = { AudioMetadata(1000, null) }, describe = { SharedAudio("音频", null) }, enqueue = {}, clock = { 1500L })
         val source = importer()
         val pending = source.receive((1..2).map { i -> Uri.parse("content://audio/$i").also {
             shadowOf(context.contentResolver).registerInputStream(it, ByteArrayInputStream(byteArrayOf(1)))
@@ -197,6 +267,9 @@ class ImportKinds077Test {
         withTimeout(3000) { source.progress.first { it.queued == 2 } }
         val restored = importer(); val next = restored.next()!!
         assertEquals(ImportKind.Training, next.kind); assertEquals(2000L, next.recordEnd)
+        assertEquals(500L, next.recordStart)
+        assertTrue(next.pending.info.importTime)
+        assertTrue(next.record(4000L).startEstimated)
         assertTrue(restored.groupRemaining(next.recordKey!!, next.pending.id))
     }
 
@@ -265,14 +338,297 @@ class ImportKinds077Test {
             val row = record()
             val lines = (1L..4L).map { TranscriptLineEntity(it, 1, it * 1000, it * 1000 + 500, "合成原话$it", "0", "我") }
             var calls = 0
-            val result = summary { _, _ ->
+            val result = summary { system, user ->
                 calls++
                 if (calls == 1) throw app.resound.digest.LlmException(type)
-                reply("行动$calls", "L${calls.coerceAtMost(4)}")
-            }.generate(row, lines)
+                if ("排目录" in system) outline(user) else reply("行动$calls")
+            }.generate(row.copy(endAt = 700000), lines)!!
             assertEquals(4, calls)
-            assertTrue(result.todos.map { it.content }.containsAll(listOf("行动2", "行动3")))
+            assertTrue(result.items.map { it.content }.containsAll(listOf("行动2", "行动3")))
         }
     }
 
+
+    @Test fun rejectedSentenceAndMalformedOutlineKeepOtherNotesAndAllSpeech() = runBlocking {
+        val row = record().copy(endAt = 701000)
+        db.imports().update(row)
+        for (i in 1L..3L) {
+            segment(row, i)
+            db.imports().line(db.imports().lines(row.id).last().copy(text = "合成原话$i"))
+        }
+        var reject = true
+        val engine = ImportKindEngine(db, summary { system, user ->
+            if ("排目录" in system) LlmReply("{}", 0, 0)
+            else if (reject && "合成原话2" in user) throw app.resound.digest.LlmException(app.resound.digest.LlmError.Server, 422)
+            else reply(if ("合成原话1" in user) "第一项" else "末项")
+        })
+        engine.run()
+        val saved = db.imports().get(row.id)!!
+        assertEquals("Done", saved.status)
+        val event = db.imports().eventsOfImport(row.id).single()
+        assertEquals(3, db.memory().eventLines(event).first().size)
+        assertEquals(2, db.imports().todos(row.id).size)
+        val card = db.skills().activeCard(saved.cardId!!)!!
+        val chapters = SkillJson.values(JSONObject(card.valuesJson)).getValue("chapters")
+        assertTrue(chapters.items.any { "定在周五" in it })
+        val gap = chapters.items.single { "没整理" in it }
+        assertTrue(gap, gap.contains("00:00:01–00:00:02"))
+        assertTrue(db.memory().event(event)!!.summary.contains(gap))
+        reject = false
+        engine.regenerate(row.id)
+        engine.run()
+        assertFalse(db.memory().event(event)!!.summary.contains("没整理"))
+    }
+
+    @Test fun estimatedFileSkipsPhoneMarksAndUnavailableLines() = runBlocking {
+        val row = record()
+        segment(row, 1)
+        segment(row, 2, "Failed")
+        db.transcribe().insertLines(listOf(db.imports().lines(row.id).single().copy(id = 2, segmentId = 2)))
+        val input = db.imports().availableLines(row.id)
+        assertEquals(listOf(1L), input.map { it.id })
+        val marked = mutableListOf<Boolean>()
+        val generator = ImportSummary(::template, { _, user -> marked += "用户标的重点" in user; reply() },
+            marks = { _, _ -> listOf(app.resound.marks.MarkRow(1, 1200, 100, 300, null, "test", 1200)) })
+        generator.generate(row.copy(startEstimated = true), input)
+        generator.generate(row, input)
+        assertEquals(listOf(false, true), marked)
+    }
+
+    @Test fun pushAndAskKeepLegacyCardAndReadBoundChaptersOnTheEvent() = runBlocking {
+        val row = record().copy(endAt = 701000)
+        db.imports().update(row)
+        segment(row, 1)
+        ImportKindEngine(db, summary { system, user ->
+            if ("排目录" in system) outline(user)
+            else LlmReply("""{"sections":[{"title":"议程","notes":[{"text":"合成章节内容","lines":[1]}]}],
+                "decisions":[{"text":"合成决定","lines":[1]}],"actions":[]}""", 0, 0)
+        }).run()
+        val event = db.imports().observeEventIds(row.id).first().single()
+        val card = db.skills().activeCard(db.imports().get(row.id)!!.cardId!!)!!
+        val legacy = db.skills().save(card.copy(id = 0, entity = "import:99", title = "旧纪要"))
+        for (snapshot in listOf(db.push().snapshot(0, false),
+            db.push().snapshot(0, false, archived = java.time.LocalDate.ofEpochDay(card.date), end = 86400000L))) {
+            assertEquals(listOf(legacy), snapshot.cards.map { it.id })
+            val body = snapshot.events.single().summary
+            assertTrue(body.contains("合成决定") && body.contains("合成章节内容"))
+        }
+        val tools = AskTools(db, JSONObject(File("src/main/assets/prompts/ask-sql.json").readText()))
+        val refs = mutableListOf<AskSource>()
+        val found = tools.execute("search_events", JSONObject("""{"keywords":["合成章节内容"]}"""), refs).getJSONArray("results")
+        assertEquals(1, found.length())
+        assertEquals(event, refs.single().id)
+        assertTrue(found.getJSONObject(0).getString("notes").contains("合成决定"))
+        val reader = app.resound.ask.AskContextReader(db)
+        assertTrue(reader.refresh(refs.single())!!.contains("合成章节内容"))
+        assertTrue(reader.record(refs.single()).summary.contains("合成决定"))
+        val skills = SourceDatabase(db, kotlinx.datetime.TimeZone.UTC).skillCards()
+        val cards = skills.query(AskRange("1970-01-01","1970-01-01"), emptyList(), 10, app.resound.net.Obj())
+        assertEquals(listOf(legacy), cards.records.map { it.source.id })
+    }
+
+    @Test fun splitRetrySkipsTheParentAndSuccessfulHalf() = runBlocking {
+        val row = record()
+        segment(row, 1)
+        segment(row, 2)
+        val calls = mutableListOf<String>()
+        val engine = ImportKindEngine(db, summary { _, user ->
+            calls += user
+            when (calls.size) {
+                1 -> throw app.resound.digest.LlmException(app.resound.digest.LlmError.Truncated)
+                3 -> throw app.resound.digest.LlmException(app.resound.digest.LlmError.Quota)
+                else -> reply("行动${calls.size}")
+            }
+        })
+        engine.run()
+        assertEquals("Failed", db.imports().get(row.id)!!.status)
+        engine.regenerate(row.id)
+        engine.run()
+        assertEquals(4, calls.size)
+        assertEquals(calls[2], calls[3])
+        assertEquals(2, db.imports().todos(row.id).size)
+    }
+
+    @Test fun transcribeOnlyInvalidatesRevisionAndKeepsManualSpeakerWithoutStartingAnotherSummary() = runBlocking {
+        val row = record()
+        segment(row, 1)
+        val engine = ImportKindEngine(db, summary())
+        engine.run()
+        val original = db.imports().get(row.id)!!
+        val line = db.imports().lines(row.id).single()
+        db.imports().line(line.copy(speakerName = "甲", speakerManual = true))
+        db.transcribe().completeRedo(db.imports().segments(row.id).single(), listOf(line.copy(text = "更新后的原话")), 9000)
+        val after = db.imports().get(row.id)!!
+        assertTrue(after.revision > original.revision)
+        assertFalse(after.summaryRequested)
+        assertEquals(original.cardId, after.cardId)
+        assertEquals("甲", db.imports().lines(row.id).single().speakerName)
+    }
+
+    @Test fun hourRetriesOnlyTheMissingBlockThenPublishesOneEvent() = runBlocking {
+        val row = record().copy(endAt = 3_601_000)
+        db.imports().update(row)
+        val calls = mutableListOf<Int>()
+        var reject = true
+        val store = app.resound.topic.MemoryTopicCheckpoints()
+        fun worker() = ImportKindEngine(db, ImportSummary(::template, { system, user ->
+            if ("排目录" in system) {
+                assertFalse(reject)
+                assertEquals(6, Regex("(?m)^S[0-9]+ ").findAll(user).count())
+                outline(user)
+            } else {
+                val i = user.substringAfterLast("原话：").substringAfterLast("合成块").trim().toInt()
+                calls += i
+                if (i == 3 && reject) throw app.resound.digest.LlmException(app.resound.digest.LlmError.Quota)
+                reply("独立行动$i")
+            }
+        }, checkpoints = store))
+        for (i in 1L..6L) {
+            segment(row, i)
+            val at = 1000 + (i - 1) * 600000
+            db.imports().line(db.imports().lines(row.id).last { it.id == i }.copy(startAt = at, endAt = at + 100, text = "合成块$i"))
+        }
+        assertTrue(db.memory().undigestedLines().isEmpty())
+        worker().run()
+        assertEquals("Failed", db.imports().get(row.id)!!.status)
+        assertTrue(db.imports().get(row.id)!!.error!!.contains("额度"))
+        assertNull(db.imports().get(row.id)!!.cardId)
+        assertTrue(db.imports().eventsOfImport(row.id).isEmpty())
+        assertEquals(5, store.read(row.id)!!.progress.blocksDone)
+        reject = false
+        val resumed = worker()
+        resumed.regenerate(row.id)
+        resumed.run()
+        assertEquals(listOf(1, 2, 3, 3, 4, 5, 6), calls.sorted())
+        val event = db.imports().observeEventIds(row.id).first().single()
+        assertEquals(6, db.memory().eventLines(event).first().size)
+        assertEquals(6, db.imports().todos(row.id).size)
+        val card = db.skills().activeCard(db.imports().get(row.id)!!.cardId!!)!!
+        assertEquals(6, SkillJson.values(JSONObject(card.valuesJson)).getValue("chapters").items.size)
+        assertTrue(db.topics().all().isEmpty())
+        assertTrue(db.skills().events(0, row.endAt, -1, Long.MAX_VALUE).isEmpty())
+        assertTrue(db.skills().lines(0, row.endAt).isEmpty())
+        assertTrue(db.push().cards(0).isEmpty())
+        assertEquals(event, db.review().input(0, row.endAt).events.single().id)
+    }
+
+    @Test fun compactNormalKeepsSeparateActionsAndUserChangesAndMovesOnlyRelativeDates() = runBlocking {
+        val row = record(ImportKind.Normal).copy(startEstimated = true)
+        db.imports().update(row)
+        segment(row, 1)
+        val engine = ImportKindEngine(db, summary { system, user ->
+            if ("排目录" in system) outline(user) else LlmReply("""{"sections":[{"title":"行程","notes":[{"text":"周五到站","lines":[1]}]}],"decisions":[],
+                "actions":[{"text":"订车","who":"我","due":"明天","lines":[1]},
+                {"text":"买票","who":"我","due":"2026-12-20","lines":[1]},
+                {"text":"订餐","who":"我","lines":[1]},{"text":"取件","who":"我","lines":[1]},
+                {"text":"接站","who":"我","lines":[1]}]}""", 0, 0)
+        })
+        engine.run()
+        val id = db.imports().eventsOfImport(row.id).single()
+        val card = db.skills().activeCard(db.imports().get(row.id)!!.cardId!!)!!
+        assertFalse(SkillJson.values(JSONObject(card.valuesJson)).containsKey("chapters"))
+        val items = db.imports().todos(row.id)
+        assertEquals(5, items.size)
+        assertTrue(items[0].attributionUncertain)
+        db.memory().editEvent(id, "手改标题", "手改概要", "[]", 100)
+        db.memory().updatePeople(id, """["新名"]""", """{"旧名":"新名"}""")
+        val protected = listOf(items[2].copy(editedAt = 300, content = "手改内容"),
+            items[3].copy(status = "Done", doneAt = 100), items[4].copy(status = "Ignored"))
+        protected.forEach { db.memory().writeItem(it) }
+        engine.regenerate(row.id)
+        engine.run()
+        val saved = db.memory().event(id)!!
+        assertEquals("手改标题", saved.title)
+        assertTrue(saved.peopleJson.contains("新名"))
+        val day = 86400000L
+        db.moveImport(row.id, row.startAt + day)
+        val updated = db.imports().get(row.id)!!
+        assertFalse(updated.summaryRequested)
+        assertEquals(row.startAt + day, db.skills().activeCard(updated.cardId!!)!!.at)
+        assertEquals(row.startAt + day, db.memory().event(id)!!.startAt)
+        assertTrue(db.memory().undigestedLines().isEmpty())
+        val moved = db.imports().todos(row.id)
+        assertEquals(5, moved.size)
+        assertEquals(items.first().dueAt!! + day, moved.first().dueAt)
+        assertEquals(items[1].dueAt, moved[1].dueAt)
+        assertEquals(protected, moved.drop(2))
+    }
+
+    @Test fun emptyNotesKeepRecordingAndNoEventAndCompletedLegacyIsIdle() = runBlocking {
+        val old = record()
+        db.imports().update(old.copy(summaryRequested = false, status = "Done"))
+        val row = record(ImportKind.Training)
+        segment(old, 1); segment(row, 2)
+        var count = 0
+        val engine = ImportKindEngine(db, summary { _, _ ->
+            count++
+            LlmReply("""{"sections":[],"decisions":[],"actions":[]}""", 0, 0)
+        })
+        engine.run()
+        assertEquals(1, count)
+        assertEquals("Done", db.imports().get(row.id)!!.status)
+        assertNull(db.imports().get(row.id)!!.cardId)
+        assertEquals(2L, db.imports().lines(row.id).single().id)
+        assertTrue(db.imports().eventsOfImport(row.id).isEmpty())
+    }
+
+    @Test fun explicitLegacyRegenerationOnlyTakesBackTheFilesOwnSpeech() = runBlocking {
+        val row = record()
+        segment(row, 1); segment(row, 2)
+        val old = db.memory().insertEvent(MemoryEventEntity(0, 1000, 6000, "工作", "旧标题", "", "[]", "[]",
+            null, null, null, false, createdAt = 1, model = "test"))
+        db.capture().segment(SegmentEntity(3, 1100, 1500, "mic", "/test", 1, "Done"))
+        db.transcribe().insertLines(listOf(TranscriptLineEntity(3, 3, 1200, 1300, "合成手机原话", null)))
+        db.memory().assignLines(listOf(1, 2, 3), old)
+        db.memory().markDigested(listOf(1, 2, 3), 99)
+        db.imports().update(row.copy(status = "Done", summaryRequested = false, speakersReady = true))
+        val engine = ImportKindEngine(db, summary { _, user ->
+            assertFalse(user.contains("合成手机原话"))
+            reply()
+        })
+        engine.run()
+        assertEquals(3, db.memory().eventLines(old).first().size)
+        engine.regenerate(row.id)
+        engine.run()
+        assertEquals(3L, db.memory().eventLines(old).first().single().id)
+        val event = db.imports().observeEventIds(row.id).first().single()
+        assertEquals(listOf(1L, 2L), db.memory().eventLines(event).first().map { it.id })
+    }
+
+    @Test fun moreThanFourHoursKeepsOneCardAndAllSections() = runBlocking {
+        val row = record().copy(endAt = 15_001_000L)
+        db.imports().update(row)
+        segment(row, 1); segment(row, 2)
+        db.imports().line(db.imports().lines(row.id).last().copy(startAt = row.endAt, endAt = row.endAt + 1, text = "末尾原话"))
+        var outlines = 0
+        ImportKindEngine(db, summary { system, user ->
+            if ("排目录" in system) { outlines++; outline(user) }
+            else if ("末尾原话" in user) reply("最后的行动") else reply()
+        }).run()
+        assertEquals(2, outlines)
+        val id = db.imports().observeEventIds(row.id).first().single()
+        assertEquals(listOf(1L, 2L), db.memory().eventLines(id).first().map { it.id })
+        val card = db.skills().activeCard(db.imports().get(row.id)!!.cardId!!)!!
+        assertEquals(2, SkillJson.values(JSONObject(card.valuesJson)).getValue("chapters").items.size)
+    }
+
+    @Test fun topicTakesOwnershipAndCancellationReturnsSpeechToFile() = runBlocking {
+        val row = record()
+        segment(row, 1)
+        var calls = 0
+        val engine = ImportKindEngine(db, summary { _, _ -> calls++; reply() })
+        engine.run()
+        val repo = app.resound.topic.RoomTopicRepository(db, scope, { 100000L }, { "Asia/Shanghai" })
+        val id = repo.createFromEvents(db.imports().eventsOfImport(row.id), app.resound.topic.TopicKind.Normal, null).getOrThrow()
+        assertTrue(db.imports().availableLines(row.id).isEmpty())
+        assertNull(db.imports().get(row.id)!!.cardId)
+        engine.regenerate(row.id); engine.run()
+        assertEquals(1, calls)
+        assertEquals(1L, db.topics().lines(id).single().id)
+        repo.cancel(id)
+        assertTrue(db.memory().undigestedLines().isEmpty())
+        engine.run()
+        assertEquals(2, calls)
+        assertEquals(1, db.imports().eventsOfImport(row.id).size)
+    }
 }

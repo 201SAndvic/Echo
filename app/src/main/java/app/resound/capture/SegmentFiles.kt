@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 
 import android.content.Context
 import app.resound.audio.SegmentEncoder
+import app.resound.audio.PlaybackSource
 import app.resound.data.CaptureDao
 import app.resound.data.SegmentEntity
 import kotlinx.coroutines.*
@@ -24,7 +25,7 @@ import java.time.format.DateTimeFormatter
 
 /** 先持久化完整 PCM 到队列，再串行编码；进程死亡后重试已经完成的片段。 */
 class SegmentFiles(private val context: Context, private val dao: CaptureDao, scope: CoroutineScope,
-    private val settings: PlaybackSettings = playbackSettings(context.getSharedPreferences("transcribe", 0)),
+    private val settings: PlaybackSettings = playbackSettings(context),
     private val rows: suspend (Long, Long) -> List<app.resound.screentime.DevicePlayback> = { _, _ -> emptyList() },
     private val remembered: (Long) -> Boolean = { false },
 ) {
@@ -114,7 +115,7 @@ class SegmentFiles(private val context: Context, private val dao: CaptureDao, sc
         val text = metadata.takeIf { it.exists() }?.readText().orEmpty()
         val snapshot = if (text.startsWith("{")) Json.decodeFromString<PlaybackSnapshot>(text) else null
         val decision = snapshot?.let {
-            decidePlayback(start, end, it.spans, if (it.spans.isEmpty()) emptyList() else rows(start, end), it.preferences)
+            it.decide(start, end, if (it.spans.any { span -> span.source == null }) rows(start, end) else emptyList())
         } ?: LegacyPlaybackFile.recover(text, end - start)
         dao.segment(SegmentEntity(startAt = start, endAt = end, sourceId = readSourceId(pcm), path = file.absolutePath, sizeBytes = file.length(), localAudio = 1,
             speakerIntervals = snapshot?.let { Json.encodeToString(decision.intervals) },
@@ -157,6 +158,8 @@ class SegmentFiles(private val context: Context, private val dao: CaptureDao, sc
     fun sink(epoch: Long, sourceId: String = "mic", minSpeechSamples: Int = CaptureTuning.MIN_SPEECH_SAMPLES): SpeechSegmenter.Sink = object : SpeechSegmenter.Sink {
         private var file: File? = null
         private var output: OutputStream? = null
+        private val pcmBytes = ByteBuffer.allocate(CaptureTuning.PRE_ROLL_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
+        private val pcmShorts = pcmBytes.asShortBuffer()
         private var playbackSamples = 0L
         private var savedMillis = -1000L
         private fun savePlayback() {
@@ -170,13 +173,19 @@ class SegmentFiles(private val context: Context, private val dao: CaptureDao, sc
             savedMillis = ms
         }
         private val spans = mutableListOf<SpeakerInterval>()
-        override fun speakerRange(fromSample: Long, untilSample: Long) {
+        override fun speakerRange(fromSample: Long, untilSample: Long) = addSpeakerRange(fromSample, untilSample, null)
+
+        override fun speakerRange(fromSample: Long, untilSample: Long, source: PlaybackSource) =
+            addSpeakerRange(fromSample, untilSample, source)
+
+        private fun addSpeakerRange(fromSample: Long, untilSample: Long, source: PlaybackSource?) {
             val from = epoch + fromSample * 1000 / CaptureTuning.SAMPLE_RATE
             val until = epoch + untilSample * 1000 / CaptureTuning.SAMPLE_RATE
             val keep = remembered(from)
             val last = spans.lastOrNull()
-            if (last?.until == from && last.remembered == keep) spans[spans.lastIndex] = last.copy(until = until)
-            else spans += SpeakerInterval(from, until, keep)
+            if (last?.until == from && last.remembered == keep && last.source == source) {
+                spans[spans.lastIndex] = last.copy(until = until)
+            } else spans += SpeakerInterval(from, until, keep, source)
         }
         override fun playback(samples: Long) {
             playbackSamples = samples
@@ -191,10 +200,17 @@ class SegmentFiles(private val context: Context, private val dao: CaptureDao, sc
             spans.clear()
             playbackSamples = 0; savedMillis = -1000
         }
-        override fun write(samples: ShortArray) {
-            val bytes = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            bytes.asShortBuffer().put(samples)
-            output!!.write(bytes.array())
+        override fun write(samples: ShortArray) = write(samples, 0, samples.size)
+        override fun write(samples: ShortArray, offset: Int, count: Int) {
+            var start = offset
+            val end = offset + count
+            while (start < end) {
+                val length = minOf(end - start, pcmShorts.capacity())
+                pcmShorts.clear()
+                pcmShorts.put(samples, start, length)
+                output!!.write(pcmBytes.array(), 0, length * 2)
+                start += length
+            }
         }
         override fun confirmed() {
             output!!.flush()

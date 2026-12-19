@@ -5,6 +5,8 @@ import app.resound.data.SegmentEntity
 import app.resound.data.TranscribeDao
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -20,7 +22,7 @@ internal suspend fun checkOriginalFiles(dao: TranscribeDao) {
     }
 }
 
-/** 清理与声纹取快照共用锁；只删文件，不改段、原话和事件。 */
+/** 只有真正删文件时占声纹锁；核对是否已推送要等上传，放在锁外，免得用户删除跟着等。只删文件，不改段、原话和事件。 */
 class LocalOriginalAudio(
     database: app.resound.data.CaptureDatabase,
     private val prefs: SharedPreferences,
@@ -33,17 +35,66 @@ class LocalOriginalAudio(
 ) : OriginalAudio {
     private val dao = database.transcribe()
     private val index = OriginalAudioIndex(database, ::pending)
-    internal var heldIds: Set<Long> = emptySet()
-        private set
+    private val rounds = Mutex()
+    private suspend fun reading(): Set<Long> {
+        var ids = emptySet<Long>()
+        guard { ids = it }
+        return ids
+    }
     override val heldSummary = MutableStateFlow(app.resound.recordings.HeldSummary())
     override val keepStatus = MutableStateFlow(app.resound.recordings.KeepStatus())
-    /** 仅统计按原规则可清理而被推录音闸门扣住的文件。 */
-    internal suspend fun refreshHeld() { trim(retentionDays.value, !keepStarred.value, false) }
+    /** 通知只要汇总。按时间顺序逐页统计，不让整个过期目录和段号集合常驻。 */
+    internal suspend fun refreshHeld(check: suspend (Set<Long>) -> Set<Long> = protection) {
+        val names = keepChannels()
+        keepStatus.value = app.resound.recordings.KeepStatus(names, names.isNotEmpty())
+        if (names.isEmpty()) {
+            heldSummary.value = app.resound.recordings.HeldSummary()
+            return
+        }
+        rounds.withLock {
+            val reading = reading()
+            val timestamp = now()
+            val retention = retentionDays.value
+            val zone = ZoneId.systemDefault()
+            var count = 0
+            var days = 0
+            var lastDay: String? = null
+            var first: String? = null
+            var bytes = 0L
+            var remind = false
+            dao.refreshFailures(timestamp)
+            index.expired(retention, !keepStarred.value, timestamp) { rows ->
+                val candidates = rows.filter { s ->
+                    s.id !in reading && originalAudioRemainingDays(s.completedAt ?: s.firstFailedAt ?: timestamp,
+                        s.status, retention, false, timestamp) == 0
+                }
+                val ids = candidates.mapTo(mutableSetOf()) { it.id }
+                val held = if (ids.isEmpty()) emptySet() else check(ids)
+                val missing = mutableListOf<Long>()
+                for (s in candidates) {
+                    val file = File(s.path)
+                    if (s.id !in held) {
+                        if (!file.isFile) missing += s.id
+                        continue
+                    }
+                    val day = Instant.ofEpochMilli(s.startAt).atZone(zone).toLocalDate().toString()
+                    if (day != lastDay) days++
+                    lastDay = day
+                    if (first == null) first = day
+                    count++
+                    bytes += file.length()
+                    if (timestamp - (s.completedAt ?: s.firstFailedAt ?: timestamp) >= (retention + 7L) * 86_400_000L) remind = true
+                }
+                if (missing.isNotEmpty()) dao.setAudioState(missing, -1)
+            }
+            heldSummary.value = app.resound.recordings.HeldSummary(count, days, bytes, first, remind)
+        }
+    }
     private fun publishHeld(rows: List<SegmentEntity>, held: Set<Long>, timestamp: Long, retention: Int) {
-        val data = rows.map { s -> app.resound.recordings.KeepRecording(s.id,
-            Instant.ofEpochMilli(s.startAt).atZone(ZoneId.systemDefault()).toLocalDate().toString(), File(s.path).length(),
+        val zone = ZoneId.systemDefault()
+        val data = rows.filter { it.id in held }.map { s -> app.resound.recordings.KeepRecording(s.id,
+            Instant.ofEpochMilli(s.startAt).atZone(zone).toLocalDate().toString(), File(s.path).length(),
             (s.completedAt ?: s.firstFailedAt ?: timestamp) + retention * 86_400_000L) }
-        heldIds = rows.filter { it.id in held }.mapTo(mutableSetOf()) { it.id }
         heldSummary.value = app.resound.recordings.RecordingKeepRules.summary(data, held, timestamp)
         val names = keepChannels()
         keepStatus.value = app.resound.recordings.KeepStatus(names, names.isNotEmpty())
@@ -81,14 +132,17 @@ class LocalOriginalAudio(
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
     private suspend fun trim(retention: Int?, includeStarred: Boolean, delete: Boolean, range: LongRange? = null, release: Boolean = false): AudioTrim {
-        var result = AudioTrim(0, 0, 0, 0)
-        val action: suspend (Set<Long>) -> Unit = { reading ->
-            val timestamp = now(); dao.refreshFailures(timestamp)
+        val timestamp = now()
+        suspend fun select(reading: Set<Long>): Pair<List<SegmentEntity>, Int> {
             val (rows, pendingCount) = index.candidates(retention, includeStarred, range, reading, timestamp)
-            val candidates = rows.filter { s ->
+            return rows.filter { s ->
                 s.id !in reading &&
                     (retention == null || originalAudioRemainingDays(s.completedAt ?: s.firstFailedAt ?: timestamp, s.status, retention, false, timestamp) == 0)
-            }
+            } to pendingCount
+        }
+        return rounds.withLock {
+            dao.refreshFailures(timestamp)
+            val (candidates, pendingCount) = select(reading())
             val protected = candidates.mapTo(mutableSetOf()) { it.id }.let { if(it.isEmpty()) emptySet() else protection(it) }
             if (retention == retentionDays.value && range == null) publishHeld(candidates, protected, timestamp, retention)
             val unpushed = candidates.count { it.id in protected }
@@ -99,23 +153,30 @@ class LocalOriginalAudio(
             }
             var bytes = 0L
             val missing = mutableListOf<Long>()
-            val removed = selected.filter { s ->
-                val file = File(s.path)
-                if (!file.isFile) {
-                    missing += s.id
-                    false
-                } else {
-                    val size = file.length()
-                    (!delete || file.delete()).also { if (it) bytes += size }
+            var removed = emptyList<SegmentEntity>()
+            suspend fun sweep(rows: List<SegmentEntity>) {
+                removed = rows.filter { s ->
+                    val file = File(s.path)
+                    if (!file.isFile) {
+                        missing += s.id
+                        false
+                    } else {
+                        val size = file.length()
+                        (!delete || file.delete()).also { if (it) bytes += size }
+                    }
                 }
+                if (delete) missing += removed.map { it.id }
+                missing.chunked(500).forEach { dao.setAudioState(it,-1) }
             }
-            if (delete) missing += removed.map { it.id }
-            missing.chunked(500).forEach { dao.setAudioState(it,-1) }
-            result = AudioTrim(bytes, days(removed), removed.size, pendingCount, unpushed)
+            if (!delete) sweep(selected)
+            else if (selected.isNotEmpty()) guard { reading ->
+                // 等上传核对期间可能刚收藏、重转或正在读；删文件前在锁内重新核对一次。
+                val still = select(reading).first.mapTo(hashSetOf()) { it.id }
+                sweep(selected.filter { it.id in still })
+            }
             if (delete && retention == retentionDays.value) publishHeld(candidates.filterNot { it in removed }, protected, timestamp, retention)
+            AudioTrim(bytes, days(removed), removed.size, pendingCount, unpushed)
         }
-        guard(action)
-        return result
     }
     override suspend fun releaseHeld(): AudioTrim = trim(retentionDays.value, !keepStarred.value, true, release = true)
     internal suspend fun cleanup(): AudioTrim = trim(retentionDays.value, !keepStarred.value, true)

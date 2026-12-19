@@ -13,6 +13,7 @@ import android.os.Process
 import android.util.AtomicFile
 import java.io.File
 import app.resound.data.*
+import app.resound.transcribe.migratePlayback
 import kotlinx.coroutines.runBlocking
 
 /** 恢复在下次进程启动、任何 Room/设置仓库初始化之前提交。
@@ -119,7 +120,11 @@ internal object BackupRestore {
         val journal = RestoreJournal(context)
         if (!pending.exists()) {
             // pending -> done 是提交点；此后启动不能再回滚覆盖新记录。
-            if (done.exists()) { journal.clear(); done.deleteRecursively() }
+            if (done.exists()) {
+                app.resound.importer.ImportCheckpoints.clearAfterRestore(context)
+                journal.clear()
+                done.deleteRecursively()
+            }
             else if (journal.ready) { journal.rollback(); journal.clear() }
             return
         }
@@ -145,6 +150,7 @@ internal object BackupRestore {
             journal.rollback(); failed(); journal.clear()
             return
         }
+        app.resound.importer.ImportCheckpoints.clearAfterRestore(context)
         journal.clear()
         done.deleteRecursively()
     }
@@ -188,6 +194,8 @@ internal object BackupRestore {
         // 队列是运行时数据，不能继续发送恢复前的消息；密钥与未出现的设置项全部保留。
         check(context.getSharedPreferences("push-retries", Context.MODE_PRIVATE).edit().clear().commit())
         check(context.getSharedPreferences("digest-state", Context.MODE_PRIVATE).edit().clear().commit())
+        // 卡 296：待办编号随恢复的数据库变了，“哪条已在日历”的记录对不上，清掉（日历里的日程不动）
+        app.resound.calendar.CalendarLinks.clear(context)
         // 恢复后的数据库可能来自旧版本，需重新检查其中的环境音证据。
         check(context.getSharedPreferences(app.resound.envsound.EnvSoundHistory.PREFS, Context.MODE_PRIVATE).edit().clear().commit())
     }
@@ -197,6 +205,10 @@ internal object BackupRestore {
     private fun writePreferences(context: Context, source: File, replace: Boolean, configurationOnly: Boolean) {
         val parser = android.util.Xml.newPullParser()
         val edit = context.getSharedPreferences(source.nameWithoutExtension, Context.MODE_PRIVATE).edit()
+        val restorePlayback = configurationOnly && source.nameWithoutExtension == "transcribe"
+        var hasPlaybackMode = false
+        var skipPlayback: Boolean? = null
+        var playbackDigest: Boolean? = null
         if (replace) edit.clear()
         // 旧完整 ZIP 没有 cloud 字段；后续读到新字段会覆盖此默认值。
         if (!replace && source.nameWithoutExtension == "backup") edit.putString("cloud", CloudKind.Nutstore.name)
@@ -212,9 +224,15 @@ internal object BackupRestore {
                 when (parser.name) {
                     "string" -> {
                         val text = parser.nextText()
+                        if (restorePlayback && name == "playbackMode") hasPlaybackMode = true
                         edit.putString(name, if (configurationOnly) PreferenceBackupPolicy.stringValue(source.nameWithoutExtension, name, text) else text)
                     }
-                    "boolean" -> edit.putBoolean(name, value.toBooleanStrict())
+                    "boolean" -> {
+                        val flag = value.toBooleanStrict()
+                        if (restorePlayback && name == "skipPlayback") skipPlayback = flag
+                        if (restorePlayback && name == "includePlaybackDigest") playbackDigest = flag
+                        edit.putBoolean(name, flag)
+                    }
                     "int" -> edit.putInt(name, value.toInt())
                     "long" -> edit.putLong(name, value.toLong())
                     "float" -> edit.putFloat(name, value.toFloat())
@@ -228,6 +246,8 @@ internal object BackupRestore {
                 }
             }
         }
+        if (restorePlayback && !hasPlaybackMode && (skipPlayback != null || playbackDigest != null))
+            edit.putString("playbackMode", migratePlayback(skipPlayback, playbackDigest).name)
         check(edit.commit())
     }
 

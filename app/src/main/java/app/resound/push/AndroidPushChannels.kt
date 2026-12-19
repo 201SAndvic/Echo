@@ -34,6 +34,7 @@ class AndroidPushChannels internal constructor(
     stateDirectory: java.io.File = java.io.File(System.getProperty("java.io.tmpdir"), "push-${UUID.randomUUID()}"),
     private val enqueueSubscription: (Long, Long, Boolean) -> Unit = { _, _, _ -> },
     private val cancelSubscription: (Long) -> Unit = {},
+    private val legacySleep: () -> Boolean = { false },
 ) : PushChannels {
     constructor(context: Context, latestReview: suspend () -> DailyReview? = { null }) : this(
         context.getSharedPreferences("push", Context.MODE_PRIVATE),
@@ -43,10 +44,19 @@ class AndroidPushChannels internal constructor(
             override fun read(ref: String) = store.read(ref)
             override fun write(ref: String, value: String) = store.write(ref, value)
             override fun remove(ref: String) = store.remove(ref)
-        }, PushTransport(localFolder = { LocalFolderStorage(context, it.getValue("treeUri")) }), { PushRetryScheduler(context).enqueue(it) }, latestReview,
+        }, PushTransport(
+            localPrefs = context.getSharedPreferences("push", Context.MODE_PRIVATE),
+            localFolder = { LocalFolderStorage(context, it.getValue("treeUri")) },
+            nutstore = { url, account ->
+                if (url.host == app.resound.backup.NutstoreRequests.HOST) app.resound.backup.NutstoreRequests.shared(context).account(account) else null
+            },
+        ), { PushRetryScheduler(context).enqueue(it) }, latestReview,
         java.io.File(context.filesDir, "push-state"),
         { id, at, continuation -> RecordPushScheduler(context).enqueue(id, at, continuation) },
         { RecordPushScheduler(context).cancel(it) },
+        { if (app.resound.AppGraph.isNightReady) app.resound.AppGraph.night.settings.value.includeInPush
+          else app.resound.platform.SharedJson.decodeFromString<app.resound.night.NightSettings>(
+              context.getSharedPreferences("night", Context.MODE_PRIVATE).getString("settings", "{}") ?: "{}").includeInPush },
     )
 
     internal var audioPush: RecordingAudioPush? = null
@@ -102,7 +112,9 @@ class AndroidPushChannels internal constructor(
     override val linkedNutstoreAccount: Flow<String?> get() = linkedAccount
     override suspend fun saveWithSubscription(id: Long?, kind: PushKind, name: String, values: Map<String, String>,
                                               subscription: PushSubscription, format: PushFormat, useLinkedNutstore: Boolean): Result<Long> = withContext(Dispatchers.IO) {
-        val tightened = try { Subscriptions.tighten(subscription, capabilities(kind)) }
+        val previous = channels.value.find { it.id == id }?.subscription
+        val updated = subscription.fromEditor(previous)
+        val tightened = try { SubscriptionRules.tighten(updated, kind, capabilities(kind)) }
         catch (e: IllegalArgumentException) { return@withContext Result.failure(PushFailure(e.message ?: "订阅配置不正确")) }
         saveLocked(id, kind, name, values, Subscriptions.topics(tightened), format, tightened.lines != LinesMode.Off, tightened, useLinkedNutstore)
     }
@@ -114,9 +126,10 @@ class AndroidPushChannels internal constructor(
             catch (e: CancellationException) { throw e }
             catch (caught: Exception) { FailureNotes.record("push/AndroidPushChannels.kt:audio-refresh", caught) }
         } }
-        if (s.audio != AudioPush.Off && !s.summaries && !s.reminders && s.records.isEmpty() && s.lines == LinesMode.Off && !s.footprint && !s.screenTime)
+        val summaries = if (s.legacyTiming) s.summaries else SubscriptionRules.hasSummaries(s)
+        if (s.audio != AudioPush.Off && !summaries && !s.reminders && s.records.isEmpty() && s.lines == LinesMode.Off && !s.footprint && !s.screenTime && !s.sleep && !s.topics && !s.things)
             return Result.success("录音已加入推送队列，将按网络与充电设置执行")
-        val other = s.summaries || s.reminders || s.records.isNotEmpty() || s.lines != LinesMode.Off
+        val other = summaries || s.reminders || s.records.isNotEmpty() || s.lines != LinesMode.Off || s.sleep || s.topics || s.things
         val extras = mutableListOf<Result<String>>()
         if (s.footprint) extras += pushFootprintNow(id)
         if (s.screenTime) extras += pushScreenTimeNow(id)
@@ -141,11 +154,54 @@ class AndroidPushChannels internal constructor(
     }
     override suspend fun rebuild(id: Long) = subscriptions.run(id, rebuild = true)
     override fun status(id: Long): Flow<PushChannelStatus> = subscriptions.status(id)
-    internal suspend fun recordsChanged(reminders: Boolean = true) {
-        val snapshot = if (reminders && channels.value.any { it.enabled && it.subscription.reminders }) subscriptions.reminderSource?.invoke() else null
-        channels.value.forEach { channel ->
-            subscriptions.changed(channel)
-            if (snapshot != null) subscriptions.reminderSchedule(channel, snapshot)
+
+    override fun nextPush(channelId: Long): NextPush? {
+        val channel = channels.value.find { it.id == channelId && it.enabled } ?: return null
+        val now = System.currentTimeMillis()
+        val candidates = listOfNotNull(
+            subscriptions.nextPush(channel),
+            nextFootprintAt(now, only = channelId)?.let { NextPush(it, setOf(PushContent.Footprint)) },
+            nextScreenTimeAt(now, only = channelId)?.let { NextPush(it, setOf(PushContent.ScreenTime)) },
+        )
+        val at = candidates.minOfOrNull { it.at } ?: return null
+        return NextPush(at, candidates.filter { it.at == at }.flatMapTo(mutableSetOf()) { it.contents })
+    }
+
+    override suspend fun preview(channelId: Long): PushPreview = withContext(Dispatchers.IO) {
+        val channel = channels.value.find { it.id == channelId } ?: return@withContext PushPreview(error = "通道不存在")
+        try {
+            val base = subscriptions.preview(channel)
+            val today = java.time.LocalDate.now()
+            val extras = buildMap {
+                if (channel.subscription.footprint) footprintMessage(today)?.let { put(PushContent.Footprint, it) }
+                if (channel.subscription.screenTime) screenTimeMessage(today)?.let { put(PushContent.ScreenTime, it) }
+            }
+            base.copy(contents = base.contents + extras.keys, entries = base.entries + extras.values.map {
+                PushPreviewEntry(it.title, it.rendered(channel.format).lineSequence().take(18).map { line -> line.take(300) }.toList())
+            })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            PushPreview(error = PushErrors.failure(e, emptyMap()).message)
+        }
+    }
+    internal suspend fun recordsChanged(reminders: Boolean = true, contents: Set<PushContent> = SubscriptionPlan.timedContents.toSet()) {
+        fun reschedule(snapshot: PushSnapshot?) {
+            channels.value.forEach { channel ->
+                if (contents.isNotEmpty()) subscriptions.changed(channel, contents = contents)
+                if (snapshot != null && channel.enabled && channel.subscription.reminders)
+                    subscriptions.reminderSchedule(channel, snapshot)
+            }
+        }
+        // 提醒快照由手机提醒刷新时顺带给出，不再单独读一遍历史（卡 291）
+        val local = phoneReminders
+        if (reminders && local != null) local.refresh(onSnapshot = ::reschedule)
+        else reschedule(null)
+    }
+    internal fun summariesChanged(contents: Set<PushContent>) {
+        for (channel in channels.value.filterNot { it.subscription.legacyTiming }) {
+            val requested = if (channel.kind in summaryDocumentKinds) contents else contents.intersect(setOf(PushContent.WeeklyReview))
+            subscriptions.changed(channel, summary = true, contents = requested)
         }
     }
     internal suspend fun restoreSubscriptions() {
@@ -170,20 +226,32 @@ class AndroidPushChannels internal constructor(
             if (!row.has("subscription")) {
                 val oldTopics = row.getJSONArray("topics").strings().map { PushTopic.valueOf(it) }.toSet()
                 val subscription = Subscriptions.tighten(Subscriptions.migrate(oldTopics, row.optBoolean("memoryWithLines")), capabilities(kind))
-                row.put("subscription", Subscriptions.json(subscription)).put("topics", JSONArray(Subscriptions.topics(subscription).map { it.name }))
+                row.put("subscription", Subscriptions.json(subscription.copy(sleep = migratedSleep(kind)), includeLegacyContent = true)).put("topics", storedTopics(subscription))
                     .put("memoryWithLines", subscription.lines != LinesMode.Off).put("useLinkedNutstore", row.optBoolean("useLinkedNutstore"))
                 changed = true
             }
-            if (kind.sendsDocumentMessages && !row.optBoolean("messageDocuments")) {
-                val subscription = Subscriptions.read(row.getJSONObject("subscription")).copy(incremental = true, fullCheckAt = null)
-                row.put("subscription", Subscriptions.json(subscription)).put("messageDocuments", true)
-                edit.putLong(messageBaselineKey(row.getLong("id")), upgradeAt)
+            val saved = row.getJSONObject("subscription")
+            val baseline = kind.sendsDocumentMessages && !row.optBoolean("messageDocuments")
+            if (baseline || !saved.has("recordsTiming") || !saved.has("sleep")) {
+                val subscription = Subscriptions.read(saved, kind, !saved.has("sleep") && migratedSleep(kind)).let {
+                    if (baseline && it.legacyTiming)
+                        it.copy(incremental = true, fullCheckAt = null, messageUpdate = MessageUpdate.OnlyChanges)
+                    else it
+                }
+                row.put("subscription", Subscriptions.json(subscription, includeLegacyContent = true)).put("topics", storedTopics(subscription))
                 changed = true
+            }
+            if (baseline) {
+                row.put("messageDocuments", true)
+                edit.putLong(messageBaselineKey(row.getLong("id")), upgradeAt)
             }
         }
         if (changed) check(edit.putString("channels", JSONArray(rows).toString()).commit())
         rows
     }
+    private fun migratedSleep(kind: PushKind): Boolean = kind in summaryDocumentKinds && runCatching(legacySleep)
+        .onFailure { FailureNotes.record("push/legacy-sleep-setting", it) }.getOrDefault(false)
+
     private fun readLogs(): List<PushLog> = array("logs").let { a -> List(a.length()) { i ->
         val row = a.getJSONObject(i)
         PushLog(row.getLong("id"), row.getLong("channelId"), row.getString("channelName"), row.getLong("at"),
@@ -199,12 +267,15 @@ class AndroidPushChannels internal constructor(
             }.getOrDefault(false)
             "${field.label} ${if (present) "已设置" else "未填写"}"
         }
+        val subscription = Subscriptions.read(row.getJSONObject("subscription"), kind)
         return PushChannel(row.getLong("id"), kind, row.getString("name"), row.getBoolean("enabled"),
-            row.getJSONArray("topics").let { a -> List(a.length()) { PushTopic.valueOf(a.getString(it)) }.toSet() },
+            Subscriptions.topics(subscription),
             PushFormat.valueOf(row.getString("format")), summary, row.optBoolean("memoryWithLines", false),
-            Subscriptions.read(row.getJSONObject("subscription")), row.optBoolean("useLinkedNutstore"),
+            subscription, row.optBoolean("useLinkedNutstore"),
             plainValues = fields(kind).filter { !it.secret }.associate { it.key to row.getJSONObject("values").optString(it.key) }.filterValues { it.isNotEmpty() })
     }
+    // 旧版用 valueOf 读 topics。新增主题从订阅字段恢复，避免旧版读取配置失败。
+    private fun storedTopics(s: PushSubscription) = JSONArray((Subscriptions.topics(s) - PushTopic.WeeklyReview).map { it.name })
     private fun values(row: JSONObject): Map<String, String> {
         val kind = PushKind.valueOf(row.getString("kind"))
         val own = fields(kind).associate { field -> field.key to if (field.secret) {
@@ -227,11 +298,11 @@ class AndroidPushChannels internal constructor(
 
     @Synchronized private fun saveLocked(id: Long?, kind: PushKind, name: String, input: Map<String, String>, topics: Set<PushTopic>, format: PushFormat,
         memoryWithLines: Boolean, subscription: PushSubscription? = null, linked: Boolean = false): Result<Long> {
+        val gate = id?.let { subscriptions.lockIfIdle(it) ?: return Result.failure(PushFailure("正在同步，请完成后再修改")) }
         val createdRefs = mutableListOf<String>()
         var stored = false
         return try {
             val rows = readChannels()
-            if (id != null && subscriptions.status(id).value.running) throw PushFailure("正在同步，请完成后再修改")
             val old = rows.find { it.getLong("id") == id }
             if (id != null && old == null) throw PushFailure("通道不存在，请重新打开")
             if (name.isBlank()) throw PushFailure("请填写通道名称")
@@ -273,15 +344,24 @@ class AndroidPushChannels internal constructor(
             }
             val row = JSONObject().put("id", channelId).put("kind", kind.name)
                 .put("name", redact(name.trim(), sensitiveValues(merged))).put("enabled", old?.getBoolean("enabled") ?: true)
-                .put("topics", JSONArray(Subscriptions.topics(chosen).map { it.name })).put("memoryWithLines", chosen.lines != LinesMode.Off)
-                .put("subscription", Subscriptions.json(chosen)).put("useLinkedNutstore", actualLinked)
+                .put("topics", storedTopics(chosen)).put("memoryWithLines", chosen.lines != LinesMode.Off)
+                .put("subscription", Subscriptions.json(chosen, includeLegacyContent = true)).put("useLinkedNutstore", actualLinked)
                 .put("format", (if (format in capabilities(kind).formats) format else capabilities(kind).formats.first()).name).put("values", plain).put("secrets", refs)
             if (kind.sendsDocumentMessages) row.put("messageDocuments", true)
             persist(rows.filterNot { it.getLong("id") == channelId } + row)
             stored = true
             old?.let(::removeSecrets)
-            if (old != null && (old.getString("kind") != kind.name || canonical(old.getJSONObject("values")) != canonical(plain) || old
-                .optBoolean("useLinkedNutstore") != actualLinked)) subscriptions.reset(channelId)
+            if (old != null) {
+                val oldKind = PushKind.valueOf(old.getString("kind"))
+                if (oldKind == PushKind.Ima && (kind != PushKind.Ima || previous["folder"] != configured["folder"] ||
+                    previous["clientId"] != configured["clientId"])) transport.forgetImaNotebook(channelId)
+                // 同账号换笔记本只影响今后的新建，保留已发笔记的编号和记录指纹。
+                val destinationChanged = if (oldKind == PushKind.Ima && kind == PushKind.Ima) {
+                    previous["clientId"] != configured["clientId"]
+                } else oldKind != kind || canonical(old.getJSONObject("values")) != canonical(plain) ||
+                    old.optBoolean("useLinkedNutstore") != actualLinked
+                if (destinationChanged) subscriptions.reset(channelId)
+            }
             cancelSubscription(channelId)
             subscriptions.configure(publicChannel(row), true)
             Result.success(channelId)
@@ -290,6 +370,8 @@ class AndroidPushChannels internal constructor(
                 FailureNotes.record("push/AndroidPushChannels.kt:215", it)
             } }
             Result.failure(if (e is PushFailure) e else PushFailure("通道保存失败，请重试"))
+        } finally {
+            gate?.unlock()
         }
     }
 
@@ -309,12 +391,14 @@ class AndroidPushChannels internal constructor(
             throw PushFailure("通道设置保存失败，请重试") }
     }
     @Synchronized override fun delete(id: Long) {
+        val gate = subscriptions.lockIfIdle(id) ?: throw PushFailure("正在同步，请完成后再删除通道")
         try {
             val rows = readChannels()
-            if (subscriptions.status(id).value.running) throw PushFailure("正在同步，请完成后再删除通道")
             persist(rows.filterNot { it.getLong("id") == id })
             cancelSubscription(id)
             subscriptions.forget(id)
+            transport.forgetImaNotebook(id)
+            transport.forgetProgress(id)
             rows.find { it.getLong("id") == id }?.let(::removeSecrets)
             outbox.all.filterValues { value -> runCatching { JSONObject(value as String).getLong("channelId") == id }.onFailure {
                 FailureNotes.record("push/AndroidPushChannels.kt:239", it)
@@ -322,7 +406,10 @@ class AndroidPushChannels internal constructor(
                 .keys.forEach { outbox.edit().remove(it).commit() }
         } catch (caught: Exception) {
             FailureNotes.record("push/AndroidPushChannels.kt:241", caught)
-            throw if (caught is PushFailure) caught else PushFailure("通道删除失败，请重试") }
+            throw if (caught is PushFailure) caught else PushFailure("通道删除失败，请重试")
+        } finally {
+            gate.unlock()
+        }
     }
 
     override suspend fun test(id: Long): Result<String> {
@@ -364,16 +451,24 @@ class AndroidPushChannels internal constructor(
 
     internal suspend fun dispatchDailyMemory(date: java.time.LocalDate) {
         // 回顾生成入口不再隐式推全量记录，整理结果严格服从各通道触发器。
-        channels.value.filter { it.enabled && it.subscription.summaries && it.kind in setOf(PushKind.MarkdownFolder, PushKind.LocalFolder, PushKind.Notion, PushKind.Ima) }
-            .forEach { subscriptions.changed(it, summary = true) }
+        channels.value.filter { it.enabled && it.subscription.dailyReview && it.kind in summaryDocumentKinds &&
+            (!it.subscription.legacyTiming || it.kind != PushKind.Webhook) }
+            .forEach { subscriptions.changed(it, summary = true, contents = setOf(PushContent.DailyReview)) }
     }
 
     internal suspend fun dispatch(message: PushMessage) = supervisorScope {
-        val summary = message.topic in setOf(PushTopic.DailyReview, PushTopic.SkillCard)
+        val summary = message.topic in setOf(PushTopic.DailyReview, PushTopic.WeeklyReview, PushTopic.SkillCard)
         val reminder = message.topic == PushTopic.TodoReminder
-        channels.value.filter { it.enabled && ((summary && it.subscription.summaries) || (reminder && it.subscription.reminders)) }.map { channel -> launch {
+        val content = when (message.topic) {
+            PushTopic.DailyReview -> PushContent.DailyReview
+            PushTopic.WeeklyReview -> PushContent.WeeklyReview
+            PushTopic.SkillCard -> PushContent.SkillCards
+            else -> null
+        }
+        channels.value.filter { it.enabled && ((summary && message.topic in it.topics) || (reminder && it.subscription.reminders)) }.map { channel -> launch {
             try {
-                if (summary && channel.kind in setOf(PushKind.MarkdownFolder, PushKind.LocalFolder, PushKind.Notion, PushKind.Ima)) subscriptions.changed(channel, summary = true)
+                if (summary && channel.kind in summaryDocumentKinds && (!channel.subscription.legacyTiming || channel.kind != PushKind.Webhook))
+                    subscriptions.changed(channel, summary = true, contents = setOf(checkNotNull(content)))
                 else deliver(channel.id, message)
             } catch (e: CancellationException) { throw e }
             catch (caught: Exception) {
@@ -451,10 +546,10 @@ class AndroidPushChannels internal constructor(
         nextFootprintAt(now, zone)
     }
 
-    internal fun nextFootprintAt(now: Long = System.currentTimeMillis(), zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): Long? {
+    internal fun nextFootprintAt(now: Long = System.currentTimeMillis(), zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), only: Long? = null): Long? {
         val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
         val date = today.toString()
-        return channels.value.asSequence().filter { it.enabled && it.subscription.footprint }.minOfOrNull { ch ->
+        return channels.value.asSequence().filter { it.enabled && it.subscription.footprint && (only == null || it.id == only) }.minOfOrNull { ch ->
             val sent = prefs.getString("footprint-sent-${ch.id}", null) == date
             val scheduledDate = if (sent) today.plusDays(1) else today
             val retryAt = if (!sent && prefs.getString("footprint-attempt-day-${ch.id}", null) == date)
@@ -514,9 +609,9 @@ class AndroidPushChannels internal constructor(
         return nextScreenTimeAt(now, zone)
     }
 
-    internal fun nextScreenTimeAt(now: Long = System.currentTimeMillis(), zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): Long? {
+    internal fun nextScreenTimeAt(now: Long = System.currentTimeMillis(), zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), only: Long? = null): Long? {
         val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-        return channels.value.filter { it.enabled && it.subscription.screenTime }.map { ch ->
+        return channels.value.filter { it.enabled && it.subscription.screenTime && (only == null || it.id == only) }.map { ch ->
             val sent = prefs.getString("screen-time-sent-${ch.id}", null) == today.toString()
             val day = if (sent) today.plusDays(1) else today
             maxOf(now, day.atStartOfDay(zone).plusMinutes(ch.subscription.screenTimeAt.toLong()).toInstant().toEpochMilli())
@@ -555,14 +650,17 @@ class AndroidPushChannels internal constructor(
             }?.getString("date")
             if (date != null) {
                 val day = java.time.LocalDate.parse(date)
-                if (!subscriptions.retryDocument(channel, values, day)) return@run Attempt(Result.success(Unit), message)
+                if (!subscriptions.retryDocument(channel.id, day)) return@run Attempt(Result.success(Unit), message)
                 snapshot = message.copy(memory = null, memoryDate = date, body = "$date 的记忆文档")
                 Result.success(Unit)
-            } else transport.send(channel.kind, channel.format, values, snapshot)
+            } else if (!testing && channel.kind.sendsDocumentMessages &&
+                message.topic in setOf(PushTopic.DailyReview, PushTopic.SkillCard)) {
+                subscriptions.sendSummary(id, message)
+            } else transport.send(channel, values, snapshot)
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { trace.exception = e.javaClass.simpleName; Result.failure(if (e is PushFailure) e else PushFailure("记忆文档读取失败，请稍后重试")) }
+        catch (e: Exception) { Result.failure(PushErrors.failure(e, values)) }
         PushDiagnostics.record(prefs, channel, message.topic, result, trace)
-        record(channel, snapshot, result, sensitiveValues(values))
+        record(channel, snapshot, result, sensitiveValues(values), trace)
         Attempt(result, snapshot)
     }
 
@@ -630,12 +728,14 @@ class AndroidPushChannels internal constructor(
         }
     }
 
-    @Synchronized private fun record(channel: PushChannel, message: PushMessage, result: Result<Unit>, sensitive: Collection<String>) {
+    @Synchronized private fun record(channel: PushChannel, message: PushMessage, result: Result<Unit>, sensitive: Collection<String>,
+        trace: PushTrace? = null) {
         val logs = array("logs")
         val now = System.currentTimeMillis()
         val id = maxOf(now, if (logs.length() > 0) logs.getJSONObject(0).getLong("id") + 1 else 0)
+        val title = redact(message.title, sensitive)
         val entry = JSONObject().put("id", id).put("channelId", channel.id).put("channelName", redact(channel.name, sensitive))
-            .put("at", now).put("topic", message.topic?.name ?: JSONObject.NULL).put("title", redact(message.title, sensitive))
+            .put("at", now).put("topic", message.topic?.name ?: JSONObject.NULL).put("title", trace?.withDeliveryNotices(title) ?: title)
             .put("ok", result.isSuccess).put("error", result.exceptionOrNull()?.message ?: JSONObject.NULL)
         val ring = JSONArray().put(entry)
         repeat(minOf(logs.length(), 99)) { ring.put(logs.getJSONObject(it)) }

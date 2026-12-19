@@ -24,12 +24,12 @@ import app.resound.data.CaptureDatabase
 import app.resound.devices.android.DeviceInputs
 import app.resound.digest.*
 import app.resound.digest.core.playbackLabels
-import app.resound.importer.ImportTodoMerge
 import app.resound.location.LocationRepository
 import app.resound.privacy.ForgetResult
 import app.resound.privacy.PrivacyCleanupWorker
 import app.resound.recordings.attachRecordingArchive
 import app.resound.screentime.AndroidScreenEventSource
+import app.resound.screentime.ForegroundPlaybackSource
 import app.resound.screentime.PlaybackQueries
 import app.resound.screentime.PlaybackRecorder
 import app.resound.screentime.PlaybackTitleSettings
@@ -44,7 +44,8 @@ import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-class ResoundApp : Application() {
+class ResoundApp : Application(), app.resound.official.RecoveryOwner {
+    override val recovery by lazy { app.resound.official.AndroidRecoveryStore(this) }
     private lateinit var watchdogPreferences: android.content.SharedPreferences.OnSharedPreferenceChangeListener
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val pipelineDiagnostics by lazy { app.resound.transcribe.PipelineDiagnostics(this) }
@@ -61,6 +62,9 @@ class ResoundApp : Application() {
     val store by lazy { CaptureStore(this, database.capture()) }
     val quietSchedule by lazy { AndroidQuietSchedule(store.prefs, arm = { AndroidQuietSchedule.arm(this, it) }, changed = CaptureService::recheck) }
     val playbackSession = PlaybackSession()
+    internal val playbackDiagnostics by lazy { PlaybackDiagnostics(this) }
+    internal lateinit var foregroundPlayback: ForegroundPlaybackSource
+        private set
     val segmentFiles by lazy { SegmentFiles(this, database.capture(), scope, AppGraph.playbackSettings,
         { from, until -> app.resound.screentime.PlaybackQueries(database.screenTime()).duringCapture(from, until, System.currentTimeMillis()) }, { at -> playbackSession.remembers(at) }) }
     internal lateinit var topics: app.resound.topic.TopicFeature
@@ -155,11 +159,11 @@ class ResoundApp : Application() {
         AppGraph.prompts = prompts
         AppGraph.inputs = inputs
         val speechDao = database.transcribe()
-        val playbackOptions = playbackSettings(getSharedPreferences("transcribe", MODE_PRIVATE))
+        val playbackOptions = playbackSettings(this)
         with(AppGraph) {
             playbackSettings = playbackOptions
             playbackSkip = LegacyPlaybackControls(playbackOptions, scope)
-            scope.launch { app.resound.notice.RemoteNotices.get(this@ResoundApp).watchPlayback(speechDao) }
+            playbackHints = app.resound.capture.PlaybackHints(getSharedPreferences("playback-hints", MODE_PRIVATE))
             playback = PlaybackMonitor(this@ResoundApp, scope)
         }
         CaptureNotifications.channels(this)
@@ -174,9 +178,7 @@ class ResoundApp : Application() {
         val scheduler = TranscribeScheduler(this, settings)
         transcribeScheduler = scheduler
         segmentFiles.onSaved = {
-            // 会中和结束后的专题段录完就转；仍使用调度器原有网络约束。
-            if (database.topics().pendingAudio() > 0) scheduler.runNow()
-            else scheduler.segmentSaved(database.transcribe().pendingMillis())
+            scheduler.segmentSaved(database.transcribe().pendingMillis(), topicPending = database.topics().pendingAudio() > 0)
         }
         val hotwords = AndroidHotwordSettings(this, database.voiceprint(), scope)
         AppGraph.hotwords = hotwords
@@ -200,6 +202,11 @@ class ResoundApp : Application() {
             voiceprintRepository::recognizesMeBeforeTranscribe, scheduler::runNow, sharedPcm, AppGraph.platform.zone, AppGraph.platform.now::now, AppGraph.platform.dispatchers.io)
         AppGraph.envSound = envSound
         AppGraph.night = app.resound.night.AndroidNight.create(this, database, scope, envSound)
+        // 午休、夜里记录开始或结束时刷新常驻通知，不等别的操作碰巧刷新
+        scope.launch {
+            AppGraph.night.live.map(app.resound.capture.CaptureNotificationPolicy::sleepKind).distinctUntilChanged().drop(1)
+                .collect { app.resound.capture.CaptureService.refreshOngoing() }
+        }
         val footprint = LocationRepository.create(this, database, scope)
         AppGraph.location = footprint
         val situation = LocalSituationLookup.create(database, footprint, scope, core.platform.zone, core.platform.dispatchers.io)
@@ -215,11 +222,12 @@ class ResoundApp : Application() {
             keepChannels = { if (AppGraph.isPushReady) (AppGraph.push as? app.resound.push.AndroidPushChannels)?.audioPush?.channelNames().orEmpty() else emptyList() })
         AppGraph.originalAudio = originalAudio
         voiceprintRepository.cleanupOriginalAudio = originalAudio::cleanup
+        val importCheckpoints = app.resound.importer.ImportCheckpoints(this, database)
         val privacyActions = app.resound.privacy.RoomPrivacyActions(database,
+            clearImportProgress = importCheckpoints.files::remove,
             discardRecording = CaptureService::discardCurrent,
             recentFiles = { from, until, block -> segmentFiles.withRecentDeletion(from, until, block) },
             voiceprintGuard = { block -> voiceprintRepository.withPrivacyDeletion(block) },
-            removeFeatures = voiceprintRepository::removeFeatures,
             recordingPrivacy = { ids, block ->
                 checkNotNull((AppGraph.push as? app.resound.push.AndroidPushChannels)?.audioPush).withPrivacy(ids, block)
             },
@@ -228,7 +236,14 @@ class ResoundApp : Application() {
                 app.resound.push.DayThreadPushScheduler.afterDeletion(this)
             },
             scheduleCleanup = { PrivacyCleanupWorker.enqueue(this) },
+            featureFiles = voiceprintRepository::featureFiles,
+            cleanupLater = { block -> scope.launch(Dispatchers.IO) { block() } },
             archiveFiles = ::deleteFromDeviceArchives,
+            forgetPlaybackSources = { from, until ->
+                footprint.tracker.trip.remove(from, until)
+                AppGraph.playbackApps.forget(from, until)
+                playbackDiagnostics.forget(from, until)
+            },
         )
         PrivacyCleanupWorker.start(this)
         AppGraph.privacy = privacyActions
@@ -255,6 +270,7 @@ class ResoundApp : Application() {
             onLocalFallback = { source, reason -> app.resound.transcribe.LocalFallbackNotice.record(source, reason) },
             recordTiming = { PipelineTimes.recordSegment(this, it) },
             defaultSource = { settings.queueSource }, separateSpeakers = asrSpeed::effectiveSeparateSpeakers, topicTraining = database.topics()::trainingAt,
+            importTraining = database.topics()::trainingForSource,
             beforeTranscribe = envSound::beforeTranscribe,
             beginBatch = { envSound.beginBatch() }, endBatch = { envSound.endBatch() }, sharedPcm = sharedPcm,
             afterSegment = { app.resound.topic.TopicWork.enqueue(this) },
@@ -305,6 +321,7 @@ class ResoundApp : Application() {
         val skillScheduler = app.resound.skills.SkillScheduler(this)
         val digestTemplate = { app.resound.digest.core.DigestPrompt.withUserRules(prompts.text("digest"), digestSettings.userRules.value) }
         digestRunner = DigestRunner(
+            tripPeriods = footprint::tripPeriods,
             context = this,
             dao = database.memory(),
             client = llm,
@@ -319,20 +336,21 @@ class ResoundApp : Application() {
             playbackMillis = speechDao::playbackMillis,
             isMedia = database.envSound()::media,
             hotwords = hotwords::merged,
-            afterDigest = { manual ->
-                ImportTodoMerge.all(database)
-                skillScheduler.afterDigest(manual)
-            },
+            afterDigest = { manual -> skillScheduler.afterDigest(manual) },
         )
         AppGraph.importKinds = app.resound.importer.AndroidImportKinds.create(this, database,
             AppGraph.importer as app.resound.importer.AndroidAudioImporter, scope, digestSettings, llm,
-            app.resound.importer.ImportSpeakers(database, pcmReader::readPcm, { CampPlusEmbedding(this) }),
-            idle = { block -> transcribeRunner.withIdleAudio { voiceprintRepository.withStableResults { block() } } },
-            transcribe = scheduler::runNow, ready = { scheduler.runNow(); voiceprintRepository.cleanupAudio() })
+            app.resound.importer.ImportSpeakers(database, pcmReader::readPcm, { CampPlusEmbedding(this) },
+                reading = { ids, block -> voiceprintRepository.withAudioReading(ids, block) },
+                commit = { block -> voiceprintRepository.withStableResults(block) }),
+            idle = { block -> transcribeRunner.withIdleAudio { digestRunner.withIdle(block) } },
+            transcribe = scheduler::runNow, ready = { scheduler.runNow(); voiceprintRepository.cleanupAudio()
+                app.resound.search.EmbeddingScheduler.enqueue(this) }, hotwords = hotwords::merged,
+            stable = { block -> voiceprintRepository.withStableResults(block) }, checkpoints = importCheckpoints)
         topics = app.resound.topic.TopicFeature.create(this, database, digestSettings, llm, hotwords::merged)
         AppGraph.topics = topics.repository
         val redoEngine = app.resound.redo.createRedoEngine(
-            this, database, asrChooser, settings, digestSettings, llm,
+            this, database, asrChooser, settings, digestSettings, llm, importCheckpoints = importCheckpoints,
             hotwords = hotwords::merged,
             template = digestTemplate,
             mergeTemplate = { prompts.text("merge") },
@@ -386,7 +404,8 @@ class ResoundApp : Application() {
             dailyMemory = pushChannels::dispatchDailyMemory,
             beforeReview = { app.resound.review.ReviewPreparation.run(this) },
             work = androidx.work.WorkManager.getInstance(this), hasBackup = { digestSettings.canUseWithoutKey(it) || digestSettings.failover.hasBackup(it, LlmUse.Review.official) }, now = AppGraph.platform.now::now, zone = { java.time.ZoneId.of(AppGraph.platform.zone.zoneId()) }, io = AppGraph.platform.dispatchers.io,
-            settings = digestSettings, modelRequest = llm::chatJson)
+            settings = digestSettings, modelRequest = llm::chatJson,
+            digestProblem = { if (!digestSettings.hasKey.value) "还没设置整理模型" else AppGraph.memory.state.value.lastError })
         val skillFiles = app.resound.skills.SkillFiles(this)
         val skillPhoneScheduler = app.resound.skills.SkillPhoneNotificationScheduler(this)
         val skillLocalNotifier = app.resound.push.LocalNotifier(this)
@@ -487,7 +506,9 @@ class ResoundApp : Application() {
             val lines = dao.linesForRedo(id)
             if (lines.isEmpty()) return@PlaybackSentences emptyList()
             val tracks = situation.devicePlayback(lines.minOf { it.startAt }, lines.maxOf { it.endAt })
-            playbackLabels(dao.playbackMillis(listOf(id)), lines.map { it.snapshot() }, tracks).values.toList()
+            val labels = playbackLabels(dao.playbackMillis(listOf(id)), lines.map { it.snapshot() }, tracks).values
+            val installedNames = appLabels(this, labels.mapNotNull { it.appName }.toSet())
+            labels.map { label -> installedNames[label.appName]?.let { label.copy(appName = it) } ?: label }
         }
 
         val prefs = getSharedPreferences("screen-time", MODE_PRIVATE)
@@ -520,7 +541,7 @@ class ResoundApp : Application() {
             }
             add("com.android.systemui")
         }
-        AppGraph.screenTimeReader = ScreenTimeQueries(
+        val screenTime = ScreenTimeQueries(
             history, puller, settings,
             permitted = events::permitted,
             playbackPermitted = { packageName in NotificationManagerCompat.getEnabledListenerPackages(this) },
@@ -529,6 +550,9 @@ class ResoundApp : Application() {
             playbackQueries = playback,
             titlesAllowed = { titles.enabled.value },
         )
+        AppGraph.screenTimeReader = screenTime
+        foregroundPlayback = ForegroundPlaybackSource(this, events, excludedPackages + packageName)
+        AppGraph.playbackApps = PlaybackAppRepository(this, events, screenTime, clock)
         scope.launch {
             settings.enabled.collect { enabled ->
                 ScreenTimePullWorker.schedule(this@ResoundApp, enabled)

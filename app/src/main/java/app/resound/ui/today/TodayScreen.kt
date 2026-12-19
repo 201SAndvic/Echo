@@ -64,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.withFrameMillis
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.runtime.getValue
@@ -107,6 +108,7 @@ import app.resound.digest.hasTime
 import app.resound.digest.MemoryEvent
 import app.resound.digest.MemoryItem
 import app.resound.digest.MemoryRepository
+import app.resound.ui.context.label
 import app.resound.ui.theme.Rs
 import app.resound.ui.theme.RsType
 import app.resound.ui.transcript.SpeakerLines
@@ -190,16 +192,24 @@ fun TodayScreen(
     // 当天的事还没读出来时，卡片也先不显示：卡片读得快，否则一打开时间线上会只闪一下会议纪要
     val shownCards = if (events == null) emptyList() else
         when (filter) { TimelineFilter.All -> cards; TimelineFilter.Meeting -> cards.filter { it.skillId == "meeting" }; else -> emptyList() }
-    // 导入的录音在时间线上只占一张卡：这段时间整理出的事和它的纪要收进卡里（只在“全部”时合并）
+    // 导入的录音在时间线上只占一张卡：这段时间整理出的事和它的纪要收进卡里
     val records = if (app.resound.AppGraph.isImportKindsReady) remember(date) { app.resound.AppGraph.importKinds.records(date.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = emptyList()).value else emptyList()
-    val folded = if (filter == TimelineFilter.All) records else emptyList()
-    val inImport: (MemoryEvent) -> app.resound.importer.ImportRecord? = { e -> folded.firstOrNull { e.startAt >= it.startAt && e.startAt < it.endAt } }
+    // 卡 325：换到哪个筛选，一次导入都只占一张卡；筛选时只留有事件符合的
+    val folded = records
+    // 卡 324：按原话来源归到导入，不按时间；手机同时录到的事照常单独显示。归属还没读出来的一瞬间先按时间放，免得闪
+    val foldedIds = folded.map { it.id }
+    val importOf by remember(foldedIds) { app.resound.ui.importer.importEventOwners(foldedIds) }.collectAsStateWithLifecycle(initialValue = null)
+    val inImport: (MemoryEvent) -> app.resound.importer.ImportRecord? = { e ->
+        val owners = importOf
+        if (owners == null) folded.firstOrNull { e.startAt >= it.startAt && e.startAt < it.endAt } else owners[e.id]?.let { id -> folded.firstOrNull { it.id == id } }
+    }
     val dayTopics = if (app.resound.AppGraph.isTopicsReady) remember(date) { app.resound.AppGraph.topics.observeDay(date.toKotlinLocalDate()) }
         .collectAsStateWithLifecycle(initialValue = emptyList()).value else emptyList()
     val pendingTopics = if (filter == TimelineFilter.All) dayTopics.filter {
         app.resound.topic.core.TopicProcessingRules.pending(it) && it.eventId == null
     }.map { TimelineEntry.TopicPending(it) } else emptyList()
     val importEntries = folded.map { rec -> TimelineEntry.Import(rec, shownEvents.filter { inImport(it) == rec }) }
+        .filter { filter == TimelineFilter.All || it.events.isNotEmpty() }
     // 卡 199：同步文件夹里列出、还没转写的录音（只在“全部”时显示）
     val listedEntries = if (filter == TimelineFilter.All && app.resound.AppGraph.isCallRecordingReady) remember(date) {
         val zone = java.time.ZoneId.systemDefault()
@@ -210,6 +220,18 @@ fun TodayScreen(
         shownCards.filter { c -> folded.none { it.cardId == c.id } }.map { TimelineEntry.Card(it) } + importEntries + pendingTopics + listedEntries)
         .let { l -> if (newestFirst) l.sortedByDescending { it.at } else l.sortedBy { it.at } }
     val groups = entries.groupBy { partOfDay(it.at) }.toList()
+    // 卡 297（#99）：时间线的另一种看法“原话”——同一天转写好的原话按时段排，不用等整理；换一天、重进首页都回到“事件”
+    var rawMode by remember(date) { mutableStateOf(false) }
+    // 只数看的这一天，不把别的日子没整理的算进来；今天已有事件时用不上，不查，省得录音中首页跟着重画
+    val waitingCount = if (dayOffset == 0 && list.isNotEmpty()) 0 else remember(date) { memory.waitingLines(date.toKotlinLocalDate()).map { it.size } }
+        .collectAsStateWithLifecycle(initialValue = 0).value
+    val rawLineCount = remember(segments) { segments.sumOf { if (it.status == app.resound.transcribe.TranscriptStatus.Done) it.lines.size else 0 } }
+    // 只在看“原话”时才排列表、查整理状态：看“事件”时不多花一点电，录音中原话不断更新也不会让首页跟着重画
+    val rawList = if (rawMode) remember(segments, newestFirst) { rawItems(segments, newestFirst) } else emptyList()
+    val untranscribed = if (rawMode) app.resound.transcribe.SegmentDigestRules.untranscribed(segments) else 0
+    val waitingLines = if (!rawMode) emptySet() else remember(date) { memory.waitingLines(date.toKotlinLocalDate()) }
+        .collectAsStateWithLifecycle(initialValue = emptySet()).value
+    LaunchedEffect(rawLineCount) { if (rawLineCount == 0 && rawMode) rawMode = false }
 
     // 多选：换一天就重置；按显示顺序排好的事件 id 用来算“选到这儿”和“全选”的范围（只算筛选出来的）
     val selection = remember(date) { TimelineSelection() }
@@ -240,7 +262,7 @@ fun TodayScreen(
     var deleteError by remember { mutableStateOf<String?>(null) }
     var deleteProgress by remember { mutableStateOf<Int?>(null) }
 
-    // 屏幕时间：首页显示时读这一天的数据，录音卡、节奏图和事件“当时在用”共用一份
+    // 屏幕时间：首页显示时读这一天的数据，录音卡、节奏图和事件上在用的 App 共用一份
     val screenHome = app.resound.AppGraph.isScreenTimeReady && app.resound.AppGraph.screenTimeSettings.showOnHome.collectAsStateWithLifecycle().value
     val screenDay = app.resound.ui.screentime.rememberScreenDay(date, active = screenHome)
     var screenOpen by remember { mutableStateOf(false) }
@@ -253,6 +275,23 @@ fun TodayScreen(
     // 时间线标题那一格在列表里的位置（前面几格按是否显示来数），节奏卡片点数字/柱子时滚到这里
     fun pendingIndex() = 2 + (if (rhythmShown) 1 else 0) + (if (importing) 1 else 0)
     fun timelineIndex() = pendingIndex() + (if (pendingCount > 0) 1 else 0)
+    // 卡 297：切换“事件 / 原话”时停在同一时段：正看下午的事，切过去落在下午的原话（看到的是时间线上面时不动）
+    fun switchTimeline(raw: Boolean) {
+        val t = timelineIndex()
+        val first = listState.firstVisibleItemIndex
+        // 正在看哪个时段：事件视图里标题那项是第一组、后面每项一组；原话视图里标题后面是一串“时段标题 + 对话”
+        val part = when {
+            first < t -> null
+            rawMode -> rawList.getOrNull(first - t - 1)?.part ?: rawList.firstOrNull()?.part
+            else -> groups.getOrNull(first - t)?.first
+        }
+        selection.exit(); rawMode = raw
+        if (part != null) rhythmScope.launch {
+            val target = if (raw) rawItems(segments, newestFirst).indexOfFirst { it is RawItem.Header && it.part == part }.let { if (it < 0) 0 else it + 1 }
+                else groups.indexOfFirst { it.first == part }.coerceAtLeast(0)
+            listState.scrollToItem(t + target)
+        }
+    }
     // 主卡上点了暂停：底部浮一条“已暂停 30 分钟 · 改时长 · 撤销”
     var pausedNote by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     // 议题 #34：按关键词搜原话和事件；预览里没有数据库就不显示按钮
@@ -295,7 +334,7 @@ fun TodayScreen(
         }
         item {
             OverviewCard(capture, memory, transcripts, hasKey, speechMillis = day?.speechMillis, eventCount = events?.size, pendingCount = pendingCount,
-                pastDate = if (dayOffset == 0) null else date,
+                pastDate = if (dayOffset == 0) null else date, waitingLines = waitingCount,
                 onPending = { rhythmScope.launch { listState.animateScrollToItem(pendingIndex()) } },
                 onPaused = { pausedNote = it to System.nanoTime() },
                 screenMinutes = screenDay?.totalMinutes, onScreen = { screenOpen = true })
@@ -346,7 +385,14 @@ fun TodayScreen(
             // 标题和第一组放在同一行，间距与“待确认”一致
             Section(when { list.isEmpty() -> "时间线"; filter == TimelineFilter.All -> "时间线 · ${list.size} 件事"; else -> "时间线 · ${shownEvents.size}/${list.size} 件" }, trailing = {
                 DaySwitcher(dayOffset, compact = true) { dayOffset = it }
-            }) {
+            }, titleContent = if (rawLineCount == 0) null else { {
+                TimelineModeSwitch(if (filter == TimelineFilter.All) list.size else shownEvents.size, rawLineCount, rawMode) { raw -> switchTimeline(raw) }
+            } }) {
+                if (rawMode) {
+                    // 还没转完的录音只用一行带过，不占卡片
+                    if (untranscribed > 0) Text("另有 $untranscribed 段录音还在转写", style = RsType.caption, color = c.textTertiary,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp))
+                } else {
                 FilterChips(filterOptions, filter, Modifier.padding(bottom = 12.dp)) {
                     filter = it
                     if (it is TimelineFilter.Person && memory is RoomMemoryRepository) renamePerson = it
@@ -355,10 +401,20 @@ fun TodayScreen(
                     modifier = Modifier.padding(start = 4.dp, bottom = 8.dp))
                 groups.firstOrNull()?.let { (part, evs) -> TimelineGroup(part, evs, onOpenCard = { openedCard = it }, onOpenImport = { openedImport = it.id },
                     onStar = { memory.setStarred(it.id, !it.starred) }, onDelete = { deleteNow(it) }, selection = selection, order = order) { opened = it } }
-                if (events != null && list.isEmpty() && pendingTopics.isEmpty()) EmptyTimeline(memory)
+                if (events != null && list.isEmpty() && pendingTopics.isEmpty())
+                    EmptyTimeline(waitingCount, onShowRaw = if (rawLineCount > 0) { { switchTimeline(true) } } else null)
+                }
             }
         }
-        items(groups.drop(1), key = { it.first }) { (part, evs) ->
+        // 原话视图：时段标题和每段对话各占一项，滑到才画、离开就回收，原话再多也只画屏幕上的几张
+        if (rawMode) items(rawList, key = { it.key }, contentType = { if (it is RawItem.Header) "rawHeader" else "rawSpan" }) { item ->
+            when (item) {
+                is RawItem.Header -> RawHeader(item)
+                is RawItem.Span -> RawSpanCard(item, waitingLines, list, date, transcripts,
+                    onExport = { ids, seg -> homeExport = ids to app.resound.ui.transcript.exportTitle(list, seg.startAt, seg.endAt) }) { opened = it }
+            }
+        }
+        else items(groups.drop(1), key = { it.first }) { (part, evs) ->
             TimelineGroup(part, evs, Modifier.animateItem(), onOpenCard = { openedCard = it }, onOpenImport = { openedImport = it.id },
                 onStar = { memory.setStarred(it.id, !it.starred) }, onDelete = { deleteNow(it) }, selection = selection, order = order) { opened = it }
         }
@@ -420,19 +476,23 @@ fun TodayScreen(
             deleteError = null
             deleteProgress = 0
             batchScope.launch {
-                // 逐件删除，与单条删除走同一条路径（有隐私接口时连录音和原话一起删）
+                // 与单条删除走同一条路径（连录音和原话一起删）；一次提交一组，不必每件都排一次队
                 val failed = mutableListOf<Long>()
                 var cleanupPending = false
-                ids.forEachIndexed { i, id ->
+                var done = 0
+                val privacy = if (app.resound.AppGraph.isPrivacyReady) app.resound.AppGraph.privacy else null
+                val batch = privacy as? app.resound.privacy.RoomPrivacyActions
+                for (group in ids.chunked(if (batch != null) 50 else 1)) {
                     try {
-                        check(app.resound.AppGraph.isPrivacyReady)
-                        app.resound.AppGraph.privacy.forgetEvent(id)
+                        if (batch != null) batch.forgetEvents(group)
+                        else checkNotNull(privacy).forgetEvent(group.single())
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                       catch (e: Exception) {
-                        failed += id
+                        failed += group
                         if (e is app.resound.privacy.FileCleanupPending) cleanupPending = true
                     }
-                    deleteProgress = i + 1
+                    done += group.size
+                    deleteProgress = done
                 }
                 deleteProgress = null
                 if (failed.isEmpty()) { batchDeleting = null; selection.exit() }
@@ -939,26 +999,51 @@ internal fun TimelineLine(event: MemoryEvent, onLongPress: (() -> Unit)? = null,
                 }
             }
             Spacer(Modifier.height(2.dp))
-            Text(event.summary, style = RsType.caption.copy(lineHeight = 18.sp), color = c.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            app.resound.ui.context.EventPlaceLine(event, Modifier.padding(top = 3.dp))
-            app.resound.ui.envsound.EventEnvLine(event, Modifier.padding(top = 3.dp))
-            EventInUseLine(event)
+            // 旧版整理的事可能没有概要：用要点代替，都没有就不留空行
+            event.summary.ifBlank { app.resound.digest.core.DigestPrompt.summaryOf(event.points) }.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = RsType.caption.copy(lineHeight = 18.sp), color = c.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            EventContextLine(app.resound.ui.context.rememberPlaceDuring(event.startAt, event.endAt)?.label(),
+                app.resound.ui.envsound.rememberEventEnv(event), rememberEventInUse(event), Modifier.padding(top = 3.dp))
         }
     }
 }
 
-/** 这件事发生时用得最久的 App：“● 当时在用 微信 6 分”。只在首页那一天的屏幕时间已读出、且没关这一项时显示。 */
+/** 这件事发生时用得最久的 App。只在首页那一天的屏幕时间已读出、且没关这一项时有值。 */
 @Composable
-private fun EventInUseLine(event: MemoryEvent) {
-    val day = app.resound.ui.screentime.LocalScreenDay.current ?: return
-    if (!app.resound.AppGraph.isScreenTimeReady) return
+private fun rememberEventInUse(event: MemoryEvent): Pair<String, Int>? {
+    val day = app.resound.ui.screentime.LocalScreenDay.current ?: return null
+    if (!app.resound.AppGraph.isScreenTimeReady) return null
     val on by app.resound.AppGraph.screenTimeSettings.eventInUse.collectAsStateWithLifecycle()
-    if (!on) return
-    val use = remember(day, event.startAt, event.endAt) { app.resound.screentime.ScreenTimeView.inUse(day.sessions, event.startAt, event.endAt) } ?: return
-    val c = Rs.colors
-    Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(phoneTint(c)))
-        Text("  当时在用 ${use.name} ${use.minutes} 分", style = RsType.caption, color = c.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (!on) return null
+    val use = remember(day, event.startAt, event.endAt) { app.resound.screentime.ScreenTimeView.inUse(day.sessions, event.startAt, event.endAt) } ?: return null
+    return use.name to use.minutes
+}
+
+/** 最多占这一行剩余宽度的几成；短的按实际宽度 */
+private fun Modifier.atMost(fraction: Float) = layout { measurable, constraints ->
+    val p = measurable.measure(constraints.copy(minWidth = 0, maxWidth = (constraints.maxWidth * fraction).toInt()))
+    layout(p.width, p.height) { p.place(0, 0) }
+}
+
+/** 在哪、听到什么、在用什么，合成一行小字：“📍 在家 · 脚步 · 微信 6 分”。有什么写什么。 */
+@Composable
+internal fun EventContextLine(place: String?, env: String?, app: Pair<String, Int>?, modifier: Modifier = Modifier) {
+    if (place == null && env == null && app == null) return
+    @Composable fun androidx.compose.foundation.layout.RowScope.part(text: String, width: Modifier = Modifier) =
+        Text(text, style = RsType.caption, color = Rs.colors.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = width.then(Modifier.alignByBaseline()))
+    Row(modifier) {
+        // 放不下时先缩短环境声，其次应用名；地点和时长尽量留全
+        if (place != null) part("📍 $place", Modifier.atMost(if (env == null && app == null) 1f else 0.42f))
+        if (env != null) {
+            if (place != null) part(" · ")
+            part(env, Modifier.weight(1f, fill = false))
+        }
+        if (app != null) {
+            if (place != null || env != null) part(" · ")
+            part(app.first, Modifier.atMost(if (env == null) 0.75f else 0.5f))
+            part(" ${app.second} 分")
+        }
     }
 }
 
@@ -1071,18 +1156,32 @@ internal fun EventSheet(event: MemoryEvent, memory: MemoryRepository, onClose: (
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Text(shown.summary, style = RsType.body, color = c.text)
+            if (shown.summary.isNotBlank()) Text(shown.summary, style = RsType.body, color = c.text)
             app.resound.ui.context.EventPlaceLine(shown, Modifier.padding(top = 14.dp))
             app.resound.ui.envsound.EventEnvDetail(shown, Modifier.padding(top = 14.dp))
 
+            // 专题合成的事：要点就是全场重点，下面接完整的章节笔记
+            val topic = if (!app.resound.AppGraph.isTopicsReady) null else {
+                val day = remember(event.id) { java.time.Instant.ofEpochMilli(event.startAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }
+                remember(day) { app.resound.AppGraph.topics.observeDay(day.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = emptyList()).value
+                    .firstOrNull { it.eventId == event.id && it.status != app.resound.topic.TopicStatus.Cancelled }
+            }
+            val skills = remember { app.resound.ui.skills.skillRepo() }
+            val topicCard = topic?.cardId?.let { id -> remember(id) { skills.card(id) }.collectAsStateWithLifecycle(initialValue = null).value }
+            val chaptered = topicCard?.values?.get(app.resound.topic.core.TopicNotesCard.CHAPTERS)?.items?.isNotEmpty() == true
             if (shown.points.isNotEmpty()) {
-                SheetSection("要点")
+                SheetSection(if (chaptered) "重点" else "要点")
                 shown.points.forEach { p ->
                     Row(Modifier.padding(vertical = 3.dp)) {
                         Box(Modifier.padding(top = 8.dp, end = 10.dp).size(5.dp).clip(CircleShape).background(c.accent))
                         Text(p, style = RsType.body, color = c.text)
                     }
                 }
+            }
+
+            if (topicCard != null && chaptered) {
+                SheetSection("章节笔记")
+                app.resound.ui.skills.TopicChapters(topicCard, app.resound.ui.skills.quoteOpener(onClose))
             }
 
             val eventItems = liveEvent?.items.orEmpty()
@@ -1163,9 +1262,6 @@ internal fun EventSheet(event: MemoryEvent, memory: MemoryRepository, onClose: (
                 style = RsType.caption, color = c.critical, modifier = Modifier.padding(top = 6.dp))
             // 专题：这件事是专题合成的就能看纪要；否则可事后设为专题（可连带前后几件）
             if (app.resound.AppGraph.isTopicsReady) androidx.compose.foundation.text.selection.DisableSelection {
-                val day = remember(event.id) { java.time.Instant.ofEpochMilli(event.startAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }
-                val topic = remember(day) { app.resound.AppGraph.topics.observeDay(day.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = emptyList()).value
-                    .firstOrNull { it.eventId == event.id && it.status != app.resound.topic.TopicStatus.Cancelled }
                 Spacer(Modifier.height(12.dp))
                 Text(if (topic != null) "${topic.kind.title}专题 · 查看纪要 ›" else "设为专题（可连带前后几件事合成一件）›",
                     style = RsType.subhead.copy(fontWeight = FontWeight.Medium), color = c.accent,
@@ -1378,11 +1474,20 @@ internal fun ItemSheet(opened: MemoryItem, memory: MemoryRepository, onOpenEvent
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            // 加到手机日历：打开系统日历的新建日程，填好标题、时间、备注；没定日子的先选日子
+            // 加到手机日历（卡 296）：已经由涛声加过的，改成“在日历中查看”，不会重复加；
+            // 有日历权限时直接写进日历，没有时打开系统日历的新建页；没定日子的先选日子
             if (task && item.status != ItemStatus.Ignored) {
                 val ctx = androidx.compose.ui.platform.LocalContext.current
-                ActionChip(if (item.dueAt != null) "📅 加到手机日历" else "📅 选日子后加到手机日历", ChipTone.AccentSoft, Modifier.fillMaxWidth()) {
-                    app.resound.ui.items.SystemCalendar.add(ctx, item)
+                val eventId = app.resound.calendar.CalendarLinks.all(ctx)[item.id]
+                if (eventId != null) ActionChip("📅 在日历中查看", ChipTone.AccentSoft, Modifier.fillMaxWidth()) {
+                    // 打不开多半是日历里已删掉：去掉记录，按钮变回“加到手机日历”，可以重新加
+                    if (!app.resound.calendar.PhoneCalendar.view(ctx, eventId)) {
+                        app.resound.calendar.CalendarLinks.remove(ctx, listOf(item.id))
+                        android.widget.Toast.makeText(ctx, "日历里找不到这条了，可以重新加", 0).show()
+                    }
+                }
+                else ActionChip(if (item.dueAt != null) "📅 加到手机日历" else "📅 选日子后加到手机日历", ChipTone.AccentSoft, Modifier.fillMaxWidth()) {
+                    app.resound.ui.items.addOneToCalendar(ctx, item)
                 }
                 Spacer(Modifier.height(10.dp))
             }

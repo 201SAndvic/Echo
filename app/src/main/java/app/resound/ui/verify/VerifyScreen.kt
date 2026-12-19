@@ -95,7 +95,7 @@ import java.util.Locale
 
 /**
  * 录音与后台页（11-12 精简）：状态、停录时段、录音来源（设备改成一行入口）、导入、后台。
- * 统计、守护记录、麦克风占用、导出收进“高级与诊断”；外接设备有自己的页。
+ * 统计、守护记录、麦克风占用、导出收进“高级与诊断”；硬件设备有自己的页。
  */
 @Composable
 fun VerifyScreen(
@@ -109,7 +109,7 @@ fun VerifyScreen(
     // 设置搜索命中时先滚到对应区块（区块自己再亮一下描边）
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val order = buildList {
-        add(listOf("permissions", "pause-length", "playback"))
+        add(listOf("permissions", "pause-length"))
         if (g.isQuietScheduleReady) add(listOf("quiet"))
         if (g.isInputsReady) add(listOf("input"))
         if (g.isDevicesReady) add(emptyList())
@@ -125,14 +125,14 @@ fun VerifyScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
-        item { Box(Modifier.settingsAnchor("permissions", "pause-length", "playback")) { StatusCard(capture) } }
+        item { Box(Modifier.settingsAnchor("permissions", "pause-length")) { StatusCard(capture) } }
         // 卡 210：录音存多久、打包导出属于录音本身，从“语音转写”挪来
         if (app.resound.AppGraph.isOriginalAudioReady || app.resound.AppGraph.isRecordingPackerReady)
             item { Box(Modifier.settingsAnchor("audio-retention", "recording-pack")) { RecordingStoreSection() } }
         if (g.isQuietScheduleReady) item { Box(Modifier.settingsAnchor("quiet")) { QuietSection(g.quietSchedule) } }
         if (g.isInputsReady) item { Box(Modifier.settingsAnchor("input")) { InputSection(g.inputs) } }
         if (g.isDevicesReady) item {
-            LinkRow("外接设备", devicesSummary()) { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Devices) }
+            LinkRow(app.resound.ui.settings.SettingsPage.Devices.title, devicesSummary()) { app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Devices) }
         }
         if (g.isVoiceInputReady) item { Box(Modifier.settingsAnchor("voice-input")) { VoiceInputSection(g.voiceInput) } }
         if (g.isFolderImportReady) item { Box(Modifier.settingsAnchor("folder-import")) { FolderImportSection(g.folderImports) } }
@@ -143,7 +143,7 @@ fun VerifyScreen(
     }
 }
 
-/** 外接设备页：原来夹在“录音与后台”里，11-12 单独成页 */
+/** 硬件设备页：原来夹在“录音与后台”里，11-12 单独成页 */
 @Composable
 fun DevicesPage(bottomPadding: androidx.compose.ui.unit.Dp) {
     val c = Rs.colors
@@ -157,7 +157,7 @@ fun DevicesPage(bottomPadding: androidx.compose.ui.unit.Dp) {
     }
 }
 
-/** 设置首页和录音页上“外接设备”一行右侧的状态：“TaoEcho 已连接”“未连接”“已添加 2 个” */
+/** 设置首页和录音页上“硬件设备”一行右侧的状态：“TaoEcho 已连接”“未连接”“已添加 2 个” */
 @Composable
 fun devicesSummary(): String {
     if (!app.resound.AppGraph.isInputsReady) return "未连接"

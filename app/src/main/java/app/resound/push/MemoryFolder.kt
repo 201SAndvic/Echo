@@ -64,7 +64,7 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
             appendLine("#### ${field.label}")
             when (field.type) {
                 FieldType.Text, FieldType.Paragraph -> appendLine(v.text.orEmpty())
-                FieldType.Bullets -> v.items.forEach { appendLine("- $it") }
+                FieldType.Bullets -> v.grouped({ "\n##### $it" }) { "- ${v.items[it]}" }.forEach { appendLine(it) }
                 FieldType.Checklist -> v.items.forEachIndexed { i, text -> appendLine("- [${if (v.checked.getOrNull(i) == true) "x" else " "}] $text") }
                 FieldType.Quotes -> v.quotes.forEach { q -> appendLine("> ${time(q.at)} · ${q.speaker ?: "某人"}：${q.text.replace("\n", "\n> ")}") }
                 FieldType.Number -> appendLine("${v.number ?: ""} ${v.unit.orEmpty()}")
@@ -75,16 +75,15 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
     }
     data class Catalog(val files: Map<String, String>, val dayPaths: Set<String>)
 
-    suspend fun catalog(input: PushSnapshot, s: PushSubscription): Catalog =
-        EnvSoundPresentation.prefetched(input.events) { generateFiles(input, s) }
-    private suspend fun generateFiles(input: PushSnapshot, s: PushSubscription): Catalog {
+    suspend fun catalog(input: PushSnapshot, s: PushSubscription): Catalog {
         val data = input.validated()
         val files = sortedMapOf<String, String>()
         val events = data.documentEvents(s)
         val days = dates(data, s)
         val dayPaths = days.mapTo(mutableSetOf(), ::dailyPath)
         data.lines.map { date(it.startAt) }.filter { it in days }.forEach { dayPaths.add(transcriptPath(it)) }
-        files.putAll(weekly(data.reviews.filter { it.type != "daily" }))
+        val weeklyReviews = data.reviews.filter { it.type != "daily" }
+        if (weeklyReviews.isNotEmpty()) files.putAll(EnvSoundPresentation.prefetched(data.events) { weekly(weeklyReviews) })
         if (s.layout == FolderLayout.ByCategory) {
             files["recent-days-index.md"] = card("索引", "最近30天", "每天一行", "最近 30 天", 30, (0L..29L).map { today.minusDays(it) }.joinToString("\n") { d ->
                 val es = events.filter { date(it.startAt) == d }
@@ -103,6 +102,8 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
             | daily/ | 每日回顾、时间线、条目、卡片 | 按订阅触发 |
             | weekly/ | 每周回顾 | 回顾生成后 |
             | transcripts/ | 原话（仅开启时） | 按订阅触发 |
+            ${if (!s.legacyTiming && s.records.isNotEmpty() && s.recordsTiming is PushTiming.Yesterday)
+                "| summaries/ | 每日回顾、技能卡片 | 生成后独立写入 |" else ""}
             ${if (s.layout == FolderLayout.ByCategory) (
                 "| recent-days-index.md | 最近30天导航 | 同步时 |\n" +
                     "| starred-highlights.md | 重点与进展 | 同步时 |\n" +
@@ -195,7 +196,7 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
         return Sections(title, es.size + items.size + cs.size + rs.size, body, transcript)
     }
 
-    data class CategoryRow(val path: String, val date: LocalDate, val at: Long, val id: Long, val body: String)
+    data class CategoryRow(val path: String, val date: LocalDate, val at: Long, val id: Long, val body: String, val done: LocalDate? = null)
 
     fun categoryPaths(s: PushSubscription): Set<String> = buildSet {
         if (RecordKind.Starred in s.records) add("starred-highlights.md")
@@ -204,7 +205,7 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
         if (RecordKind.Decisions in s.records) add("decisions-and-facts.md")
     }
 
-    fun categoryRows(data: PushSnapshot, s: PushSubscription): List<CategoryRow> = buildList {
+    fun categoryRows(data: PushSnapshot, s: PushSubscription, keepExpired: Boolean = false): List<CategoryRow> = buildList {
         if (RecordKind.Starred in s.records) for (event in data.events.filter { it.starred }) {
             val day = date(event.startAt)
             add(CategoryRow("starred-highlights.md", day, event.startAt, event.id,
@@ -220,7 +221,11 @@ internal class MemoryFolder(private val today: LocalDate, private val zone: Zone
             } ?: continue
             val day = date(entry.createdAt)
             val path = if (name != "todos-and-appointments.md" && day < cutoff) "archive/${day.year}/$name" else name
-            add(CategoryRow(path, day, entry.createdAt, entry.id, item(entry, data)))
+            // 日文档永久保留完成记录。只有当前待办汇总随日期滚动。
+            val done = if (name == "todos-and-appointments.md" && entry.status == "Done")
+                entry.doneAt?.let(::date) ?: continue else null
+            if (keepExpired || done == null || done >= today.minusDays(29))
+                add(CategoryRow(path, day, entry.createdAt, entry.id, item(entry, data), done))
         }
     }
 

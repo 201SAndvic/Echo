@@ -16,7 +16,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.security.MessageDigest
@@ -37,6 +36,7 @@ class OfficialCloudAsrTest {
         val settings = Settings()
         val paths = mutableListOf<String>()
         val uploads = mutableListOf<Pair<String, String>>()
+        val runs = mutableListOf<String?>()
         val bytes = byteArrayOf(0, 1, -128, -1)
         var entries = "[]"
         var processorsRevision = "p1"
@@ -49,13 +49,16 @@ class OfficialCloudAsrTest {
         var locals = 0
         val local = AsrResult(listOf(AsrSentence(0, 900, "本地", null)), 1500, null)
         private var nonce = 0
+        var lost = false
         private val identity = object : OfficialIdentity {
-            override fun registeredId() = "phone"
-            override fun registration(challenge: String): JsonObject = error("设备已经注册")
-            override fun remember(deviceId: String) = Unit
+            override val registered = true
+            override suspend fun resolve(registrar: OfficialRegistrar, startNew: Boolean): OfficialDevice {
+                if (lost) throw OfficialException(OfficialError.IdentityLost)
+                return OfficialDevice("phone", ::sign)
+            }
             override fun nonce() = "nonce-${++nonce}"
             override fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
-            override fun sign(bytes: ByteArray) = sha256(bytes).toHexString()
+            fun sign(bytes: ByteArray) = sha256(bytes).toHexString()
         }
         var deviceWallet = """{"trialMillicredits":0,"paidMillicredits":1000,"revision":1,"trialClaimed":true}"""
         private val engine = MockEngine { request ->
@@ -83,6 +86,7 @@ class OfficialCloudAsrTest {
                     val random = headers["X-TS-Nonce"]!!
                     assertEquals(identity.sign(officialSigningBytes("POST", path, time, random, bytes, identity::sha256)), headers["X-TS-Signature"])
                     uploads += path to random
+                    runs += headers["X-TS-Run"]
                     if (clockSkew && uploads.size == 1) {
                         respond("""{"error":{"code":"CLOCK_SKEW","serverTime":89001000}}""", HttpStatusCode.Unauthorized)
                     } else if (error != null) {
@@ -120,6 +124,19 @@ class OfficialCloudAsrTest {
         override fun close() = http.close()
     }
 
+    @Test fun lostIdentityNeedsUserAndFallsBackBeforeReadingAudio() = runTest {
+        FakeServer().use { server ->
+            server.lost = true
+            assertEquals(server.local, server.recognize())
+            val error = server.cloud.lastFallback.value!!.identityError!!
+            assertEquals(OfficialError.IdentityLost, error)
+            assertTrue(error.needsUser)
+            assertFalse(error.retryable)
+            assertEquals(0, server.reads)
+            assertTrue(server.uploads.isEmpty())
+        }
+    }
+
     @Test fun signedRawAudioAndReceiptSurviveClockSkewWithSameRequestId() = runTest {
         FakeServer().use { server ->
             server.clockSkew = true
@@ -139,6 +156,15 @@ class OfficialCloudAsrTest {
             server.error = OfficialError.InsufficientCredits
             assertEquals(server.local, server.recognize())
             server.assertFallback(OfficialAsrFallbackReason.InsufficientCredits)
+        }
+    }
+
+    @Test fun liveAudioIsGroupedByDayAndFilesKeepTheirOwnRun() = runTest {
+        FakeServer().use { server ->
+            server.recognize()
+            kotlinx.coroutines.withContext(LedgerRun("0123456789abcdef", "import_asr", RunAction.Manual)) { server.recognize() }
+            assertEquals(listOf("""{"id":"asr-day-0000082800000","action":"auto"}""",
+                """{"id":"0123456789abcdef","name":"import_asr","action":"manual"}"""), server.runs)
         }
     }
 

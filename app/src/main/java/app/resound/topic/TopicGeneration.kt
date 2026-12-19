@@ -6,6 +6,7 @@ import app.resound.diagnostics.FailureNotes
 
 // 与安卓 DigestPrompt 适配器同名，core ParsedEvent 保留全限定名。
 import app.resound.digest.core.MemoryEventData
+import app.resound.topic.core.NotesMode
 import app.resound.topic.core.TopicGenerationRules
 
 import app.resound.data.writeTransaction
@@ -32,14 +33,17 @@ internal class TopicGenerator(
     now: () -> Long = System::currentTimeMillis,
     appName: String = "Echo",
     private val marks: (suspend (Long, Long) -> List<app.resound.marks.MarkRow>)? = null,
+    userRules: () -> String = { "" },
+    mode: NotesMode = NotesMode.Topic,
 ) {
-    val blocks = app.resound.topic.core.TopicBlockGenerator(template, { importTemplate(ImportKind.valueOf(it.name)) },
+    val blocks = app.resound.topic.core.TopicBlockGenerator(template, { importTemplate(ImportKind.valueOf(it.name)).first },
         { system, user -> request(system, user).content }, hotwords, now,
-        { kotlinx.datetime.TimeZone.of(ZoneId.systemDefault().id) }, appName)
-    suspend fun context(block: app.resound.topic.core.TopicBlock, lines: List<TranscriptLineEntity>): String {
-        val stored = marks?.invoke(block.startAt, block.endAt).orEmpty()
-        return app.resound.marks.MarkPrompt.context(stored, lines.map { it.snapshot() }, true)
-    }
+        { kotlinx.datetime.TimeZone.of(ZoneId.systemDefault().id) }, appName, userRules, mode)
+    fun processor(id: Long, checkpoints: TopicCheckpointStore, clock: () -> Long) =
+        app.resound.topic.core.TopicBlockProcessor(id, checkpoints, blocks, ::topicHash, ::topicFailure, ::delay, clock,
+            { java.time.Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) })
+
+    suspend fun marks(block: app.resound.topic.core.TopicBlock) = marks?.invoke(block.startAt, block.endAt).orEmpty()
     companion object {
         val SCRIPT_PROMPT get() = TopicGenerationRules.SCRIPT_PROMPT
         fun scriptSize(text: String) = TopicGenerationRules.scriptSize(text)
@@ -77,14 +81,15 @@ internal class TopicEngine(
             val active = app.resound.topic.core.TopicBlocks.active(g.row.status)
             var processor: app.resound.topic.core.TopicBlockProcessor? = null
             try {
+                val includesPhone = TopicSources.includes(g.row.sources, null)
                 val lines = dao.lines(g.row.id)
                 val checkpoint = checkpoints.read(g.row.id)
                 // 已完成专题：没有新原话就不动（新旧版都一样），不因升级、改字或认人自动重做整段。
                 if (g.row.status == "Done" && lines.none { it.eventId != g.row.eventId || it.digestedAt == null }) continue
                 val source = topicSource(g, lines)
                 val blocks = app.resound.topic.core.TopicBlocks.timeline(g.snapshot(), now())
-                val contexts = blocks.associate { it.index to generator.context(it, lines.filter { l -> it.contains(l.startAt) }) }
-                val inputKey = topicHash(source + generator.blocks.promptKey(g.snapshot()) + generator.blocks.words(g.snapshot()).toString() + contexts.toString())
+                val marks = blocks.associate { it.index to generator.marks(it) }
+                val inputKey = topicHash(source + generator.blocks.promptKey(g.snapshot()) + generator.blocks.words(g.snapshot()).toString() + marks.toString())
                 if (g.row.status == "Done" && checkpoint?.progress?.finished == true && checkpoint.source == inputKey) continue
                 // 已完成且输入没变的专题到此跳过；逐段认人状态、保留项等只在真要整理时才读（每段转写完都会触发一轮，旧做法每次把所有已完成专题逐段查一遍）。
                 val segments = dao.segments(g.row.id, now())
@@ -96,18 +101,17 @@ internal class TopicEngine(
                     segment.id, segment.startAt, segment.endAt, segment.status, if (segment.id in voicePending) 1 else 0) }
                 val retained = dao.items(g.row.retainedIds()).filterNot { it.deleted }
                 val ignored = (db.memory().ignoredForDigest(now() - 60L * 86_400_000) + retained.filter { it.status in setOf("Done", "Ignored") }).distinctBy { it.id }
-                processor = app.resound.topic.core.TopicBlockProcessor(g.row.id, checkpoints, generator.blocks, ::topicHash, ::topicFailure, ::delay, now,
-                    { java.time.Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) })
+                processor = generator.processor(g.row.id, checkpoints, now)
                 var announced = false
                 val outcome = processor.run(g.snapshot(), lines.map { it.snapshot() }, segmentStates,
-                    { block -> block.ranges.any { recordingPending(it.startAt, it.endAt) } }, network,
+                    { block -> includesPhone && block.ranges.any { recordingPending(it.startAt, it.endAt) } }, network,
                     {
                         val latestRetained = dao.items((dao.get(g.row.id)?.row ?: g.row).retainedIds()).filterNot { it.deleted }
                         val latestUnfinished = (db.memory().unfinishedForDigest() + latestRetained.filter { it.status !in setOf("Done", "Ignored") }).distinctBy { it.id }
                         val latestIgnored = (db.memory().ignoredForDigest(now() - 60L * 86_400_000) + latestRetained.filter { it.status in setOf("Done", "Ignored") }).distinctBy { it.id }
                         DigestPrompt.withTodoContext("", latestUnfinished, latestIgnored)
                     },
-                    { block, _ -> contexts.getValue(block.index) },
+                    { block -> marks.getValue(block.index) },
                     db.transcribe().unseparated(lines.map { it.segmentId }.distinct()).toSet(), onWork = {
                         if (!active && !announced) {
                             db.writeTransaction {
@@ -121,7 +125,7 @@ internal class TopicEngine(
                     })
                 pending = pending || outcome.waiting
                 if (active) continue
-                val finalSummary = outcome.summary ?: continue
+                if (outcome.summary == null) continue
                 val currentCheckpoint = checkpoints.read(g.row.id)
                 if (g.row.status == "Done" && currentCheckpoint?.progress?.finished == true) { processor.finish(inputKey); continue }
                 val claimed = db.writeTransaction {
@@ -131,30 +135,27 @@ internal class TopicEngine(
                 }
                 if (!claimed) continue
                 val acceptedIds = outcome.acceptedIds
-                val result = TopicOutput(outcome.event(g.snapshot(), now).android(), outcome.items.map { it.android() }, finalSummary.card?.android())
+                val result = outcome.output(g.snapshot(), now)
                 val saved = db.writeTransaction {
                     val latest = dao.get(g.row.id) ?: return@writeTransaction false
                     if (latest.row.revision != revision || latest.row.status != "Summarizing") return@writeTransaction false
                     if (topicSource(latest, dao.lines(g.row.id)) != source || dao.segments(g.row.id, now()) != segments ||
-                        (currentCheckpoint?.skipWaiting != true && latest.spans.any { recordingPending(it.startAt, it.endAt ?: now()) })) {
+                        (includesPhone && currentCheckpoint?.skipWaiting != true && latest.spans.any { recordingPending(it.startAt, it.endAt ?: now()) })) {
                         dao.update(latest.row.copy(status = "Ended")); pending = true; return@writeTransaction false
                     }
                     val previousEvent = latest.row.eventId?.let { db.memory().event(it) }
                     val replacement = repository.releaseGenerated(latest)
                     val existing = (dao.items(replacement.retainedIds()) + db.memory().protectedItems() + db.memory().unfinishedForDigest() + ignored).distinctBy { it.id }
-                    val updated = result.event.withPeopleEdits(listOfNotNull(previousEvent))
-                    val corrections = updated.nameChanges()
-                    val eventId = db.memory().insertEvent(updated.copy(starred = replacement.starred,
-                        starredAt = if (replacement.starred) previousEvent?.starredAt ?: now() else null))
-                    dao.attachItems(replacement.retainedIds(), eventId)
-                    val items = result.items.filterNot { item -> existing.any { old ->
-                        (old.category == item.category || old.category in setOf("待办", "约定", "备忘") && item.category in setOf("待办", "约定", "备忘")) &&
-                            (item.lineId != null && old.lineId == item.lineId || ImportTodoMerge.same(old.content, item.content))
-                    } }.map { item -> item.pendingEntity(eventId, now()).correctWho(corrections) }
-                    db.memory().insertDistinctDigestItems(items.filterNot { it.hasOtherTodoOwner() }, emptySet(), now())
-                    db.memory().assignLines(acceptedIds, eventId)
-                    db.memory().markDigested(acceptedIds, now())
-                    val cardId = result.card?.let { db.skills().save(it) }
+                    val event = result.event.withPeopleEdits(listOfNotNull(previousEvent)).copy(starred = replacement.starred,
+                        starredAt = if (replacement.starred) previousEvent?.starredAt ?: now() else null)
+                    val (eventId, cardId) = db.saveSession(result.copy(event = event), acceptedIds, now) { id, rows ->
+                        dao.attachItems(replacement.retainedIds(), id)
+                        val items = rows.filterNot { item -> existing.any { old ->
+                            (old.category == item.category || old.category in setOf("待办", "约定", "备忘") && item.category in setOf("待办", "约定", "备忘")) &&
+                                (item.lineId != null && old.lineId == item.lineId || ImportTodoMerge.same(old.content, item.content))
+                        } }
+                        db.memory().insertDistinctDigestItems(items.filterNot { it.hasOtherTodoOwner() }, emptySet(), now())
+                    }
                     dao.update(replacement.copy(eventId = eventId, cardId = cardId, status = "Done", error = null))
                     true
                 }
@@ -184,3 +185,26 @@ private fun MemoryEventData.android() = MemoryEventEntity(id = id, startAt = sta
     pointsJson = pointsJson, peopleJson = peopleJson, place = place, emotion = emotion, intensity = intensity, important = important, deleted = deleted,
     createdAt = createdAt, model = model, starred = starred, starredAt = starredAt, editedAt = editedAt, originalTitle = originalTitle, originalSummary = originalSummary,
     originalPointsJson = originalPointsJson)
+
+internal fun app.resound.topic.core.TopicBlockRun.output(group: app.resound.topic.core.TopicGroup, now: () -> Long) =
+    TopicOutput(event(group, now).android(), items.map { it.android() }, requireNotNull(summary).card?.android())
+
+/** 必须和入口自己的版本检查、旧结果替换、状态写回共用事务。 */
+internal suspend fun CaptureDatabase.saveSession(
+    result: TopicOutput, lines: List<Long>, now: () -> Long,
+    bindCard: (SkillCardRow, Long) -> SkillCardRow = { card, _ -> card },
+    saveItems: suspend (Long, List<MemoryItemEntity>) -> Unit,
+): Pair<Long, Long?> {
+    val event = result.event
+    val id = if (event.id == 0L) memory().insertEvent(event) else {
+        memory().writeEvent(event)
+        event.id
+    }
+    val corrections = event.nameChanges()
+    saveItems(id, result.items.map { it.pendingEntity(id, now()).correctWho(corrections) })
+    for (chunk in lines.chunked(500)) {
+        memory().assignLines(chunk, id)
+        memory().markDigested(chunk, now())
+    }
+    return id to result.card?.let { skills().save(bindCard(it, id)) }
+}

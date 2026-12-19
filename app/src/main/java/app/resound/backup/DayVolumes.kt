@@ -88,7 +88,7 @@ internal object DayVolumes {
                 val declared = entries(manifest.getJSONArray("files"))
                 require(declared.map { it.getString("path") }.toSet() + "manifest.json" == dir.walkTopDown().filter { it.isFile }.map { it.relativeTo(dir).invariantSeparatorsPath }.toSet())
                 declared.forEach { verifyFile(File(dir, it.getString("path")), it) }
-                BackupSettings.validate(JSONObject(File(dir, "settings.json").readText()), JSONObject(File(dir, "secrets.json").readText()))
+                BackupSettings.validate(JSONObject(File(dir, "settings.json").readText()), BackupSettings.secrets(File(dir, "secrets.json").readText()))
                 states += State(manifest, dir, file.length())
             } catch (e: Exception) { failure = e }
         }
@@ -120,7 +120,8 @@ internal object DayVolumes {
         }
     }
     fun sync(context: Context, database: CaptureDatabase, store: VolumeStore, work: File, passphrase: String?,
-        at: Long = System.currentTimeMillis(), rememberTarget: Boolean = true, checkActive: ()->Unit = {}): BackupSummary {
+        at: Long = System.currentTimeMillis(), rememberTarget: Boolean = true, checkActive: ()->Unit = {},
+        repair: Set<String> = emptySet()): BackupSummary {
         work.mkdirs()
         val old = try { readState(store, work, passphrase) } catch (e: BackupFailure) {
             // 改口令后无法解开旧状态：重新生成全部本机日分卷；不依赖本机缓存。
@@ -140,20 +141,27 @@ internal object DayVolumes {
         val encrypted = passphrase != null
         val target = old?.manifest?.optString("target")?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
         val token = UUID.randomUUID().toString()
-        // 导入时间、提取项归属和事件策略使用行外元数据，旧读取器可忽略。
-        val version = if (CaptureDatabase.VERSION in 47..50) 46 else CaptureDatabase.VERSION
-        val compatible = old?.takeIf { it.encrypted == encrypted && it.manifest.getInt("schema") == version }
+        // 日卷版本只反映读取 values 所需的最低结构。52 版的四个字段都在行外。
+        val version = if (CaptureDatabase.VERSION in 47..52) 46 else CaptureDatabase.VERSION
+        val compatible = old?.takeIf { it.encrypted == encrypted && it.manifest.getInt("schema") <= CaptureDatabase.VERSION }
         val featureRoot = File(context.applicationInfo.dataDir, BackupArchive.FEATURES)
         val sealed = app.resound.voiceprint.FeatureChanges.drain(featureRoot) { names ->
             runBlocking { DayVolumeJournal.seal(database, names) }
         }
-        val (window, rows) = runBlocking {
+        val (window, rows, stateVersion) = runBlocking {
             database.useReaderConnection { connection ->
                 connection.deferredTransaction {
-                    val window = DayVolumeJournal.window(this, target, compatible?.manifest?.optString("checkpoint").orEmpty(), sealed)
-                    window to DayVolumeRows.write(File(work, "rows"), window.dates, window.stateChanged, checkActive) { sql, args, read ->
+                    val changes = DayVolumeJournal.window(this, target, compatible?.manifest?.optString("checkpoint").orEmpty(), sealed)
+                    val days = old?.let { entries(it.days) }.orEmpty().filter { it.getString("path") in repair }
+                        .map { it.getString("date") }
+                    val window = changes.copy(dates = changes.dates?.plus(days),
+                        featureNames = changes.featureNames.takeUnless { repair.any { path -> path.startsWith("features/") } })
+                    // 日期卷仍兼容 46。状态卷含新表时，旧版不能插入，清单必须声明 51。
+                    val hasOthers = usePrepared("SELECT 1 FROM voiceprint_others LIMIT 1") { it.step() }
+                    val files = DayVolumeRows.write(File(work, "rows"), window.dates, window.stateChanged, checkActive) { sql, args, read ->
                         usePrepared(sql) { it.bindArguments(args); read(it) }
                     }
+                    Triple(window, files, if (hasOthers) maxOf(51, version) else version)
                 }
             }
         }
@@ -268,7 +276,7 @@ internal object DayVolumes {
             removedRecoveries +
             stateName(!encrypted) + if (at - startedAt >= WEEK)
                 store.legacy().filter { it.startsWith("resound-") && BackupNames.metadata(it) != null } else emptyList()).toSet() - liveRecoveries
-        val manifest = JSONObject().put("format", FORMAT).put("schema", version).put("at", at)
+        val manifest = JSONObject().put("format", FORMAT).put("schema", stateVersion).put("at", at)
             .put("target", target).put("checkpoint", token).put("startedAt", startedAt).put("encrypted", encrypted)
             .put("includesSecrets", true).put("uploadedPayloadBytes", uploaded).put("days", JSONArray(entries(days).sortedBy { it.getString("date") })).put("features", features)
             .put("pendingDeletes", JSONArray(cleanup.sorted()))

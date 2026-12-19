@@ -52,7 +52,7 @@ import app.resound.ui.theme.Rs
 import app.resound.ui.theme.RsType
 import app.resound.ui.verify.RsCard
 
-const val HOMEPAGE_URL = "https://github.com/0xCoach/TaoSheng"
+const val HOMEPAGE_URL = "https://github.com/201SAndvic/Echo"
 
 /** README 的摘要；内容写在 App 里，没网也能看 */
 private val HIGHLIGHTS = listOf(
@@ -112,6 +112,7 @@ fun AboutPage(version: String?, bottom: Dp) {
         AboutCard("隐私") {
             Text("本机识别在手机上处理录音。启用云端转写时，音频会发送给你选的转写服务；启用模型整理时，相关文字会发送给模型供应商。密钥由系统密钥库保护。",
                 style = RsType.body, color = c.text)
+            RelatedSetting("改原录音保留几天", SettingsPage.Capture, "audio-retention")
         }
 
         AboutCard("更新日志") {

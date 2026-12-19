@@ -20,9 +20,13 @@ import app.resound.importer.AndroidFolderImports
 import app.resound.audio.*
 import app.resound.data.HeartbeatEntity
 import app.resound.data.AppPowerEntity
+import app.resound.screentime.PlaybackListenerService
+import app.resound.night.NightPresentation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -41,6 +45,9 @@ class CaptureService : Service() {
     private val controller get() = app.controller
     private var capture: Job? = null
     @Volatile private var speakerPause: Boolean? = null
+    private var speakerSource: PlaybackSource? = null
+    private var lastPlaybackObservation: PlaybackObservation? = null
+    private var playbackRule = PlaybackOverride.Default
     private var resumeTimer: Job? = null
     private var heartbeat: Job? = null
     private var initialized = false
@@ -51,9 +58,14 @@ class CaptureService : Service() {
     private val session = UUID.randomUUID().toString()
     private val micClock = MicOpenClock(SystemClock::elapsedRealtime)
     private val chargeEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var screenInteractive = true
     private val powerReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context?, intent: Intent?) {
-            if (intent?.action != Intent.ACTION_SCREEN_ON) chargeEpoch.incrementAndGet()
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> screenInteractive = true
+                Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+                Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> chargeEpoch.incrementAndGet()
+            }
             if (intent?.action == Intent.ACTION_SCREEN_ON || intent?.action == Intent.ACTION_POWER_CONNECTED) {
                 // 补跑失败不能影响录音服务；下一段录音或周期转写会兜底
                 scope.launch(Dispatchers.IO) { runCatching { app.resumeWaitingTranscriptionBatch(intent.action) } }
@@ -78,35 +90,70 @@ class CaptureService : Service() {
     private var nightCapture: app.resound.night.NightCapture? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun observePlayback() {
+        // 持续外放时每秒复查来源，复用最近的观测，系统播放状态由监视器按回调和兜底检查更新。
+        val observations = AppGraph.playback.observations.transformLatest { observation ->
+            emit(observation)
+            while (observation.state.speakerPlaying) {
+                delay(1_000)
+                emit(observation)
+            }
+        }
+        combine(observations, PlaybackListenerService.activeSources, AppGraph.playbackSettings.preferences) {
+            observation, sessions, prefs ->
+            val at = System.currentTimeMillis()
+            val elapsed = SystemClock.elapsedRealtime()
+            val audible = observation.state.speakerPlaying
+            val attribution = if (audible) {
+                val media = resolvePlaybackSource(sessions, null, elapsed)
+                if (media.sessionKey != null) media
+                else resolvePlaybackSource(emptyList(), app.foregroundPlayback.current(at), elapsed)
+            } else null
+            val source = attribution?.source
+            val previous = speakerSource
+            speakerSource = source
+            lastPlaybackObservation = observation
+            playbackRule = prefs.rule(source?.pkg)
+            val before = app.playbackSession.canRemember
+            val identity = attribution?.sessionKey ?: source?.let { "${it.kind}:${it.pkg.orEmpty()}" }
+            app.playbackSession.update(observation.state.playing, audible, identity, playbackRule, at)
+            if (initialized && before != app.playbackSession.canRemember) refreshOngoing()
+            source?.pkg?.let { pkg ->
+                runCatching { AppGraph.playbackApps.record(pkg, at, source != previous) }.onFailure {
+                    FailureNotes.record("capture/playback-app-history", it)
+                }
+            }
+            if (AppGraph.isPlaybackHintsReady) runCatching {
+                AppGraph.playbackHints.observe(at, audible, source?.pkg, playbackRule, source?.pkg in prefs.apps)
+            }.onFailure { FailureNotes.record("capture/playback-hints", it) }
+            reportPlayback(at)
+            audible && playbackRule == PlaybackOverride.NoRecord
+        }.stablePlaybackPause().catch { e ->
+            FailureNotes.record("capture/speaker-pause", e)
+            emit(false)
+        }.collect { pause ->
+            speakerPause = pause
+            if (pause) capture?.cancel()
+            if (initialized) commands.trySend(Command(Intent().setAction(RECHECK)))
+        }
+    }
+
+    private fun reportPlayback(at: Long) {
+        val observation = lastPlaybackObservation ?: return
+        runCatching {
+            app.playbackDiagnostics.record(at, observation, speakerSource, playbackRule, controller.status.value.isSpeakerPause)
+        }.onFailure { FailureNotes.record("capture/playback-diagnostics", it) }
+    }
+
     override fun onCreate() {
         super.onCreate()
         nightCapture = (AppGraph.night as? app.resound.night.AndroidNight)?.capture(scope)
         alive = true
         instance = this
         folderImports()?.recordingChanged()
-        // 播放状态取 AppGraph 应用级单例；服务存活期间保持订阅，让回调与轮询保持活跃，
-        // 首次观测包含来源与设置；销毁时订阅随 scope.cancel 一起取消。
-        scope.launch {
-            val current = app.database.invalidationTracker.createFlow("playback_rows").map {
-                app.database.screenTime().openPlaybacks().maxByOrNull { it.lastSeenAt }
-            }
-            kotlinx.coroutines.flow.combine(AppGraph.playback.updates, current,
-                AppGraph.playbackSettings.preferences) { state, row, prefs ->
-                val rule = prefs.rule(row?.pkg)
-                val before = app.playbackSession.canRemember
-                app.playbackSession.update(state.playing, state.speakerPlaying, row?.sessionKey, rule, System.currentTimeMillis())
-                if (initialized && before != app.playbackSession.canRemember) refreshOngoing()
-                state.speakerPlaying && rule == PlaybackOverride.NoRecord
-            }.stablePlaybackPause().catch { e ->
-                // 外放判定出错时照常录音：宁可录到外放，也不能让麦克风一直不开。
-                FailureNotes.record("capture/speaker-pause", e)
-                emit(false)
-            }.collect { pause ->
-                speakerPause = pause
-                if (pause) capture?.cancel()
-                if (initialized) commands.trySend(Command(Intent().setAction(RECHECK)))
-            }
-        }
+        // 服务存活期间保持外放监视订阅，随 scope 取消而注销系统回调。
+        scope.launch { observePlayback() }
         // 3 秒内还没拿到外放状态（系统回调异常等），按“不在外放”开始录音，之后状态到了再按规则暂停。
         scope.launch {
             kotlinx.coroutines.delay(3_000)
@@ -117,8 +164,9 @@ class CaptureService : Service() {
         }
         registerReceiver(powerReceiver, android.content.IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED); addAction(Intent.ACTION_POWER_DISCONNECTED)
-            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF)
         })
+        screenInteractive = getSystemService(PowerManager::class.java).isInteractive
         scope.launch {
             try { for (command in commands) {
                 try { handle(command.intent); command.completion?.complete(Unit) }
@@ -155,7 +203,7 @@ class CaptureService : Service() {
     private suspend fun handle(intent: Intent) {
         if (intent.action == RECHECK && (!initialized || !store.prefs.getBoolean("enabled", false))) return
         if (intent.action == REMEMBER_PLAYBACK) {
-            if (initialized && AppGraph.playback.current.speakerPlaying) app.playbackSession.remember(System.currentTimeMillis())
+            if (initialized && speakerSource != null) app.playbackSession.remember(System.currentTimeMillis())
             refreshOngoing()
             return
         }
@@ -347,8 +395,7 @@ class CaptureService : Service() {
             var timeline: AudioTimeline? = null
             var retryMs = CaptureTuning.MIC_RETRY_MS
             try {
-                // 卡 173：没人看声波时每 200 毫秒读一批，有人看时保持原节奏
-                val readMillis = { CaptureReadPolicy.durationMillis(controller.levelObserved) }
+                val readMillis = { CaptureReadPolicy.durationMillis(screenInteractive, controller.levelObserved) }
                 val source: AudioSource = if (route.device.kind == InputKind.Phone) MicAudioSource(this, micClock::setOpen, readMillis)
                 else if (route.device.kind == InputKind.CardDevice) app.cardDevices.audioSource(route.device.key)
                 else ExternalAudioSource(this, route.device,
@@ -363,7 +410,35 @@ class CaptureService : Service() {
                     var diagnosticAt = SystemClock.elapsedRealtime()
                     var diagnosticPeak = 0f
                     var speechSamples = 0L
-                    source.events().collect { event ->
+                    var sampleAt = 0L
+                    val phone = route.device.kind == InputKind.Phone
+                    val consume = StreamingVad.FrameConsumer { pcm, speech, level ->
+                        if (phone) {
+                            // 一批内连续多帧共享读完时刻，夜间窗口仍以每帧首样本定位。
+                            nightCapture?.accept(pcm, speech, sampleAt)
+                            sampleAt += pcm.size * 1000L / AudioSource.SAMPLE_RATE
+                        }
+                        val cutter = checkNotNull(segmenter)
+                        cutter.accept(pcm, speech, speakerSource)
+                        val next = if (cutter.active) CaptureState.Recording else CaptureState.Listening
+                        // 状态和采样在此线程串行；人声状态切换不改变 running 区间。
+                        if (state != next) { state = next; controller.update(next) }
+                        val showLevel = screenInteractive && controller.levelObserved
+                        val elapsed = if (showLevel || sensitivity.boostDetection) SystemClock.elapsedRealtime() else 0L
+                        if (sensitivity.boostDetection) {
+                            diagnosticPeak = maxOf(diagnosticPeak, level)
+                            if (speech) speechSamples += pcm.size
+                            if (elapsed - diagnosticAt >= 10_000) {
+                                android.util.Log.i("MicSensitivity", "kind=${route.device.kind} peakRms=${String.format(java.util.Locale.US, "%.6f", diagnosticPeak)} speechMs=${speechSamples * 1000 / AudioSource.SAMPLE_RATE}")
+                                diagnosticAt = elapsed; diagnosticPeak = 0f; speechSamples = 0
+                            }
+                        }
+                        if (showLevel) {
+                            levelPeak = maxOf(levelPeak, level)
+                            if (elapsed - levelAt >= 50) { controller.level(levelPeak); levelPeak = 0f; levelAt = elapsed }
+                        } else levelPeak = 0f
+                    }
+                    ((source as? LiveMicSource)?.captureEvents() ?: source.events()).collect { event ->
                         when (event) {
                             is AudioEvent.Busy -> {
                                 // 让出麦克风期间：正在录的片段按正常结束收尾，恢复后从新片段开始计时
@@ -399,29 +474,12 @@ class CaptureService : Service() {
                             zeroAlerted = false; zeroFails = 0
                             CaptureNotifications.cancelSilentMic(this@CaptureService)
                         }
-                        val cutter = segmenter ?: SpeechSegmenter(app.segmentFiles.sink(
-                            timeline?.frameEpochMillis ?: (System.currentTimeMillis() - frame.size * 1000L / AudioSource.SAMPLE_RATE),
-                            timeline?.frameArchiveId ?: source.id, sensitivity.minSpeechSamples),
-                            sensitivity.minSpeechSamples).also { segmenter = it }
-                        vad.accept(frame) { pcm, speech, level ->
-                            if (route.device.kind == InputKind.Phone) nightCapture?.accept(pcm, speech, System.currentTimeMillis() - pcm.size / 16)
-                            cutter.accept(pcm, speech, AppGraph.playback.current.speakerPlaying)
-                            val next = if (cutter.active) CaptureState.Recording else CaptureState.Listening
-                            // 状态和采样在此线程串行；人声状态切换不改变 running 区间。
-                            if (state != next) { state = next; controller.update(next) }
-                            val elapsed = SystemClock.elapsedRealtime()
-                            if (sensitivity.boostDetection) {
-                                diagnosticPeak = maxOf(diagnosticPeak, level)
-                                if (speech) speechSamples += pcm.size
-                                if (elapsed - diagnosticAt >= 10_000) {
-                                    android.util.Log.i("MicSensitivity", "kind=${route.device.kind} peakRms=${String.format(java.util.Locale.US, "%.6f", diagnosticPeak)} speechMs=${speechSamples * 1000 / AudioSource.SAMPLE_RATE}")
-                                    diagnosticAt = elapsed; diagnosticPeak = 0f; speechSamples = 0
-                                }
-                            }
-                            levelPeak = maxOf(levelPeak, level)
-                            // 每 50 毫秒报一次这段时间里的最大音量，界面据此画真实波形
-                            if (elapsed - levelAt >= 50) { controller.level(levelPeak); levelPeak = 0f; levelAt = elapsed }
+                        if (segmenter == null) {
+                            sampleAt = timeline?.frameEpochMillis ?: (System.currentTimeMillis() - frame.size * 1000L / AudioSource.SAMPLE_RATE)
+                            segmenter = SpeechSegmenter(app.segmentFiles.sink(sampleAt,
+                                timeline?.frameArchiveId ?: source.id, sensitivity.minSpeechSamples), sensitivity.minSpeechSamples)
                         }
+                        vad.accept(frame, consume)
                         timeline?.processed(frame.size)
                     }
                 }
@@ -459,8 +517,9 @@ class CaptureService : Service() {
     private fun running(s: CaptureState) = s == CaptureState.Listening || s == CaptureState.Recording || s == CaptureState.MicBusy
     private suspend fun transition(next: CaptureState, until: Long? = null, detail: String? = null, quietName: String? = null) {
         if (initialized && running(state) != running(next)) beat()
-        nightCapture?.captureState(when(next) { CaptureState.Paused -> detail ?: if(quietName != null) "停录时段内没有记录" else "已暂停录音"; CaptureState.MicBusy -> "麦克风被占用"; else -> null })
+        nightCapture?.captureState(when(next) { CaptureState.Paused -> detail ?: if(quietName != null) NightPresentation.QUIET_GAP else "已暂停录音"; CaptureState.MicBusy -> "麦克风被占用"; else -> null })
         state = next; controller.update(next, until, busyDetail = detail, quietName = quietName)
+        reportPlayback(System.currentTimeMillis())
     }
     private fun folderImports() = if (AppGraph.isFolderImportReady)
         AppGraph.folderImports as? AndroidFolderImports else null

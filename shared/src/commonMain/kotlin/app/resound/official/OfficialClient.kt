@@ -6,22 +6,30 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.ceil
 
 class OfficialClient(
     private val discovery: OfficialDiscovery, private val requests: OfficialRequests,
-    private val dispatcher: CoroutineDispatcher, private val version: Int, private val recentSpeechMillis: suspend () -> Long,
+    private val dispatcher: CoroutineDispatcher, private val version: Int, internal val runNames: RunNameStore? = null,
+    private val recentSpeechMillis: suspend () -> Long,
 ) : OfficialService {
     private val balance = MutableStateFlow<Wallet?>(null)
     override val wallet = balance.asStateFlow()
-    private data class LedgerPage(val revision: Long, val before: String?, val limit: Int, val rows: List<LedgerEntry>)
-    private val lastPage = MutableStateFlow<LedgerPage?>(null)
     private val products = MutableStateFlow<Catalog?>(null)
     override val catalog = products.asStateFlow()
     private val discoveryUsable = MutableStateFlow(false)
     private val online = MutableStateFlow(false)
     override val available = online.asStateFlow()
     override val registered: Boolean get() = requests.registered
+    override val identityIssue = requests.identityIssue
+    private val recoveryLock = Mutex()
+    override val savedRecovery = requests.recovery?.saved ?: MutableStateFlow(SavedRecovery()).asStateFlow()
+    override suspend fun dismissFoundRecovery() = operation {
+        recoveryLock.withLock { requests.recovery?.dismiss() }
+        Unit
+    }
 
     /** null 表示服务发现尚未完成。成功发现后，缺省的用途可用。 */
     private val blockers = MutableStateFlow<Map<OfficialPurpose, OfficialError>?>(null)
@@ -86,6 +94,19 @@ class OfficialClient(
     private fun walletResponse(json: JsonElement) = accept(parseWallet(json.jsonObject))
     private fun fields(vararg values: Pair<String, String>) = buildJsonObject { values.forEach { put(it.first, it.second) } }
 
+    override suspend fun startNewIdentity() = recoveryLock.withLock { startIdentity() }
+
+    private suspend fun startIdentity() = operation {
+        val config = resolveConfig()
+        if (config.minVersionCode > version) throw OfficialException(OfficialError.UpdateRequired)
+        requests.observe(OfficialOperation.Recovery) { trace ->
+            requests.device(config.api, trace) {
+                balance.value = null
+            }
+        }
+        Unit
+    }
+
     override suspend fun refreshCatalog() = call("catalog", signed = false) { json, config ->
         val result = parseCatalog(json.jsonObject)
         result.copy(payments = result.payments.filterTo(mutableSetOf()) { it == PaymentKind.Redeem || config.switches["purchase"] == true },
@@ -118,27 +139,17 @@ class OfficialClient(
         }
     } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
-    override suspend fun ledger(beforeId: String?, limit: Int): List<LedgerEntry> {
-        val cursor = beforeId?.let { "&before=${it.encodeURLParameter()}" }.orEmpty()
-        return try {
-            call("wallet?limit=$limit$cursor") { json, _ ->
-                val root = json.jsonObject
-                val snapshot = parseWallet(root)
-                val rows = parseLedger(root)
-                accept(snapshot)
-                lastPage.update { old ->
-                    if (old == null || old.revision <= snapshot.revision) LedgerPage(snapshot.revision, beforeId, limit, rows) else old
-                }
-                rows
-            }
-        } catch (e: OfficialException) {
-            if (e.error != OfficialError.Network) throw e
-            lastPage.value?.takeIf { it.before == beforeId && it.limit == limit && it.revision == wallet.value?.revision }?.rows ?: throw e
-        }
+    override suspend fun ledger(before: String?, limit: Int): LedgerPage {
+        val cursor = before?.let { "&before=${it.encodeURLParameter()}" }.orEmpty()
+        return call("ledger?limit=$limit$cursor") { json, _ -> parseLedgerDays(json.jsonObject, runNames) }
     }
+
     override suspend fun dailyUsage(days: Int) = call("usage/daily?days=$days") { json, _ ->
         parseUsage(if (json is JsonArray) json.map { it.jsonObject } else json.jsonObject.rows("days"))
     }
+    override suspend fun usageEstimate(): UsageEstimate? = try {
+        call("usage/estimate") { json, _ -> parseEstimate(json.jsonObject) }
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     override suspend fun asset(path: String): ByteArray {
         if (!ASSET_PATH.matches(path)) throw OfficialException(OfficialError.FeatureDisabled)
         val config = resolveConfig()
@@ -149,12 +160,18 @@ class OfficialClient(
         call("orders", fields("productId" to productId, "channel" to kind.wire, "kind" to kind.wire), purchase = true) { json, _ -> parseOrder(json.jsonObject) }
     override suspend fun orderState(orderId: String) =
         call("orders/${orderId.encodeURLParameter()}") { json, _ -> parseOrder(json.jsonObject) }
-    override suspend fun createRecoveryCode() = call("recovery/create", fields()) { json, _ -> recoveryCode(json.jsonObject) }
-    private fun recoveryCode(o: JsonObject) = (o["code"] ?: o.getValue("recoveryCode")).jsonPrimitive.content
-    override suspend fun restore(code: String) = call("recovery/restore", fields("code" to code)) { json, _ ->
-        val newCode = recoveryCode(json.jsonObject)
-        walletResponse(json) to newCode
+    private suspend fun <T> recover(input: String?, read: (JsonObject, String) -> T): T = operation {
+        recoveryLock.withLock {
+            val config = resolveConfig()
+            if (config.minVersionCode > version) throw OfficialException(OfficialError.UpdateRequired)
+            requests.observe(OfficialOperation.Recovery) { trace ->
+                requests.recover(config.api, input, trace, read)
+            }.also { online.value = usable(config) }
+        }
     }
+
+    override suspend fun createRecoveryCode() = recover(null) { _, code -> code }
+    override suspend fun restore(code: String) = recover(code) { json, next -> walletResponse(json) to next }
     override suspend fun estimateDailyAsrCredits(): Int = operation {
         val minutes = (catalog.value ?: refreshCatalog()).minutesPerCredit[OfficialFeature.Asr]
         if (minutes == null || minutes <= 0) throw OfficialException(OfficialError.FeatureDisabled)
@@ -168,11 +185,11 @@ class OfficialClient(
         config
     }
 
-    internal suspend fun recognizeAsr(request: OfficialAsrRequest, audio: ByteArray, revision: String, at: Long,
+    internal suspend fun recognizeAsr(request: OfficialAsrRequest, audio: ByteArray, revision: String, at: Long, run: LedgerRun,
                                       checkAllowed: () -> Unit) = operation {
         val config = asrConfig()
         val reply = requests.observe(OfficialOperation.Asr) { trace ->
-            val json = requests.postAudio(config.api, request.path(), audio, revision, trace, checkAllowed)
+            val json = requests.postAudio(config.api, request.path(), audio, revision, run, trace, checkAllowed)
             parseOfficialAsr(json, request, at, wallet.value, ::accept)
         }
         online.value = usable(config)

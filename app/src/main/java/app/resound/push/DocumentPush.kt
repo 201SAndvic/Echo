@@ -1,5 +1,6 @@
 package app.resound.push
 
+import android.content.SharedPreferences
 import app.resound.OutputTime
 
 import okhttp3.Credentials
@@ -8,33 +9,51 @@ import okhttp3.Request
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
-internal class NotionPush(private val http: PushHttp) {
+internal enum class PushDocumentApi(val step: String, val subject: String) {
+    ImaListNotebooks("list_notebook", "ima 返回的笔记本列表"),
+    ImaList("list_note", "ima 返回的笔记列表"),
+    ImaSearch("search_note", "ima 返回的笔记搜索结果"),
+    ImaAppend("append_doc", "ima 追加笔记后的回复"),
+    ImaContent("get_doc_content", "ima 返回的笔记正文"),
+    ImaImport("import_doc", "ima 新建笔记后的回复"),
+    NotionDatabase("get_database", "Notion 返回的数据库信息"),
+    NotionQuery("query_database", "Notion 返回的数据库查询结果"),
+    NotionCreate("create_page", "Notion 新建页面后的回复"),
+    NotionChildren("list_blocks", "Notion 返回的页面内容"),
+    NotionAppend("append_blocks", "Notion 追加页面内容后的回复"),
+    NotionArchive("archive_page", "Notion 归档页面后的回复"),
+}
+
+internal class NotionPush(private val http: PushHttp, private val prefs: SharedPreferences? = null) {
     // 按数据库和 token 隔离，避免更换账号后用到另一数据库的属性名。
     private val titles = java.util.concurrent.ConcurrentHashMap<String, String>()
-    @Synchronized fun send(values: Map<String, String>, format: PushFormat, message: PushMessage, archiveOnly: Boolean = false) {
+    @Synchronized fun send(values: Map<String, String>, format: PushFormat, message: PushMessage, archiveOnly: Boolean = false, channelId: Long? = null) {
         val http = http.context(PushKind.Notion, values)
         val database = PushFields.databaseId(values.getValue("databaseId"))
-        fun call(path: String, method: String = "GET", json: JSONObject? = null): JSONObject {
+        fun <T> call(api: PushDocumentApi, path: String, method: String = "GET", json: JSONObject? = null, parse: (JSONObject) -> T): T {
             val request = Request.Builder().url("https://api.notion.com/v1/$path")
                 .header("Authorization", "Bearer ${values.getValue("token")}").header("Notion-Version", "2022-06-28")
                 .method(method, json?.body()).build()
-            val response = http.execute(request)
-            if (response.code != 200) throw PushFailure(PushErrors.INVALID_RESPONSE)
-            return response.json()
+            val response = http.execute(request, api = api)
+            return response.json {
+                if (response.code != 200) throw JSONException("预期 HTTP 200")
+                parse(it)
+            }
         }
         val key = database + ":" + java.security.MessageDigest.getInstance("SHA-256").digest(values.getValue("token").toByteArray()).joinToString("") { "%02x".format(it) }
-        val property = titles[key] ?: run {
-            val response = call("databases/$database")
-            val properties = responseJson { response.getJSONObject("properties") }
-            properties.keys().asSequence().firstOrNull { responseJson { properties.getJSONObject(it).optString("type") } == "title" }
-                ?.also { titles[key] = it } ?: throw PushFailure(PushErrors.INVALID_RESPONSE)
-        }
-        val daily = message.memory
+        val property = titles[key] ?: call(PushDocumentApi.NotionDatabase, "databases/$database") { response ->
+            val properties = response.getJSONObject("properties")
+            properties.keys().asSequence().firstOrNull { properties.getJSONObject(it).optString("type") == "title" }
+                ?: throw JSONException("缺少标题属性")
+        }.also { titles[key] = it }
+        val data = message.memory
+        val daily = data?.takeIf { it.optString("type") == "daily_memory" || archiveOnly || !it.has("type") && it.has("date") }
         val title = if (daily == null) truncate(message.title, 2000) else "${daily.getString("date")} 的记忆文档"
         val oldPages = mutableListOf<String>()
         if (daily != null) {
@@ -42,26 +61,54 @@ internal class NotionPush(private val http: PushHttp) {
             do {
                 val query = JSONObject().put("page_size", 10).put("filter", JSONObject().put("property", property).put("title", JSONObject().put("equals", title)))
                 cursor?.let { query.put("start_cursor", it) }
-                val result = call("databases/$database/query", "POST", query)
-                val rows = responseJson { result.getJSONArray("results") }
-                repeat(rows.length()) { oldPages += responseJson { rows.getJSONObject(it).getString("id") } }
-                val next = if (result.optBoolean("has_more")) result.optString("next_cursor").takeIf { it.isNotBlank() && it != "null" } else null
-                if (result.optBoolean("has_more") && (next == null || next == cursor)) throw PushFailure(PushErrors.INVALID_RESPONSE)
-                cursor = next
+                cursor = call(PushDocumentApi.NotionQuery, "databases/$database/query", "POST", query) { result ->
+                    val rows = result.getJSONArray("results")
+                    repeat(rows.length()) { oldPages += rows.getJSONObject(it).getString("id") }
+                    if (!result.optBoolean("has_more")) null else result.getString("next_cursor")
+                        .takeIf { it.isNotBlank() && it != "null" && it != cursor } ?: throw JSONException("缺少有效的后续游标")
+                }
             } while (cursor != null)
         }
-        fun archiveOldPages() = oldPages.forEach { call("pages/$it", "PATCH", JSONObject().put("archived", true)) }
+        fun archiveOldPages() = oldPages.forEach { call(PushDocumentApi.NotionArchive, "pages/$it", "PATCH", JSONObject().put("archived", true)) {} }
         if (archiveOnly) return archiveOldPages()
-        val blocks = if (daily != null) blocks(daily.getString("markdown"), true) else blocks(message.rendered(if (format == PushFormat.Text) format else PushFormat.Markdown), false).take(90)
-        val page = call("pages", "POST", JSONObject().put("parent", JSONObject().put("database_id", database))
+        val blocks = if (data != null) blocks(data.getString("markdown"), true) else blocks(message.rendered(if (format == PushFormat.Text) format else PushFormat.Markdown), false).take(90)
+        /** 页面最外层已有几段 */
+        fun count(page: String): Int {
+            var total = 0
+            var cursor: String? = null
+            do {
+                val path = "blocks/$page/children?page_size=100" + cursor?.let { "&start_cursor=$it" }.orEmpty()
+                cursor = call(PushDocumentApi.NotionChildren, path) { result ->
+                    total += result.getJSONArray("results").length()
+                    if (!result.optBoolean("has_more")) null else result.getString("next_cursor")
+                        .takeIf { it.isNotBlank() && it != "null" && it != cursor } ?: throw JSONException("缺少有效的后续游标")
+                }
+            } while (cursor != null)
+            return total
+        }
+        // 没写完的页面：内容没变、页面还在，就数一下已有几段，从那里接着写。
+        val pendingKey = if (daily == null || channelId == null) null else pendingKey(channelId)
+        val digest = sha256("$key\n$title\n${data?.getString("markdown")}")
+        val pending = pendingKey?.let { prefs?.getString(it, null) }?.split(' ')?.takeIf { it.size == 2 && it[0] == digest && it[1] in oldPages }?.get(1)
+        val resume = pending?.let { page ->
+            // 段数对不上，说明页面被人改过，重新建一篇。
+            count(page).takeIf { it == blocks.size || it > 0 && it < blocks.size && it % 90 == 0 }?.let { page to it }
+        }
+        val id = resume?.first ?: call(PushDocumentApi.NotionCreate, "pages", "POST", JSONObject().put("parent", JSONObject().put("database_id", database))
             .put("properties", JSONObject().put(property, JSONObject().put("title", rich(title))))
-            .put("children", JSONArray(blocks.take(90))))
+            .put("children", JSONArray(blocks.take(90)))) { if (blocks.size > 90) it.getString("id") else it.optString("id") }
+        if (resume == null && pendingKey != null && id.isNotEmpty()) prefs?.edit()?.putString(pendingKey, "$digest $id")?.commit()
+        oldPages -= id
         if (blocks.size > 90) {
-            val id = responseJson { page.getString("id") }
-            blocks.drop(90).chunked(90).forEach { call("blocks/$id/children", "PATCH", JSONObject().put("children", JSONArray(it))) }
+            blocks.drop(resume?.second ?: 90).chunked(90).forEach {
+                call(PushDocumentApi.NotionAppend, "blocks/$id/children", "PATCH", JSONObject().put("children", JSONArray(it))) {}
+            }
         }
         archiveOldPages() // 新页面的全部内容写入成功后，再替换上次的完整页面。
+        pendingKey?.let { prefs?.edit()?.remove(it)?.apply() }
     }
+    fun forgetPending(channelId: Long) { prefs?.edit()?.remove(pendingKey(channelId))?.apply() }
+    private fun pendingKey(channelId: Long) = "notion-pending-$channelId"
     companion object {
         private fun rich(text: String) = JSONArray().put(JSONObject().put("type", "text").put("text", JSONObject().put("content", text)))
         internal fun blocks(markdown: String, styled: Boolean): List<JSONObject> = markdown.lines().filter(String::isNotBlank).flatMap { line ->
@@ -123,6 +170,26 @@ internal fun imaBody(daily: String, transcript: String?): String = PushBodyRules
 /** ima 笔记只能往后追加：对比这一天已写入的记录指纹，只把新出现或有变化的记录排成一段。 */
 internal class ImaAppend(val hashes: Map<String, String>, val markdown: String?) {
     companion object {
+        private val stampLine = Regex("(?m)^\\*\\*(追加于 .+)\\*\\*$")
+        fun stamp(content: String): String = stampLine.find(content)?.groupValues?.get(1).orEmpty()
+        /** 去掉“追加于”时间，重新生成的同样内容才能认出来 */
+        fun unstamped(content: String): String = stampLine.replace(content, "")
+
+        /**
+         * 笔记纯文本 [text] 里有没有 [append] 这段。接口只还原纯文本，格式符号会变，所以只比文字；
+         * 时间相同还不够（同一分钟可能追加过别的），时间后面要能找到八成以上的行。
+         */
+        fun landed(text: String, append: String, stamp: String): Boolean {
+            fun plain(value: String) = value.filter(Char::isLetterOrDigit)
+            val mark = plain(stamp).ifEmpty { return false }
+            val note = plain(text)
+            val start = note.lastIndexOf(mark)
+            if (start < 0) return false
+            val tail = note.substring(start + mark.length)
+            val lines = unstamped(append).lines().map(::plain).filter(String::isNotEmpty)
+            return lines.isNotEmpty() && lines.count { it in tail } * 5 >= lines.size * 4
+        }
+
         suspend fun build(data: PushSnapshot, s: PushSubscription, records: Map<String, JSONObject>, previous: JSONObject?,
                           date: LocalDate, at: Long, zone: ZoneId): ImaAppend {
             val sent = previous?.optJSONObject("records") ?: JSONObject()
@@ -140,60 +207,5 @@ internal class ImaAppend(val hashes: Map<String, String>, val markdown: String?)
                 parts.transcript?.let { "## 原话\n\n" + PushBodyRules.noteBody(it) }).joinToString("\n\n")
             return ImaAppend(hashes, body.takeIf(String::isNotBlank)?.let { "\n\n---\n\n**追加于 ${MemoryFolder.updatedText(at)}**\n\n$it" })
         }
-    }
-}
-
-/** ima 笔记走腾讯官方 OpenAPI（社区的 ima MCP 写笔记用的也是这几个接口）：只能新建、追加、列出和搜索。 */
-internal class ImaPush(private val http: PushHttp) {
-    companion object {
-        private const val AUTH = "ima 笔记：Client ID 或 API Key 不对或已过期，到 ima.qq.com/agent-interface 重新获取"
-    }
-    /** 每日记忆文档有笔记就只追加，没有就新建；新建或找到的笔记编号写回 memory 的 imaNoteId。 */
-    fun send(values: Map<String, String>, format: PushFormat, message: PushMessage) {
-        val http = http.context(PushKind.Ima, values)
-        fun note(markdown: String) = JSONObject().put("content_format", 1).put("content", markdown)
-            .apply { values["folder"]?.takeIf(String::isNotBlank)?.let { put("folder_name", it) } }
-        fun call(path: String, payload: JSONObject): JSONObject {
-            val request = Request.Builder().url("https://ima.qq.com/openapi/note/v1/$path")
-                .header("ima-openapi-clientid", values.getValue("clientId")).header("ima-openapi-apikey", values.getValue("apiKey")).post(payload.body()).build()
-            // 凭证不对时 ima 回 401 和业务码 200002，单独说清楚怎么办。
-            val response = http.execute(request, setOf(401))
-            val json = responseJson { response.json() }
-            if (json.opt("code") !is Number || json.getDouble("code") != 0.0) throw PushFailure(when {
-                response.code == 401 -> AUTH
-                json.optInt("code") == 210003 && values["folder"]?.isNotBlank() == true ->
-                    "${PushErrors.refused(PushKind.Ima, json, values)}；填了笔记本时，多半是这个笔记本在 ima 里不存在"
-                else -> PushErrors.refused(PushKind.Ima, json, values)
-            })
-            return json
-        }
-        /** 找本人那篇标题完全一样的笔记。实测新建的笔记按标题搜不到（索引没跟上），但最近修改的 20 篇里马上就有，所以先查列表，再搜更早的。 */
-        fun find(title: String): String? {
-            fun exact(rows: List<JSONObject>) = rows.firstOrNull { responseJson { it.getString("title") } == title }
-                ?.let { responseJson { it.getString("note_id") } }
-            val recent = call("list_note", JSONObject().put("folder_id", "").put("sort_type", 0).put("cursor", "").put("limit", 20)).getJSONObject("data")
-            exact(responseJson { recent.optJSONArray("note_book_list")?.objects().orEmpty() })?.let { return it }
-            if (recent.optBoolean("is_end")) return null
-            val hits = responseJson { call("search_note", JSONObject().put("search_type", 0).put("query_info", JSONObject().put("title", title))
-                .put("start", 0).put("end", 20)).getJSONObject("data").optJSONArray("search_note_infos")?.objects().orEmpty().map { it.getJSONObject("note_book_info") } }
-            return exact(hits)
-        }
-        val daily = message.memory?.takeIf { it.optString("type") == "daily_memory" }
-        if (daily == null) {
-            call("import_doc", note("# ${message.title}\n\n${message.rendered(if (format == PushFormat.Text) format else PushFormat.Markdown)}"))
-            return
-        }
-        val append = daily.optString("imaAppend").takeIf(String::isNotBlank)
-        val known = daily.optString("imaNoteId").takeIf(String::isNotBlank) ?: find(message.title)
-        if (known != null) {
-            daily.put("imaNoteId", known)
-            if (append == null) return
-            try { call("append_doc", note(append).put("note_id", known)); return }
-            catch (e: PushFailure) {
-                // 笔记被用户删了才重建；限频、断网时笔记还在，照常报错，不另建一篇重复的。
-                if (find(message.title) != null) throw e
-            }
-        }
-        daily.put("imaNoteId", responseJson { call("import_doc", note(daily.getString("markdown"))).getJSONObject("data").getString("note_id") })
     }
 }

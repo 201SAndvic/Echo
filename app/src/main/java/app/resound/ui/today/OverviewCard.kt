@@ -72,6 +72,7 @@ private class CardInk(
     val pill: Color, val pillText: Color,
     val primary: Color, val primaryText: Color,
     val wave: Color, val dot: Color, val divider: Color,
+    val capsule: Color, val capsuleEdge: Brush,
 )
 
 @Composable
@@ -82,11 +83,13 @@ private fun cardInk(): CardInk {
         pill = c.elevated, pillText = c.text,
         primary = c.primary, primaryText = c.onPrimary,
         wave = c.accent, dot = c.accent, divider = c.separator,
+        capsule = Color.White.copy(alpha = 0.07f), capsuleEdge = Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.08f))),
     ) else CardInk(
         text = Color.White, soft = Color.White.copy(alpha = 0.85f), faint = Color.White.copy(alpha = 0.90f),
         pill = Color.White.copy(alpha = 0.10f), pillText = Color.White,
         primary = Color.White, primaryText = c.accent,
         wave = Color.White, dot = Color.White, divider = Color.White.copy(alpha = 0.3f),
+        capsule = Color.White.copy(alpha = 0.15f), capsuleEdge = Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.65f), Color.White.copy(alpha = 0.22f))),
     )
 }
 
@@ -99,7 +102,7 @@ private fun homeCapture(state: CaptureState, inCall: Boolean): HomeCapture = whe
 }
 
 /**
- * 今日概览主卡（11-12 改版）：状态行即控制条（专题、暂停直接点，不加高卡片），
+ * 今日概览主卡（11-12 改版）：状态行即控制条：左边状态胶囊点开聆听面板（专题也在里面），右边直接暂停，不加高卡片；
  * 专题进行中整张卡变成专题样式；三个统计数字大、单位小、间距相等；看前几天时换成那天的回顾样式。
  */
 @Composable
@@ -118,6 +121,8 @@ internal fun OverviewCard(
     /** 今天（或那一天）屏幕用时，分钟；没开屏幕时间或首页不显示时为 null */
     screenMinutes: Int? = null,
     onScreen: () -> Unit = {},
+    /** 看的这一天还没整理的原话句数 */
+    waitingLines: Int = 0,
 ) {
     val c = Rs.colors
     val ink = cardInk()
@@ -141,6 +146,7 @@ internal fun OverviewCard(
     Column(Modifier.fillMaxWidth().then(background).padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 12.dp).animateContentSize()) {
         if (pastDate != null) {
             PastDayCard(pastDate, speechMillis, eventCount, ink, screenMinutes, onScreen)
+            if (waitingLines > 0) PastDigestRow(memory, hasKey, waitingLines, ink)
             return@Column
         }
         LiveCard(capture, memory, transcripts, hasKey, speechMillis, eventCount, pendingCount, ink, onPending, onPaused, screenMinutes, onScreen)
@@ -155,6 +161,29 @@ private fun PastDayCard(date: LocalDate, speechMillis: Long?, eventCount: Int?, 
     Spacer(Modifier.height(6.dp))
     StatRow(speechMillis, screenMinutes, eventCount, ink, onScreen)
     Spacer(Modifier.height(4.dp))
+}
+
+/** 前几天还有原话没整理时才出现：说明差多少、卡在哪，并能直接开始，不用先切回今天 */
+@Composable
+private fun PastDigestRow(memory: MemoryRepository, hasKey: Boolean, waiting: Int, ink: CardInk) {
+    val digest by memory.state.collectAsStateWithLifecycle()
+    val pipeline by app.resound.PipelineProgress.state.collectAsStateWithLifecycle()
+    val busy = digest.running || pipeline.stage != null
+    val retry = digest.lastError != null && !digest.running
+    Spacer(Modifier.height(6.dp))
+    Box(Modifier.fillMaxWidth().height(0.5.dp).background(ink.divider))
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("还有 $waiting 句原话没整理" + (digest.lastError?.takeIf { retry && hasKey }?.let { " · $it" } ?: ""),
+            style = RsType.caption, color = ink.soft, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        Text(when { !hasKey -> "设置模型"; retry -> "重试整理"; busy -> "整理中…"; else -> "现在整理" },
+            style = RsType.caption.copy(fontWeight = FontWeight.SemiBold), color = ink.primaryText, maxLines = 1,
+            modifier = Modifier.clip(CircleShape).background(ink.primary).springClick {
+                if (!hasKey) app.resound.ui.ShellNav.openSettings(app.resound.ui.settings.SettingsPage.Model)
+                else if (!busy || retry) memory.runNow()
+            }.padding(horizontal = 12.dp, vertical = 5.dp))
+    }
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -175,7 +204,9 @@ private fun ColumnScope.LiveCard(
         else remember { kotlinx.coroutines.flow.MutableStateFlow(app.resound.digest.DigestProgress()) }).collectAsStateWithLifecycle()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(digest.running) { while (true) { now = System.currentTimeMillis(); delay(if (digest.running) 1_000 else 20_000) } }
-    val topic = if (AppGraph.isTopicsReady) AppGraph.topics.current.collectAsStateWithLifecycle().value else null
+    // 进入时记住专题仓库，重组时不再重读全局，避免中途换仓库时同一张卡前后读到不同的专题
+    val topics = remember { if (AppGraph.isTopicsReady) AppGraph.topics else null }
+    val topic = topics?.current?.collectAsStateWithLifecycle()?.value
     val active = status.state == CaptureState.Listening || status.state == CaptureState.Recording
     val recording = status.state == CaptureState.Recording
     val inCall = status.busyDetail == app.resound.audio.MicYield.IN_CALL
@@ -211,20 +242,27 @@ private fun ColumnScope.LiveCard(
     val roomy = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 360 &&
         androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.15f
     Row(Modifier.fillMaxWidth().heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
-            // 紧凑时状态文字撑满中间，按钮自然靠右；宽松时与声波分享空档
-            Row(Modifier.weight(1f, fill = !roomy).springClick {
+          // 胶囊按文字取宽，声波填满余下的空档，右边按钮始终贴边；专题进行中按钮多，不放声波
+          Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.heightIn(min = 44.dp).springClick {
                 if (topic != null) app.resound.ui.topic.TopicUi.openTopic = topic.id else listenOpen = true
             }, verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(if (active || topic != null) ink.dot else ink.dot.copy(alpha = 0.45f)))
-                Spacer(Modifier.width(8.dp))
-                Text(stateText, style = RsType.headline, color = ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+              Row(Modifier.heightIn(min = 34.dp).clip(CircleShape).background(ink.capsule).border(0.8.dp, ink.capsuleEdge, CircleShape)
+                  .padding(start = if (roomy) 12.dp else 10.dp, end = if (roomy) 11.dp else 9.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (topic == null || roomy) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(if (active || topic != null) ink.dot else ink.dot.copy(alpha = 0.45f)))
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(if (topic != null && !roomy) stateText.replace("专题 · ", " · ") else stateText, style = RsType.headline, color = ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
-                    autoSize = TextAutoSize.StepBased(minFontSize = 13.sp, maxFontSize = RsType.headline.fontSize))
-                Text(" ›", style = RsType.headline, color = ink.faint)
+                    autoSize = TextAutoSize.StepBased(minFontSize = 12.sp, maxFontSize = RsType.headline.fontSize))
+                Spacer(Modifier.width(if (roomy) 7.dp else 4.dp))
+                // 平时向下：在这里展开选项；专题进行中向右：进入那场专题
+                Chevron(down = topic == null, color = ink.soft)
+              }
             }
-            // 声波只在状态文字和按钮之间的空档里，两头淡出，不压字和按钮；专题进行中不放（那一行按钮多）
-            // 平时和专题进行中都显示声波；空档不够时自动变窄
-            if (roomy && controls != HomeControls.None) BreathingWave(micLevel, active, recording,
+            // 声波只在胶囊和按钮之间的空档里，两头淡出；空档不够时自动变窄
+            if (roomy && topic == null && controls != HomeControls.None) BreathingWave(micLevel, active, recording,
                 Modifier.weight(1f).padding(horizontal = 8.dp).height(22.dp)
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen; alpha = waveAlpha }
                     .drawWithContent {
@@ -232,15 +270,12 @@ private fun ColumnScope.LiveCard(
                         drawRect(Brush.horizontalGradient(0f to Color.Transparent, 0.2f to Color.Black, 0.8f to Color.Black, 1f to Color.Transparent),
                             blendMode = BlendMode.DstIn)
                     }, tint = ink.wave)
-            else if (roomy) Spacer(Modifier.weight(1f).widthIn(min = 8.dp))
-            else Spacer(Modifier.width(8.dp))
+          }
+          Spacer(Modifier.width(4.dp))
             fun buzz() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             when (controls) {
-                HomeControls.TopicAndPause, HomeControls.TopicAndResume -> {
-                    CardPill("◉ 专题", ink) { buzz(); app.resound.ui.topic.TopicUi.starting =
-                        if (AppGraph.isQuickPrefsReady) AppGraph.quickPrefs.lastTopicKind.value else app.resound.topic.TopicKind.Meeting }
-                    Spacer(Modifier.width(8.dp))
-                    if (controls == HomeControls.TopicAndPause) RoundKey(ink, filled = false, glyph = Glyph.Pause, label = "暂停") {
+                HomeControls.Pause, HomeControls.Resume -> {
+                    if (controls == HomeControls.Pause) RoundKey(ink, filled = false, glyph = Glyph.Pause, label = "暂停") {
                         buzz(); capture.pause(lastPause); onPaused(lastPause)
                     } else RoundKey(ink, filled = true, glyph = Glyph.Play, label = "现在恢复") { buzz(); capture.resume() }
                 }
@@ -263,7 +298,6 @@ private fun ColumnScope.LiveCard(
                             } else if (r.isSuccess) Toast.makeText(context, "已记下这个时刻", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    Spacer(Modifier.width(8.dp))
                     RoundKey(ink, filled = false, glyph = if (paused) Glyph.Play else Glyph.Pause, label = if (paused) "继续专题" else "暂停专题") {
                         buzz(); scope.launch { runCatching { if (paused) AppGraph.topics.resume() else AppGraph.topics.pause() } }
                     }
@@ -468,6 +502,19 @@ private fun Stat(parts: List<NumberPart>, label: String, ink: CardInk, dim: Bool
                 color = ink.text, maxLines = 1)
         }
         Text(label + if (onClick != null) " ›" else "", style = RsType.caption, color = ink.soft, maxLines = 1)
+    }
+}
+
+@Composable
+private fun Chevron(down: Boolean, color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(10.dp)) {
+        val w = size.width; val h = size.height
+        val path = androidx.compose.ui.graphics.Path().apply {
+            if (down) { moveTo(w * 0.08f, h * 0.32f); lineTo(w * 0.5f, h * 0.74f); lineTo(w * 0.92f, h * 0.32f) }
+            else { moveTo(w * 0.32f, h * 0.08f); lineTo(w * 0.74f, h * 0.5f); lineTo(w * 0.32f, h * 0.92f) }
+        }
+        drawPath(path, color, style = androidx.compose.ui.graphics.drawscope.Stroke(1.8.dp.toPx(),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
     }
 }
 

@@ -1,6 +1,8 @@
 package app.resound.push
 
-import app.resound.skills.card
+import app.resound.skills.storedCard
+import app.resound.importer.notesFor
+import app.resound.importer.withNotes
 
 import androidx.room.*
 import app.resound.data.*
@@ -29,20 +31,20 @@ internal data class PushSnapshot(
         } == true }
         val starredIds = visible.filter { it.starred && RecordKind.Starred in s.records }.map { it.id }.toSet()
         val selectedItems = items.filter { !it.deleted && (it.eventId == null || it.eventId in ids) && it.mergedInto == null && it.status != "Ignored" && included(it.createdAt) }.filter {
-            PushRecordRules.item(s, it.category, it.status, it.eventId in starredIds,
-                it.doneAt?.let { at -> day(at, zone).toKotlinLocalDate() }, today.toKotlinLocalDate())
+            PushRecordRules.item(s, it.category, it.eventId in starredIds)
         }
         // 保留可见事件作来源/场景元数据，渲染与 delta 时再按 Timeline/Starred 选择。
         return PushSnapshot(visible, selectedItems,
-            if (s.summaries) cards.filter { c ->
+            if (if (s.legacyTiming) s.summaries else s.skillCards) cards.filter { c ->
                 c.deletedAt == null && included(c.at) && localRecord("card", c.id) {
                     org.json.JSONArray(c.evidenceJson).strings().mapNotNull(String::toLongOrNull).all { id -> origins.containsKey(id) && (origins[id] == null ||
-                        origins[id] in ids) }.also { if (it) c.card() }
+                        origins[id] in ids) }.also { if (it) c.storedCard() }
                 } == true
             } else emptyList(),
-            if (s.summaries) reviews.filter { r -> localRecord("review", r.id) {
+            reviews.filter { r -> (if (s.legacyTiming) s.summaries else if (r.type == "daily") s.dailyReview else s.weeklyReview) &&
+                localRecord("review", r.id) {
                 (lower == null || LocalDate.parse(r.endDate) >= lower).also { if (it) { LocalDate.parse(r.startDate); org.json.JSONArray(r.sectionsJson).objects() } }
-            } == true } else emptyList(),
+            } == true },
             if (s.lines == LinesMode.Off) emptyList() else lines.filter {
                 included(it.startAt) && (it.eventId == null || it.eventId in ids) &&
                     PushRecordRules.line(s.lines, it.speakerName, it.text)
@@ -92,13 +94,18 @@ internal suspend fun PushDao.snapshot(start: Long, withLines: Boolean, extraOrig
             Long.MIN_VALUE -> reviews("")
             else -> reviews(day(start, ZoneId.systemDefault()).toString())
         }
-        PushSnapshot((events + linked).sortedWith(compareBy({ it.startAt }, { it.id })), rows, cards, reviews,
+        val timeline = (events + linked).sortedWith(compareBy({ it.startAt }, { it.id }))
+        val notes = notesFor(timeline.map { it.id })
+        val enriched = timeline.map { event ->
+            notes[event.id]?.let { event.copy(summary = event.summary.withNotes(it)) } ?: event
+        }
+        PushSnapshot(enriched, rows, cards, reviews,
             lines, repeats, lineOrigins = origins)
     }
 
 /** 非订阅调用也逐条验证；重复生成文档时由 trace 的记录键去重计数。 */
 internal suspend fun PushSnapshot.validated(): PushSnapshot = copy(
     events = events.filter { e -> localRecord("event", e.id) { org.json.JSONArray(e.pointsJson).strings(); org.json.JSONArray(e.peopleJson).strings(); true } == true },
-    cards = cards.filter { c -> localRecord("card", c.id) { c.card(); true } == true },
+    cards = cards.filter { c -> localRecord("card", c.id) { c.storedCard(); true } == true },
     reviews = reviews.filter { r -> localRecord("review", r.id) { LocalDate.parse(r.startDate); LocalDate.parse(r.endDate); org.json.JSONArray(r.sectionsJson).objects(); true } == true },
 )

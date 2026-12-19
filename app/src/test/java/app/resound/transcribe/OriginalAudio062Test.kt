@@ -47,6 +47,21 @@ class OriginalAudio062Test {
         MemoryEventEntity(id, now - age * day, now - age * day + 1000, "会议", "旧标题", "旧摘要", "[\"旧要点\"]", "[]",
             null, null, null, false, createdAt = now, model = "test", starred = starred))
 
+    @Test fun heldSummaryPagesExpiredSegmentsWithoutCountingSameDayTwice() = runBlocking {
+        val pages = mutableListOf<Int>()
+        repo = LocalOriginalAudio(db, context.getSharedPreferences("original062", 0), scope,
+            playback = PlaybackCaptureHold(scope, {}), now = { now },
+            protection = { ids -> pages += ids.size; ids }, keepChannels = { listOf("测试") })
+        db.push().transaction {
+            for (id in 1L..260L) segment(id, if (id == 260L) 12 else 11)
+        }
+        repo.refreshHeld()
+        assertEquals(listOf(256, 4), pages)
+        assertEquals(260, repo.heldSummary.value.segments)
+        assertEquals(2, repo.heldSummary.value.days)
+        assertEquals(2600L, repo.heldSummary.value.bytes)
+    }
+
     @Test fun card214HoldsExpiredAndReleasePreservesPendingAndManualPreviewCounts() = runBlocking {
         val held = segment(1, 11); val pending = segment(2, 11, "Pending")
         val fresh = segment(3, 1)
@@ -58,6 +73,23 @@ class OriginalAudio062Test {
         assertEquals(1, repo.releaseHeld().segments); assertFalse(held.exists())
         assertTrue(pending.exists()); assertTrue(fresh.exists()); assertEquals(0, repo.heldSummary.value.segments)
         assertEquals(1, repo.clear(true).unpushed); assertFalse(fresh.exists())
+    }
+
+    @Test fun waitingForUploadCheckDoesNotHoldTheDeletionLockAndRechecksBeforeDeleting() = runBlocking {
+        val starredMeanwhile = segment(1, 11); val expired = segment(2, 12)
+        val lock = kotlinx.coroutines.sync.Mutex()
+        val asked = CompletableDeferred<Unit>(); val uploaded = CompletableDeferred<Unit>()
+        repo = LocalOriginalAudio(db, context.getSharedPreferences("original062", 0), scope,
+            guard = { block -> lock.lock(); try { block(emptySet()) } finally { lock.unlock() } },
+            playback = PlaybackCaptureHold(scope, {}), now = { now },
+            protection = { asked.complete(Unit); uploaded.await(); emptySet() }, keepChannels = { listOf("测试") })
+        val cleaning = async(Dispatchers.IO) { repo.cleanup() }
+        withTimeout(5000) { asked.await() }
+        assertTrue(lock.tryLock()); lock.unlock() // 用户这时删除不用等上传。
+        event(age = 11, starred = true)
+        uploaded.complete(Unit)
+        assertEquals(1, withTimeout(5000) { cleaning.await() }.segments)
+        assertTrue(starredMeanwhile.exists()); assertFalse(expired.exists())
     }
 
     @Test fun usageTracksMovingAndDeletingStarsAndSameDayReferences() = runBlocking {

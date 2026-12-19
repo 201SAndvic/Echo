@@ -2,6 +2,7 @@ package app.resound.digest
 
 import app.resound.prompts.BuiltinPromptTemplates
 import app.resound.data.saveDigest
+import app.resound.importer.refreshImportDates
 import app.resound.digest.core.DigestOutcome
 import app.resound.diagnostics.FailureNotes
 import kotlinx.coroutines.NonCancellable
@@ -19,6 +20,10 @@ import app.resound.data.PendingDigest
 import app.resound.data.SegmentPlayback
 import app.resound.official.OfficialFeature
 import app.resound.official.OfficialLlmRequest
+import app.resound.official.BillingTask
+import app.resound.official.LedgerRun
+import app.resound.official.RunAction
+import app.resound.official.OfficialError
 import app.resound.official.strategy.FeatureAttempt
 import app.resound.official.strategy.FeatureStrategy
 import kotlinx.coroutines.CancellationException
@@ -61,6 +66,7 @@ class DigestRunner(
     private val marks: suspend (Long, Long) -> List<app.resound.marks.MarkRow> = { _, _ -> emptyList() },
     /** 合并提示词；空表示相邻碎事件只机械拼接，不请模型重写 */
     private val mergeTemplate: () -> String = { "" },
+    private val tripPeriods: (Long, Long) -> List<LongRange> = { _, _ -> emptyList() },
 ) {
     private val diagnostics = app.resound.diagnostics.LlmDiagnostics(context)
     private val responseTraces = mutableMapOf<String, app.resound.diagnostics.LlmResponseTrace>()
@@ -69,7 +75,6 @@ class DigestRunner(
 
     private val prefs = context.getSharedPreferences("digest-state", Context.MODE_PRIVATE)
     private val gate = Mutex()
-    @Volatile private var lastForegroundAt: Long? = null
     private val customRequest = request
     private val request = request ?: settings.digestRequest(client)
     private val journal = DigestJournal(prefs, dao, now)
@@ -91,53 +96,55 @@ class DigestRunner(
     suspend fun run(force: Boolean? = null, manual: Boolean = false): Boolean =
         runOutcome(force, manual) is DigestOutcome.Retryable
 
-    internal suspend fun shouldOrganizeOnForeground(): Boolean =
-        !gate.isLocked && foregroundCooldownReady() && official(settings.preset) && dao.undigestedCount() > 0
+    private fun tooFew(lines: List<TranscriptLineEntity>) = DigestBatches.tooFew(lines, now(), { it.endAt }) { it.text }
 
     /** 取消始终抛出，不把取消包装成正常返回，更不能发布成功。 */
     internal suspend fun runOutcome(
         force: Boolean? = null,
         manual: Boolean = false,
-        foreground: Boolean = false,
         onIntervalDeferred: (() -> Unit)? = null,
     ): DigestOutcome {
         if (!gate.tryLock()) return DigestOutcome.NothingToDo
         var madeEvents = false
-        // 前台整理跳过对话停顿等待，只有用户主动点击才能解除未知请求保护。
-        val forceNow = foreground || (force ?: forceOnce.also { forceOnce = false })
+        val forceNow = force ?: forceOnce.also { forceOnce = false }
         _progress.value = DigestProgress(startedAt = elapsed())
         _running.value = true
         probe = null
         try {
             val preset = settings.preset
-            if (foreground && (!foregroundCooldownReady() || !official(preset))) return DigestOutcome.NothingToDo
             consent = if (manual) currentCoroutineContext()[DigestRetryConsent]?.id ?: java.util.UUID.randomUUID().toString() else null
             val restoring = journal.restore()
-            val (held, retries, recent) = journal.holds(consent)
+            val (held, retries, recent) = journal.holds(consent, release = official(preset))
             val undigested = dao.undigestedLines()
-            if (foreground) {
-                if (undigested.isEmpty()) return DigestOutcome.NothingToDo
-                lastForegroundAt = elapsed()
-            }
             val activeIds = undigested.mapTo(hashSetOf()) { it.id }
             val staleSplits = prefs.all.filter { (key, first) -> key.startsWith("split-batch-v2:") && (first as? Long)?.let { kotlin.math.abs(it) } !in activeIds }
             if (staleSplits.isNotEmpty()) prefs.edit().also { editor -> staleSplits.keys.forEach(editor::remove) }.apply()
-            val chunks = verifiedPendingChunks(preset)
-            val available = undigested.filterNot { it.id in held || it.id in restoring }
-            val retryLines = available.associateBy { it.id }.toMutableMap()
-            chunks.flatten().forEach { retryLines.remove(it.id) }
-            retries.forEach { ids ->
-                val batch = ids.mapNotNull(retryLines::remove)
-                if (batch.isNotEmpty()) chunks += batch
+            val origins = dao.originsOf(undigested)
+            // 改时间后仍挂在旧事件上的原话只重算日期，和新原话分别提交。
+            fun source(line: TranscriptLineEntity): Pair<Long?, Boolean> {
+                val origin = origins.getValue(line.segmentId)
+                return origin to (origin != null && line.eventId != null)
+            }
+            val chunks = verifiedPendingChunks(preset, activeIds)
+            val available = undigested.filter { it.segmentId in origins && it.id !in held && it.id !in restoring }
+            val remaining = available.associateBy { it.id }.toMutableMap()
+            chunks.flatten().forEach { remaining.remove(it.id) }
+            // 发出过的批次先按原样续做，句子和任务编号都不变。
+            (journal.tasks().values + retries).forEach { ids ->
+                // 只拆已获本轮授权的重试，未决请求仍由原凭据保护。
+                chunks.addAll(ids.mapNotNull(remaining::remove).groupBy(::source).values)
             }
             var limitFailure: DigestBatchLimitException? = null
-            val deferred = try {
-                appendReadyChunks(chunks, available, forceNow, preset,
-                    onIntervalDeferred.takeUnless { forceNow || manual || settings.timing.mode.value != DigestMode.Interval })
-            } catch (e: DigestBatchLimitException) {
-                limitFailure = e
-                false
+            var deferred = false
+            val mayWait = onIntervalDeferred != null && !forceNow && !manual && settings.timing.mode.value == DigestMode.Interval
+            for ((origin, lines) in remaining.values.groupBy(::source)) {
+                try {
+                    if (appendReadyChunks(chunks, lines, forceNow, preset, origin.first, mayWait)) deferred = true
+                } catch (e: DigestBatchLimitException) {
+                    limitFailure = e
+                }
             }
+            if (deferred && chunks.isEmpty()) onIntervalDeferred?.invoke()
             _progress.value = _progress.value.copy(total = chunks.sumOf { it.size }, batches = chunks.size)
             val key = lazy {
                 synchronized(settings.providers.guard) {
@@ -146,7 +153,9 @@ class DigestRunner(
             }
             if (chunks.isEmpty() && activeIds.isEmpty() && key.value.isBlank() && !settings.canUseWithoutKey(preset) && !settings.failover.hasBackup(preset))
                 return needsUser("还没填写大模型密钥", null)
-            val result = runBatches(chunks, preset, key) { madeEvents = true }
+            val result = withContext(LedgerRun(LedgerRun.newId(), null, if (manual) RunAction.Manual else RunAction.Auto)) {
+                runBatches(chunks, preset, key) { madeEvents = true }
+            }
             currentCoroutineContext().ensureActive()
             if (result == DigestOutcome.Done || result == DigestOutcome.NothingToDo) {
                 limitFailure?.let { return needsUser(it.message.orEmpty()) }
@@ -183,8 +192,6 @@ class DigestRunner(
         return DigestOutcome.NeedsUser(reason)
     }
 
-    private fun foregroundCooldownReady() = lastForegroundAt?.let { elapsed() - it >= FOREGROUND_COOLDOWN_MS } ?: true
-
     private fun official(preset: LlmPreset) = preset.id == OfficialLlmProvider.ID || settings.failover.expected(preset).id == OfficialLlmProvider.ID
     private suspend fun batches(lines: List<TranscriptLineEntity>, preset: LlmPreset, actual: LlmPreset,
         attempt: FeatureAttempt): List<List<TranscriptLineEntity>> {
@@ -203,12 +210,14 @@ class DigestRunner(
         return DigestOutcome.Retryable(reason)
     }
 
-    private suspend fun verifiedPendingChunks(preset: LlmPreset): MutableList<List<TranscriptLineEntity>> {
+    private suspend fun verifiedPendingChunks(preset: LlmPreset, activeIds: Set<Long>): MutableList<List<TranscriptLineEntity>> {
         val chunks = mutableListOf<List<TranscriptLineEntity>>()
         for (pending in dao.pendingDigests()) {
             val source = dao.refreshLines(pending.ids())
             // 保留短路顺序：来源不完整时不再查主题或核对模型。
-            if (source.size == pending.ids().size && dao.topicLineCount(pending.ids()) == 0 && matches(pending, source, preset))
+            if (source.size == pending.ids().size && dao.singleOrigin(source) &&
+                (source.all { it.id in activeIds } || dao.segmentOrigins(listOf(source.first().segmentId)).single().originId == null) &&
+                dao.topicLineCount(pending.ids()) == 0 && matches(pending, source, preset))
                 chunks += source
             else dao.removePendingDigest(pending.id)
         }
@@ -220,33 +229,29 @@ class DigestRunner(
         undigested: List<TranscriptLineEntity>,
         force: Boolean,
         preset: LlmPreset,
-        onIntervalDeferred: (() -> Unit)?,
+        origin: Long?,
+        mayWait: Boolean,
     ): Boolean {
-        val replayIds = chunks.flatten().map { it.id }.toSet()
-        val readySessions = sessions(undigested.filterNot { it.id in replayIds }, gapMillis()).map { session ->
-            if (closed(session, force)) session else settledPrefix(session)
+        val windows = windows(origin)
+        val gap = gapMillis()
+        val readySessions = sessions(undigested, gap).map { session ->
+            val snapshot = session.map { it.snapshot() }
+            if (windows.closed(snapshot, force, gap)) session
+            else session.take(windows.settledPrefixSize(snapshot, gap, settings.maxWaitMinutes.value * 60_000L))
         }
-        var batchInputs: Collection<List<TranscriptLineEntity>> = readySessions
-        if (onIntervalDeferred != null && official(preset)) {
-            val ready = readySessions.flatten()
-            if (ready.isEmpty()) return false
-            val deferredIds = prefs.getStringSet(DEFERRED_INTERVAL_LINES, emptySet()).orEmpty()
-            if (ready.any { it.id.toString() in deferredIds }) {
-                // 上轮碎片与这轮已就绪原话共用请求预算。原话时间只显示时分秒，合批按日期隔开。
-                val zone = ZoneId.systemDefault()
-                batchInputs = ready.groupBy { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalDate() }.values
-            } else if (ready.sumOf { (it.endAt - it.startAt).coerceAtLeast(0L) } < MIN_INTERVAL_SPEECH_MS) {
-                // 按原话保留凭据，新增、删除或进程重启都不会让剩余原话再推迟一轮。
-                val retainedIds = undigested.mapNotNull { it.id.toString().takeIf(deferredIds::contains) }.toSet()
-                check(prefs.edit().putStringSet(DEFERRED_INTERVAL_LINES, retainedIds + ready.map { it.id.toString() }).commit())
-                onIntervalDeferred()
-                return true
-            }
+        val actual = settings.failover.expected(preset)
+        val attempt = FeatureStrategy().resolve("digest", actual)
+        if (!official(preset)) {
+            for (ready in readySessions) chunks.addAll(batches(ready, preset, actual, attempt))
+            return false
         }
-        for (ready in batchInputs) {
-            val actual = settings.failover.expected(preset)
-            chunks.addAll(batches(ready, preset, actual, FeatureStrategy().resolve("digest", actual)))
-        }
+        // 每次请求都带同样一大段说明，零碎原话单独发最不划算：先攒着，到点再把相邻的小段合成一次发。
+        if (mayWait && tooFew(readySessions.flatten())) return true
+        val zone = ZoneId.systemDefault()
+        val merged = DigestBatches.mergeSmall(readySessions, attempt.param("maxBatchLines", DigestBatches.OFFICIAL_MAX_LINES),
+            attempt.param("maxBatchChars", DigestBatches.OFFICIAL_MAX_CHARS),
+            { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalDate() }) { it.text }
+        for (ready in merged) chunks.addAll(batches(ready, preset, actual, attempt))
         return false
     }
 
@@ -264,7 +269,8 @@ class DigestRunner(
             }
             _progress.value = _progress.value.copy(batch = index + 1, batchStartedAt = elapsed(), reasoningChars = 0, contentChars = 0)
             val refreshed = dao.refreshLines(chunk.map { it.id })
-            if (refreshed.size != chunk.size || refreshed.any { it.digestedAt != null }) continue
+            if (refreshed.size != chunk.size || refreshed.any { it.digestedAt != null } || !dao.singleOrigin(refreshed) ||
+                dao.topicLineCount(refreshed.map { it.id }) != 0) continue
             val error = try {
                 digest(refreshed, preset, key, onEvents)
             } catch (e: BatchInterrupted) {
@@ -316,17 +322,23 @@ class DigestRunner(
     private suspend fun cached(lines: List<TranscriptLineEntity>, primary: LlmPreset): PendingDigest? =
         dao.pendingDigest(identity(lines)) ?: dao.pendingDigests().firstOrNull { it.ids() == lines.map { l -> l.id } && matches(it, lines, primary) }
 
-    private class UnknownRequest(val failure: LlmException) : Exception(failure)
     private class BatchInterrupted(val result: DigestOutcome) : Exception()
+
+    /** 排队或切换服务期间原话被删：不再外发旧内容，剩下的原话下一轮重新成批。 */
+    private class SourceDeleted : Exception()
+    private suspend fun present(lines: List<TranscriptLineEntity>) = dao.refreshLines(lines.map { it.id }).size == lines.size
 
     private class ResizeBatch(val parts: List<List<TranscriptLineEntity>>, val actual: LlmPreset) : Exception()
 
     /** 整理一块；成功返回 null，否则返回错误类型 */
     private suspend fun digest(lines: List<TranscriptLineEntity>, preset: LlmPreset, key: String, onEvents: () -> Unit,
-        task: FeatureStrategy = FeatureStrategy(), preferred: LlmPreset? = null): LlmError? {
+        task: FeatureStrategy = FeatureStrategy(), preferred: LlmPreset? = null, taskId: String? = null): LlmError? {
         failureDetail = null
         retryFailure = true
+        // 拆批后的后半批可能等了很久，开始前再核对一次。
+        if (!present(lines)) return null
         val batchId = identity(lines)
+        val billingTask = taskId ?: journal.taskOf(lines.map { it.id })
         var storedId = batchId
         var usedPreset = preset
         var requested = false
@@ -340,28 +352,34 @@ class DigestRunner(
             if (cached == null && prefs.contains("split-$batchId")) {
                 val minLines = if (prefs.getLong("split-$batchId", 0) < 0) 2 else MIN_SPLIT_LINES
                 splitForRetry(lines, minLines)?.let { (left, right) ->
-                    return digest(left, preset, key, onEvents) ?: digest(right, preset, key, onEvents)
+                    return digestParts(listOf(left, right), billingTask, preset, key, onEvents)
                 }
             }
             val indexed = lines
-            val unfinished = dao.unfinishedForDigest()
+            val imported = dao.segmentOrigins(listOf(lines.first().segmentId)).singleOrNull()?.originId != null
+            if (imported && lines.any { it.eventId == null }) return null
+            val refreshing = imported
+            val oldEvents = if (refreshing) lines.mapNotNull { it.eventId }.toSet() else emptySet()
+            val unfinished = dao.unfinishedForDigest().filterNot { it.eventId in oldEvents }
             val candidates = unfinished.map { it.id }.toSet()
-            var thingBatch = thingExtraction?.prepare(indexed)
+            var thingBatch = if (refreshing) null else thingExtraction?.prepare(indexed)
             val thingTask = thingBatch?.let { FeatureStrategy() }
             var requireEvidence = false
             var digestAttempt: FeatureAttempt? = null
             var thingAttempt: FeatureAttempt? = null
             storedId = cached?.id ?: batchId
             val stored = cached ?: run {
+                val batch = settings.failover.DigestBatch(preset, lines.size)
                 val settingsAllowContext = settings.includeSituation.value
                 val segmentIds = lines.map { it.segmentId }.distinct()
                 val contextInputs = mutableMapOf<Boolean, Pair<SituationPrompt, String>>()
                 val received = try {
                     val adaptiveRequest: suspend (LlmPreset, String, String, String) -> LlmReply = { p, secret, a, b ->
                         val attempt = checkNotNull(digestAttempt)
+                        if (!present(lines)) throw SourceDeleted()
                         stage = "写请求凭据"
                         val ids = lines.joinToString(",") { it.id.toString() }
-                        journal.start(batchId, ids, consent)
+                        journal.start(batchId, ids, consent, billingTask, p.id == OfficialLlmProvider.ID)
                         stage = "等待回复"
                         usedPreset = p; requested = true
                         var thinkingChars = 0
@@ -373,8 +391,9 @@ class DigestRunner(
                             }) {
                                 attempt.request {
                                     val thing = thingAttempt
-                                    kotlinx.coroutines.withContext(OfficialLlmRequest(OfficialFeature.Digest, batchId, attempt.deterministicDigest)) {
+                                    kotlinx.coroutines.withContext(OfficialLlmRequest(OfficialFeature.Digest, attempt.deterministicDigest) + BillingTask(billingTask)) {
                                         suspend fun persist(raw: LlmReply) {
+                                            batch.received = true
                                             stage = "暂存回复"
                                             val row = PendingDigest(batchId, ids, (if (requireEvidence) EVIDENCE_PREFIX else "") + raw.content,
                                                 LocalDate.now().toString(), raw.promptTokens, raw.completionTokens, thingBatch?.revision,
@@ -392,24 +411,25 @@ class DigestRunner(
                             settings.slowStreak.result(p, false)
                             reply
                         } catch (e: LlmException) {
-                            if (thinkingChars > 0) settings.batchBudget.observedThinking(p, settings.deepThinking.value)
+                            batch.failed(e, p.id == OfficialLlmProvider.ID)
                             settings.batchBudget.failed(p, e.type == LlmError.TooSlow)
                             val hint = settings.slowStreak.result(p, e.type == LlmError.TooSlow)
-                            if (e.type == LlmError.TooSlow || e.type == LlmError.Network ||
-                                e.officialError == app.resound.official.OfficialError.Network || e.status in setOf(408, 504))
-                                throw UnknownRequest(e)
-                            if (hint != null) throw LlmException(e.type, e.status, hint, e.usage, e.truncated)
+                            // 只换展示文案，保留 silent 等分类字段，失败切换照原错误判断。
+                            if (hint != null) throw LlmException(e.type, e.status, hint, e.usage, e.truncated,
+                                silent = e.silent, officialError = e.officialError, diagnosis = e.diagnosis)
                             throw e
                         } finally {
                             if (thinkingChars > 0) settings.batchBudget.observedThinking(p, settings.deepThinking.value)
                         }
                     }
-                    kotlinx.coroutines.withContext(LlmSplitsOnSlow + OfficialLlmRequest(OfficialFeature.Digest, batchId)) {
-                        settings.failover.chatPrepared("整理", preset, key, preferred, failedUsage = { usage ->
+                    kotlinx.coroutines.withContext(LlmSplitsOnSlow + OfficialLlmRequest(OfficialFeature.Digest)) {
+                        settings.failover.chatPrepared("整理", preset, key, preferred, batch = batch, failedUsage = { usage ->
                             dao.addUsage(LocalDate.now().toString(), usage.promptTokens, usage.completionTokens, app.resound.usage.UsagePurpose.Digest, usage.cachedTokens)
                         }, prepare = { p ->
                             val attempt = task.resolve("digest", p)
-                            val resized = batches(lines, preset, p, attempt)
+                            // 主模型刚缩小的预算只约束后续批次。备用必须能接下原批，不能拆掉未决凭据。
+                            val resized = batches(lines, if (batch.unresolved == null) preset else p, p, attempt)
+                            if (resized.size > 1 && batch.unresolved != null) throw DigestBatchNeedsSplit()
                             if (resized.size > 1) throw ResizeBatch(resized, p)
                             digestAttempt = attempt
                             thingAttempt = thingTask?.resolve("things", p)
@@ -420,12 +440,20 @@ class DigestRunner(
                                     recordings.associate { it.id to it.playbackMillis }, marks, recordings)
                                 val (text, _) = situationPrompt.transcript(lines, unseparated = unseparated(segmentIds).toSet())
                                 val ignored = dao.ignoredForDigest(now() - 60L * 86_400_000)
-                                val input = DigestPrompt.withTodoContext(DigestPrompt.withHotwords(text, hotwords()), unfinished, ignored)
+                                val trip = if (imported) "" else tripPeriods(lines.minOf { it.startAt }, lines.maxOf { it.endAt })
+                                    .filter { period -> lines.any { it.startAt < period.last && it.endAt > period.first } }
+                                    .joinToString("\n") { period ->
+                                        val formatter = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
+                                        "${formatter.format(Instant.ofEpochMilli(period.first))}–${formatter.format(Instant.ofEpochMilli(period.last))} 出行中"
+                                    }
+                                val transcript = if (trip.isBlank()) text else "$text\n\n设备检测到的出行时段（仅作当时情境参考）\n$trip"
+                                val input = DigestPrompt.withTodoContext(DigestPrompt.withHotwords(transcript, hotwords()), unfinished, ignored)
                                 situationPrompt to ((thingBatch?.input?.let {
                                     BuiltinPromptTemplates.render("digest.things_user_separator", "THINGS_DATA" to it)
                                 } ?: "") + input)
                             }
-                            val today = LocalDate.now()
+                            val today = if (imported) Instant.ofEpochMilli(lines.first().startAt)
+                                .atZone(ZoneId.systemDefault()).toLocalDate() else LocalDate.now()
                             val prompt = attempt.prompt(template, today.toString()) {
                                 app.resound.digest.core.DigestPrompt.withUserRules(it, settings.userRules.value)
                             }
@@ -433,11 +461,24 @@ class DigestRunner(
                             val thingSystem = thingAttempt?.let { "\n\n${thingExtraction!!.system(it)}" }.orEmpty()
                             contextPrompt.system(DigestPrompt.system(prompt, today, appName)) + thingSystem to user
                         }, request = adaptiveRequest)
-                    }.also { actualModels[batchId] = it.actualModel ?: preset.model
+                    }.also { actualModels[batchId] = it.actualModel ?: usedPreset.model
                         it.diagnostics?.let { trace -> responseTraces[batchId] = trace } }
-                } catch (e: LlmException) { journal.clearActive(); throw e }
-                catch (e: LlmInputLimitException) { journal.clearActive(); throw e }
-                catch (e: ResizeBatch) { if (requested) journal.clearActive(); throw e }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    // 原话已全部删除：未决凭据没有可保护的内容，不再提示用户重试。
+                    if (e is SourceDeleted && dao.refreshLines(lines.map { it.id }).isEmpty()) { journal.clearActive(); throw e }
+                    if (!batch.received) batch.unresolved?.let {
+                        FailureNotes.record("digest/等待回复/${batchId.takeLast(12)}", it)
+                        if (batch.needsConsent) throw BatchInterrupted(DigestOutcome.NeedsUser(UNKNOWN))
+                        journal.clearActive()
+                        throw BatchInterrupted(DigestOutcome.Retryable(it.detail))
+                    }
+                    if (requested && (e is LlmException || e is LlmInputLimitException || e is ResizeBatch || e is SourceDeleted)) {
+                        val splitting = e is LlmException && e.type == LlmError.TooSlow && !batch.received
+                        journal.clearActive(splitFirstLine = if (splitting) lines.first().id else null)
+                    }
+                    throw e
+                }
                 stage = "清请求凭据"
                 journal.clearActive()
                 if (!sourcePresent) { responseTraces.remove(batchId); actualModels.remove(batchId); return null }
@@ -465,26 +506,28 @@ class DigestRunner(
             val (content, parsed) = digestAttempt?.parse(reply.content, { it.second.first.isEmpty() && it.second.second.isEmpty() }, ::parse) ?: parse()
             stage = "合并事件"
             val (events, items) = coalesceWithStrategy(parsed, settings, preset, key, dao, mergeTemplate, appName,
-                { cached == null && networkAllowed() }, requireEvidence, stored.strategy) { index, actual, secret, system, user ->
-                kotlinx.coroutines.withContext(OfficialLlmRequest(OfficialFeature.Digest, "$storedId-merge-$index")) {
+                { cached == null && networkAllowed() }, requireEvidence, stored.strategy) { _, actual, secret, system, user ->
+                kotlinx.coroutines.withContext(OfficialLlmRequest(OfficialFeature.Digest)) {
                     request(actual, secret, system, user)
                 }
             }
+            val model = actualModels[storedId] ?: usedPreset.model
             // 整理体检：只记结构计数，换模型、换提示词后哪里坏了一眼可见
             runCatching {
-                DigestHealthLog.record(appContext, actualModels[stored.id] ?: preset.model, app.resound.digest.core.DigestHealth.measure(
+                DigestHealthLog.record(appContext, model, app.resound.digest.core.DigestHealth.measure(
                     content, indexed.size, events.map { it.startAt to it.endAt }, items.count { it.category == "待办" }))
             }.onFailure { app.resound.diagnostics.FailureNotes.record("digest/DigestRunner.kt:health", it) }
             stage = "写事件和待办"
             val at = now()
             val save: suspend () -> Unit = { dao.transaction {
-                dao.saveDigest(
+                if (refreshing) dao.refreshImportDates(lines, items, at)
+                else dao.saveDigest(
                     events = events.mapIndexed { eventIndex, e ->
                         MemoryEventEntity(
                             startAt = e.startAt, endAt = e.endAt, scene = if (items.none { it.eventIndex == eventIndex && it.category in setOf("待办", "约定") } && isMedia(e.startAt, e.endAt)) "媒体" else e.scene, title = e.title, summary = e.summary,
                             pointsJson = JSONArray(e.points).toString(), peopleJson = JSONArray(e.people).toString(),
                             place = e.place, emotion = e.emotion, intensity = e.intensity, important = e.important,
-                            createdAt = at, model = actualModels[stored.id] ?: preset.model, strategy = e.strategy,
+                            createdAt = at, model = model, strategy = e.strategy,
                         ) to e.lineIds
                     },
                     items = { ids ->
@@ -501,10 +544,11 @@ class DigestRunner(
                 dao.removePendingDigest(storedId)
                 stage = "写事件和待办"
             } }
-            if (thingExtraction != null) thingExtraction.commit(thingBatch, content, events, save) else save()
+            if (thingExtraction != null && !refreshing) thingExtraction.commit(thingBatch, content, events, save) else save()
             actualModels.remove(storedId)
             prefs.edit().remove("local-$batchId").remove("local-$storedId").apply()
-            if (events.isNotEmpty()) onEvents()
+            journal.finishTask(billingTask)
+            if (!refreshing && events.isNotEmpty()) onEvents()
             runCatching { app.resound.search.EmbeddingScheduler.enqueue(appContext) }
             clearFailures(lines.first().id)
             if (requested) settings.batchBudget.succeeded(usedPreset)
@@ -513,12 +557,10 @@ class DigestRunner(
             throw e
         } catch (e: BatchInterrupted) {
             throw e
-        } catch (e: UnknownRequest) {
-            FailureNotes.record("digest/等待回复/${batchId.takeLast(12)}", e.failure)
-            throw BatchInterrupted(DigestOutcome.NeedsUser(UNKNOWN))
-        } catch (e: ResizeBatch) {
-            for (part in e.parts) digest(part, preset, key, onEvents, task, e.actual)?.let { return it }
+        } catch (_: SourceDeleted) {
             null
+        } catch (e: ResizeBatch) {
+            digestParts(e.parts, billingTask, preset, key, onEvents, task, e.actual)
         } catch (e: LlmInputLimitException) {
             throw e
         } catch (e: LlmException) {
@@ -530,9 +572,11 @@ class DigestRunner(
             }
             diagnostics.error(e.type, now())
             if (e.type == LlmError.Format) runCatching {
-                DigestHealthLog.record(appContext, preset.model, app.resound.digest.core.DigestHealth.formatFailure())
+                DigestHealthLog.record(appContext, actualModels[storedId] ?: usedPreset.model, app.resound.digest.core.DigestHealth.formatFailure())
             }
             failureDetail = e.detail
+            // 这一批还在处理或重试太密：只让它等下一轮，后面的批次照常整理。
+            if (e.officialError == OfficialError.Concurrency) throw BatchInterrupted(DigestOutcome.Retryable(e.detail))
             if (e.type == LlmError.Format) settings.batchBudget.failed(usedPreset, shrink = false)
             if (e.type in setOf(LlmError.Format, LlmError.TooSlow, LlmError.Truncated)) {
                 dao.removePendingDigest(storedId)
@@ -542,7 +586,7 @@ class DigestRunner(
                     if (truncated || e.type == LlmError.Format) check(prefs.edit()
                         .putLong("split-$batchId", if (truncated) -lines.first().id else lines.first().id).commit())
                     // 同一轮按时间处理两半，各自沿用原来的 identity、缓存及在途标记；大批不累计失败。
-                    return digest(first, preset, key, onEvents) ?: digest(second, preset, key, onEvents)
+                    return digestParts(listOf(first, second), billingTask, preset, key, onEvents)
                 }
             }
             if (e.rejected) {
@@ -559,7 +603,7 @@ class DigestRunner(
                 dao.removePendingDigest(storedId)
                 actualModels.remove(storedId)
                 splitForRetry(lines, MIN_REJECT_SPLIT_LINES)?.let { (first, second) ->
-                    return digest(first, preset, key, onEvents) ?: digest(second, preset, key, onEvents)
+                    return digestParts(listOf(first, second), billingTask, preset, key, onEvents)
                 }
                 dao.markDigested(lines.map { it.id }, now())
                 diagnostics.abandoned(lines.size, now())
@@ -567,7 +611,8 @@ class DigestRunner(
                 failureDetail = null
                 return null
             }
-            if (e.type == LlmError.Format && failed(lines.first().id) >= MAX_FORMAT_FAILURES) {
+            val cutOff = usedPreset.id == OfficialLlmProvider.ID && (e.truncated || e.type == LlmError.Truncated)
+            if ((e.type == LlmError.Format || cutOff) && failed(lines.first().id) >= MAX_FORMAT_FAILURES) {
                 // 这段连续几次都整理不出来：放弃，原话仍在“原话”页
                 dao.markDigested(lines.map { it.id }, now())
                 diagnostics.abandoned(lines.size, now())
@@ -576,9 +621,21 @@ class DigestRunner(
             } else e.type
         } catch (e: Exception) {
             FailureNotes.record("digest/$stage/${batchId.takeLast(12)}", e)
+            if (stage == "等待回复" && usedPreset.id == OfficialLlmProvider.ID) {
+                journal.clearActive()
+                throw BatchInterrupted(DigestOutcome.Retryable(LlmError.OfficialTemporary.human))
+            }
             if (stage == "等待回复") throw BatchInterrupted(DigestOutcome.NeedsUser(UNKNOWN))
             return localFailure(storedId, lines)
         }
+    }
+
+    /** 拆开的几份按时间顺序处理，各自接着原任务编号，一份没成就停在那里，下轮从那份继续。 */
+    private suspend fun digestParts(parts: List<List<TranscriptLineEntity>>, taskId: String, preset: LlmPreset, key: String,
+        onEvents: () -> Unit, task: FeatureStrategy = FeatureStrategy(), preferred: LlmPreset? = null): LlmError? {
+        val ids = journal.splitTask(taskId, parts.map { part -> part.map { it.id } })
+        for ((part, id) in parts.zip(ids)) digest(part, preset, key, onEvents, task, preferred, id)?.let { return it }
+        return null
     }
 
     /**
@@ -622,12 +679,14 @@ class DigestRunner(
 
     private fun gapMillis() = settings.pauseMinutes.value * 60_000L
 
-    private val windows = DigestWindows(RoomDigestWindowStore(dao), app.resound.platform.NowMillis(now))
-    internal suspend fun closed(session: List<TranscriptLineEntity>, force: Boolean): Boolean =
-        windows.closed(session.map { it.snapshot() }, force, gapMillis())
+    private fun windows(origin: Long?) =
+        DigestWindows(RoomDigestWindowStore(dao, origin), app.resound.platform.NowMillis(now))
 
-    internal suspend fun settledPrefix(session: List<TranscriptLineEntity>): List<TranscriptLineEntity> =
-        session.take(windows.settledPrefixSize(session.map { it.snapshot() }, gapMillis(), settings.maxWaitMinutes.value * 60_000L))
+    internal suspend fun closed(session: List<TranscriptLineEntity>, force: Boolean): Boolean {
+        val origins = dao.originsOf(session)
+        if (origins.values.distinct().size != 1 || session.any { it.segmentId !in origins }) return false
+        return windows(origins.values.first()).closed(session.map { it.snapshot() }, force, gapMillis())
+    }
 
     private fun failed(firstLineId: Long): Int {
         val n = prefs.getInt("fail-$firstLineId", 0) + 1
@@ -645,9 +704,6 @@ class DigestRunner(
     companion object {
         private const val UNKNOWN = "有一批整理未收到确定结果，可点“重试整理”重新请求"
         private const val LOCAL_RETRY = "整理的本地数据暂时无法保存，将自动重试"
-        private const val MIN_INTERVAL_SPEECH_MS = 60_000L
-        private const val FOREGROUND_COOLDOWN_MS = 120_000L
-        private const val DEFERRED_INTERVAL_LINES = "deferred-interval-lines"
         private const val EVIDENCE_PREFIX = "digest-evidence-v1\n"
         const val GAP_MS = AndroidDigestSettings.DEFAULT_PAUSE * 60_000L
         const val LONG_MS = AndroidDigestSettings.DEFAULT_MAX_WAIT * 60_000L
@@ -668,4 +724,12 @@ class DigestRunner(
         fun sessions(lines: List<TranscriptLineEntity>, gapMillis: Long = GAP_MS) = DigestBatches.sessions(lines, gapMillis, { it.startAt }, { it.endAt })
 
     }
+}
+
+internal suspend fun MemoryDao.originsOf(lines: List<TranscriptLineEntity>): Map<Long, Long?> =
+    lines.map { it.segmentId }.distinct().chunked(500).flatMap { segmentOrigins(it) }.associate { it.id to it.originId }
+
+internal suspend fun MemoryDao.singleOrigin(lines: List<TranscriptLineEntity>): Boolean {
+    val origins = originsOf(lines)
+    return lines.all { it.segmentId in origins } && origins.values.distinct().size == 1
 }

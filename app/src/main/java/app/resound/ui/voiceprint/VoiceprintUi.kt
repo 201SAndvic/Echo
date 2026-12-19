@@ -46,6 +46,7 @@ fun VoiceprintCard(repo: VoiceprintRepository) {
     val c = Rs.colors
     val state by repo.state.collectAsStateWithLifecycle()
     val people by repo.people.collectAsStateWithLifecycle()
+    val others = people.filter { it.id != 0L }
     var selected by remember { mutableStateOf<Long?>(null) }
     var adding by remember { mutableStateOf(false) }
     if (adding) AddPersonDialog(repo) { adding = false }
@@ -53,18 +54,20 @@ fun VoiceprintCard(repo: VoiceprintRepository) {
         androidx.compose.runtime.key(person.id) { PersonDialog(repo, person) { selected = null } }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        people.firstOrNull { it.id == 0L }?.let { me -> MyVoiceCard(repo, me) { selected = 0L } }
+        Spacer(Modifier.height(6.dp))
         Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("人物 · ${people.size}", style = RsType.section, color = c.textSecondary, modifier = Modifier.weight(1f))
+            Text(if (others.isEmpty()) "其他人" else "其他人 · ${others.size}", style = RsType.section, color = c.textSecondary, modifier = Modifier.weight(1f))
             Pill("添加人物", filled = false) { adding = true }
         }
-        RsCard(padding = PaddingValues(vertical = 4.dp)) {
-            people.forEachIndexed { i, person ->
+        if (others.isNotEmpty()) RsCard(padding = PaddingValues(vertical = 4.dp)) {
+            others.forEachIndexed { i, person ->
                 PersonRow(person) { selected = person.id }
-                if (i != people.lastIndex) Box(Modifier.padding(start = 68.dp).fillMaxWidth().height(0.5.dp).background(c.separator))
+                if (i != others.lastIndex) Box(Modifier.padding(start = 68.dp).fillMaxWidth().height(0.5.dp).background(c.separator))
             }
         }
-        // 认出“我”要拿身边人的声音作对照：别人的样本越多，越能分清哪句是你说的。
-        Text("在原话里长按一句，选“这是谁”，就能指定人物并学习声音。身边常说话的人标得越多，越容易认出哪句是你说的。", style = RsType.caption, color = c.textTertiary,
+        // 认出“我”要拿别人的声音作对照；点“不是我”就会留下不具名的对照，不用给每个人起名。
+        Text("不用给每个人起名。想记住某个人时，在原话里长按那个人说的一句，选“是谁说的”。", style = RsType.caption, color = c.textTertiary,
             modifier = Modifier.padding(horizontal = 4.dp))
         Spacer(Modifier.height(10.dp))
         SpeakerGestureCard(people)

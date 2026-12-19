@@ -108,7 +108,7 @@ interface CaptureDao {
     HistoryBound::class, EventEntity::class, HeartbeatEntity::class, BatteryEntity::class,
     TranscriptLineEntity::class, AsrUsageEntity::class, AsrAttemptEntity::class,
     MemoryEventEntity::class, MemoryItemEntity::class, LlmUsageV2Entity::class, AppPowerEntity::class,
-    VoiceprintSampleEntity::class, VoiceprintExclusionEntity::class, VoiceprintPersonEntity::class,
+    VoiceprintOtherEntity::class, VoiceprintSampleEntity::class, VoiceprintExclusionEntity::class, VoiceprintPersonEntity::class,
     AskConversationEntity::class, AskMessageEntity::class, ReviewEntity::class, LineFts::class, EventFts::class,
     ItemFts::class, EmbeddingEntity::class,
     PendingDigest::class, EnvSoundRow::class, SkillCardRow::class, SkillRunRow::class, LocationPoint::class, PlaceRow::class,
@@ -144,7 +144,7 @@ abstract class CaptureDatabase : RoomDatabase() {
     abstract fun screenTime(): ScreenTimeDao
     companion object {
         /** 当前数据库版本；加迁移时同步改这里 */
-        const val VERSION = 51
+        const val VERSION = 52
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: androidx.sqlite.SQLiteConnection) {
@@ -594,7 +594,37 @@ abstract class CaptureDatabase : RoomDatabase() {
 
         val MIGRATION_50_51 = object : Migration(50, 51) {
             override fun migrate(connection: androidx.sqlite.SQLiteConnection) {
-                connection.execSQL("ALTER TABLE segments ADD COLUMN completedAsrSource TEXT")
+                connection.execSQL("CREATE TABLE IF NOT EXISTS `voiceprint_others` (`segmentId` INTEGER NOT NULL, `groupKey` TEXT NOT NULL, `sourceLineId` INTEGER NOT NULL, `source` TEXT NOT NULL, `recordedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `vector` BLOB NOT NULL, PRIMARY KEY(`segmentId`, `groupKey`), FOREIGN KEY(`segmentId`) REFERENCES `segments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `index_voiceprint_others_source_recordedAt_segmentId_groupKey` ON `voiceprint_others` (`source`, `recordedAt`, `segmentId`, `groupKey`)")
+            }
+        }
+
+        val MIGRATION_51_52 = object : Migration(51, 52) {
+            override fun migrate(db: androidx.sqlite.SQLiteConnection) {
+                fun addColumn(table: String, name: String, definition: String): Boolean {
+                    db.prepare("PRAGMA table_info($table)").use { columns ->
+                        while (columns.step()) if (columns.getText(1) == name) return false
+                    }
+                    db.execSQL("ALTER TABLE $table ADD COLUMN $name $definition")
+                    return true
+                }
+                MIGRATION_50_51.migrate(db)
+                addColumn("segments", "completedAsrSource", "TEXT")
+                addColumn("import_records", "startEstimated", "INTEGER NOT NULL DEFAULT 0")
+                val legacy = addColumn("import_records", "deviceRecording", "INTEGER NOT NULL DEFAULT 0")
+                if (legacy) RecordingOrigin.backfill(db)
+                addColumn("import_fingerprints", "importRecordId", "INTEGER")
+                // 重放迁移不能覆盖用户后来选择的专题来源。
+                if (addColumn("topics", "sources", "TEXT NOT NULL DEFAULT ',0,'")) {
+                    db.execSQL("UPDATE topics SET sources=''")
+                    db.execSQL(app.resound.topic.TopicSources.KEEP_EXISTING)
+                }
+                if (legacy) {
+                    db.execSQL(RecordingOrigin.PAUSE_LEGACY)
+                    db.execSQL(RecordingOrigin.RESUME_UNREAD)
+                }
+                // 来源已随导入记录持久化，不再按录音时间反查设备传输表。
+                db.execSQL("DROP INDEX IF EXISTS index_device_transfers_phoneStart")
             }
         }
 
@@ -603,7 +633,7 @@ abstract class CaptureDatabase : RoomDatabase() {
             MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27,
             MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36,
             MIGRATION_36_37, MIGRATION_37_38, MIGRATION_38_39, MIGRATION_39_40, MIGRATION_40_41, MIGRATION_41_42, MIGRATION_42_43, MIGRATION_43_44,
-            MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51)
+            MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51, MIGRATION_51_52)
     }
 }
 

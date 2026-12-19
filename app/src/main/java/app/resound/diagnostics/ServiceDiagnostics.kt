@@ -33,7 +33,10 @@ data class ServiceConclusion internal constructor(val reason: String, val action
 }
 
 internal data class ServiceFailure(val kind: ServiceErrorKind, val status: Int? = null) {
-    val conclusion: ServiceConclusion get() = when (kind) {
+    /** 议题 #113：每类结论都带上状态码，归类不准时用户也能分辨；不带服务返回的原文。 */
+    val conclusion: ServiceConclusion get() = base.let { it.copy(reason = it.reason + statusSuffix) }
+    private val statusSuffix get() = status?.takeIf { it in 300..599 && kind != ServiceErrorKind.Other }?.let { "（HTTP $it）" } ?: ""
+    private val base: ServiceConclusion get() = when (kind) {
         ServiceErrorKind.Auth -> ServiceConclusion("密钥无效或已过期", "到服务商控制台确认权限或重新生成密钥后填进来")
         ServiceErrorKind.Quota -> ServiceConclusion("服务商账户余额不足或额度已用完", "到服务商控制台补充额度或换个密钥")
         ServiceErrorKind.RateLimit -> ServiceConclusion("请求太频繁，服务商限流了", "稍后再试，持续遇到时减少同时发出的请求")
@@ -69,12 +72,29 @@ internal data class ServiceFailure(val kind: ServiceErrorKind, val status: Int? 
     }
 }
 
+internal enum class IdentityStatus(val label: String) {
+    Normal("正常"), Pending("待确认"), Missing("密钥不存在"), ReadFailed("密钥库读取失败"), Recovered("已找回")
+}
+
 /** 本机独立偏好。每个服务仅保留一条分类、时间和 HTTP 状态码。 */
 class ServiceDiagnostics internal constructor(private val prefs: SharedPreferences, private val now: () -> Long) {
     constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences("service-diagnostics", Context.MODE_PRIVATE),
         System::currentTimeMillis,
     )
+
+    internal fun recordIdentity(status: IdentityStatus) {
+        runCatching {
+            val key = "identity-${status.name}"
+            prefs.edit().putLong(key, prefs.getLong(key, 0) + 1).putLong("$key-at", now()).apply()
+        }
+    }
+
+    internal fun identitySummary(): String = IdentityStatus.entries.mapNotNull { status ->
+        val key = "identity-${status.name}"
+        val count = prefs.getLong(key, 0)
+        if (count == 0L) null else "${status.label} ${count}次 最近${java.time.Instant.ofEpochMilli(prefs.getLong("$key-at", 0))}"
+    }.joinToString("；", prefix = "官方设备身份 ")
 
     fun latestConclusion(service: DiagnosticService): ServiceConclusion? = recent(service)?.first
 

@@ -60,6 +60,29 @@ sealed interface RecordTrigger {
     data object Manual : RecordTrigger
 }
 
+/** 一天里的时刻用当地时间的分钟数表示。星期用 1（周一）到 7（周日），空集合表示每天。 */
+sealed interface PushTiming {
+    data class OnChange(val minGapMinutes: Int = 30) : PushTiming
+    data class Today(val times: List<Int>, val weekdays: Set<Int> = emptySet()) : PushTiming
+    data class Yesterday(val at: Int) : PushTiming
+    data object Manual : PushTiming
+}
+
+enum class MessageUpdate { OnlyChanges, WholeDay }
+
+enum class PushContent { Records, Lines, DailyReview, WeeklyReview, SkillCards, Reminders, Footprint, ScreenTime, Sleep, Topics, Things }
+
+data class NextPush(val at: Long, val contents: Set<PushContent>)
+
+data class PushPreviewEntry(val title: String, val lines: List<String>)
+
+data class PushPreview(
+    val contents: Set<PushContent> = emptySet(),
+    val entries: List<PushPreviewEntry> = emptyList(),
+    val files: List<String> = emptyList(),
+    val error: String? = null,
+)
+
 /** 文件夹类通道怎么放文件 */
 enum class FolderLayout(val title: String) { ByCategory("按类别分文件"), ByDay("一天一个文件") }
 
@@ -105,8 +128,42 @@ data class PushSubscription(
     val screenTime: Boolean = false,
     /** 每天几点推屏幕时间（一天里的分钟数） */
     val screenTimeAt: Int = 22 * 60,
+    /** 卡 289：每晚睡眠（所有通道都能收；消息通道只收短摘要） */
+    val sleep: Boolean = false,
+    /** 几点推昨晚的睡眠（一天里的分钟数）；null 表示这一晚整理完就推 */
+    val sleepAt: Int? = null,
+    /** 卡 289：专题（能推整理结果的通道才能收） */
+    val topics: Boolean = false,
+    /** 专题什么时候推：只用 OnChange / Today / Manual，不用 Yesterday */
+    val topicsTiming: PushTiming = PushTiming.OnChange(30),
+    /** 卡 289：物品清单（东西放在哪；能推整理结果的通道才能收） */
+    val things: Boolean = false,
+    /** 物品什么时候推：只用 OnChange / Today / Manual，不用 Yesterday */
+    val thingsTiming: PushTiming = PushTiming.OnChange(30),
+    val dailyReview: Boolean = summaries,
+    val weeklyReview: Boolean = summaries,
+    val skillCards: Boolean = summaries,
+    val recordsTiming: PushTiming = SubscriptionRules.timing(trigger),
+    val linesTiming: PushTiming = SubscriptionRules.timing(trigger),
+    val messageUpdate: MessageUpdate = if (incremental) MessageUpdate.OnlyChanges else MessageUpdate.WholeDay,
+    /** 兼容仍使用旧模板的调用方和已经保存的共同排程。 */
+    val legacyTiming: Boolean = true,
+    /** 旧版消息通道已保存的昨日投递回执可用作定稿依据。 */
+    val migratedYesterday: Boolean = false,
 ) {
     companion object {
+        fun defaults(kind: PushKind): PushSubscription = when (kind) {
+            PushKind.Email, PushKind.Telegram -> PushSubscription(
+                reminders = true, records = RecordKind.entries.toSet(), skillCards = false,
+                recordsTiming = PushTiming.Yesterday(22 * 60), fullCheckAt = null, legacyTiming = false,
+            )
+            PushKind.MarkdownFolder, PushKind.LocalFolder, PushKind.Notion, PushKind.Ima, PushKind.Webhook ->
+                PushSubscription(records = RecordKind.entries.toSet(), fullCheckAt = (22 * 60).takeUnless { kind == PushKind.Ima },
+                    legacyTiming = false)
+            else -> PushSubscription(reminders = true, skillCards = false, incremental = false, fullCheckAt = null,
+                legacyTiming = false)
+        }
+
         /** 一键模板：选了再细调 */
         val PhoneNotice = PushSubscription(summaries = true, reminders = true, records = emptySet(), incremental = false, fullCheckAt = null)
         val ForAgents = PushSubscription(summaries = true, reminders = false, records = RecordKind.entries.toSet(),
@@ -206,6 +263,12 @@ interface PushChannels {
 
     /** 现在推一次（按订阅推整理结果和原话；增量通道只推变化） */
     suspend fun pushNow(id: Long): Result<String>
+
+    /** 最早已排程的一轮与同一时刻的内容。 */
+    fun nextPush(channelId: Long): NextPush? = null
+
+    /** 用本地数据预览“现在推一次”。 */
+    suspend fun preview(channelId: Long): PushPreview = PushPreview()
 
     /** 全部重新生成：文件夹类清空回响写的文件后整个重建（my-notes/ 不碰） */
     suspend fun rebuild(id: Long): Result<String>

@@ -28,6 +28,8 @@ import app.resound.digest.LlmReply
 import app.resound.digest.LlmError
 import app.resound.digest.LlmException
 import app.resound.digest.OfficialLlmProvider
+import app.resound.official.LedgerRun
+import app.resound.official.RunAction
 import app.resound.official.OfficialFeature
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -68,7 +70,9 @@ fun createAskRepository(
         zone = TimeZone.of(ZoneId.systemDefault().id),
         includeAppPlayback = { AppGraph.digestSettingsIfReady?.includeAppPlayback?.value == true },
         screenEnabled = { AppGraph.screenTimeSettingsIfReady?.enabled?.value == true },
-        playbackTitlesEnabled = { AppGraph.playbackTitleSettingsIfReady?.enabled?.value == true },
+        // 卡 292：节目名另有“整理时带上节目名”开关
+        playbackTitlesEnabled = { AppGraph.playbackTitleSettingsIfReady?.enabled?.value == true &&
+            AppGraph.digestSettingsIfReady?.includePlaybackTitles?.value == true },
     )
     val legacy = androidToolSearch(placeTools, usageHistory)
     val status = AskPlanningStatusReader(context, database)
@@ -143,13 +147,17 @@ fun createAskRepository(
             Triple(settings.preset, readKey(), settings.providers.saved.value.associate { it.id to compatibility.generation(it.id) })
         }
         if (key.isBlank() && !settings.canUseWithoutKey(preset) && !settings.failover.hasBackup(preset, OfficialFeature.Ask)) throw LlmException(LlmError.Auth)
+        // 一次提问里查资料、换服务、修出处的多次请求，明细合成一行
+        val ledgerRun = LedgerRun(LedgerRun.newId(), null, RunAction.Manual)
         val session = LlmFailover.StreamSession(preset, key).also { it.restartAskOnSwitch = true }
         fun generation() = generations[session.primary.id] ?: -1L
         val custom = AppGraph.prompts.list.value.any { it.id == "ask" && it.customized }
         AskEngine(
             stream = AskStream { messages, requested, delta, _ ->
-                settings.failover.stream("问答", session, messages, requested, client, delta,
-                    { p, c, hit -> database.memory().addUsage(LocalDate.now().toString(), p, c, UsagePurpose.Ask, hit) }, allowTools = requested.length() > 0)
+                withContext(ledgerRun) {
+                    settings.failover.stream("问答", session, messages, requested, client, delta,
+                        { p, c, hit -> database.memory().addUsage(LocalDate.now().toString(), p, c, UsagePurpose.Ask, hit) }, allowTools = requested.length() > 0)
+                }
             },
             definitions = JSONArray(catalog.definitions()),
             search = search,

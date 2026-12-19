@@ -38,13 +38,16 @@ object PreferenceBackupPolicy {
         "device-ui" to "用户确认过的关灯提示",
         "playback-title" to "记录播放标题开关及开启时刻",
         "screen-time" to "屏幕时间采集开关及开/关时刻；排除上次拉取节流时间",
+        "playback-hints" to "首页外放提醒：不再显示的选择、已提醒过的 App 和待看的提醒",
     )
     val secretPrefs = setOf(
         "transcribe", "digest-secrets", "push-secrets", "backup-secrets",
         "transcribe-header-secrets", "location-secrets", "backup-encryption-secrets",
     )
     val excluded = mapOf(
-        "official-device" to "官方服务的设备身份，与本机硬件密钥绑定，不备份；换机走恢复码",
+        "calendar-links" to "待办与手机日历日程的对应关系，日程编号只在本机日历有效，不备份；恢复备份时清空",
+        "official-run-names" to "额度明细里的自定义技能名只留在本机，不备份",
+        "official-device" to "官方设备的正式、待确认及归档记录绑定本机密钥，均不备份",
         "official-strategy" to "官方签名策略、本机版本历史与待发匿名回报，不备份",
         "official-config" to "官方服务发现的签名缓存，启动时重新拉取，不备份",
         "official-settings" to "官方服务的处理方同意、点数兜底与官方转写开关，换机后需重新确认，不备份",
@@ -61,6 +64,7 @@ object PreferenceBackupPolicy {
         "ask-compatibility" to "服务端能力探测缓存和失败冷却",
         "ask-suggestions" to "问答推荐缓存",
         "backup-diagnostics" to "本机备份诊断",
+        "nutstore-requests" to "坚果云请求额度和冷却时间，属于本机运行状态",
         "folder-import-problems" to "卡 210：文件夹录音转写失败的诊断行（不含文件名），只进问题记录，不备份",
         "diary-sync" to "日记上传失败状态",
         "digest-state" to "进行中整理和防重复付费状态，不属于用户设置",
@@ -70,7 +74,7 @@ object PreferenceBackupPolicy {
         "imports" to "导入任务及本机路径队列",
         "local-asr-process" to "本机识别进程连接和诊断",
         "llm-diagnostics" to "模型调用诊断和最近异常",
-        "service-diagnostics" to "自带密钥服务商的近期失败结论（本机，换机无意义）",
+        "service-diagnostics" to "服务商近期失败结论与本机官方设备身份状态统计，不备份",
         "phone-reminders" to "手机提醒去重和发送状态",
         "pipeline-runs" to "自动转写/整理每轮执行记录（诊断）",
         "pipeline-schedule" to "流水线到期/重试状态，属于本机运行状态",
@@ -83,6 +87,8 @@ object PreferenceBackupPolicy {
         "redo-jobs" to "重做任务和执行进度",
         "redo-ui" to "收起过的撤销提示，跟本机重做快照走",
         "segment-codec" to "本机编码器兼容性探测和崩溃标记",
+        "speaker-app-history" to "本机最近外放来源与最后观测时间，只供外放设置选择 App",
+        "speaker-diagnostics" to "本机外放判定诊断，只进问题记录，不备份",
         "setup" to "本机后台权限的人工确认；不能代替新手机授权",
         "strong-reminders" to "正在响铃的提醒内容和重复响铃状态",
         "things" to "寻物历史扫描初始化水位",
@@ -91,7 +97,11 @@ object PreferenceBackupPolicy {
         "topic-intro" to "专题说明卡片是否看过；换机后再看一次无妨",
         "update-times" to "更新检查和安装诊断",
     )
-    val backedUp: Set<String> get() = settings.keys + secretPrefs
+    // 独立加密容器，只备份选定的一份明文。沿用旧分类，旧版只认其中的 passphrase。
+    const val RECOVERY = "official-recovery"
+    const val RECOVERY_GROUP = "backup-encryption-secrets"
+    const val RECOVERY_KEY = "recoveryCode"
+    val backedUp: Set<String> get() = settings.keys + secretPrefs + RECOVERY
     val asrKeys = setOf("encryptedKey", "customEncryptedKey", "qwenEncryptedKey", "planEncryptedKey")
 
     /** 只解密生产代码使用的凭据键；容器内其他元数据不是密文，不能尝试 Base64 解码。 */

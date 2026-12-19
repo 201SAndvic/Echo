@@ -15,6 +15,8 @@ import app.resound.official.OfficialConfig
 import app.resound.official.OfficialDiscovery
 import app.resound.official.OfficialError
 import app.resound.official.OfficialFeature
+import app.resound.official.OfficialDevice
+import app.resound.official.OfficialRegistrar
 import app.resound.official.OfficialIdentity
 import app.resound.official.OfficialLlm
 import app.resound.official.OfficialRequests
@@ -40,11 +42,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -53,6 +55,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [32], application = Application::class)
@@ -62,6 +65,7 @@ class OfficialLlmA3Test {
         val settings = AndroidOfficialSettings(context.getSharedPreferences("official-settings", 0))
         val requestsSeen = mutableListOf<String>()
         val processorHeaders = mutableListOf<String?>()
+        var lost = false
         var code: OfficialError? = null
         val seen = mutableListOf<String>()
         val base = "https://fixture.invalid"
@@ -87,12 +91,14 @@ class OfficialLlmA3Test {
             }
         }
         private val requests = OfficialRequests(transport, object : OfficialIdentity {
-            override fun registeredId() = "phone"
-            override fun registration(challenge: String): JsonObject = error("意外注册")
-            override fun remember(deviceId: String) = Unit
+            override val registered = true
+            override suspend fun resolve(registrar: OfficialRegistrar, startNew: Boolean): OfficialDevice {
+                if (lost) throw app.resound.official.OfficialException(OfficialError.IdentityLost)
+                return OfficialDevice("phone", ::sign)
+            }
             override fun nonce() = "nonce"
             override fun sha256(bytes: ByteArray) = byteArrayOf()
-            override fun sign(bytes: ByteArray) = "signature"
+            fun sign(bytes: ByteArray) = "signature"
         }, { 1000L }, { settings.consentedProcessorsRevision.value })
         private val config = OfficialConfig.direct(base).let { direct ->
             if (disable == null) direct else direct.copy(switches = direct.switches + (disable.wire to false))
@@ -272,6 +278,11 @@ class OfficialLlmA3Test {
                             {}, { true }, provider, files = files)
                         engine.run("fixture", RedoRequest(ids, scope = kind), {}, { _, _ -> })
                         assertEquals("$module:$label", db.redoData().events(0, 3_600_000).single().strategy)
+                        if (label != "builtin") {
+                            val run = f.sent.last().getJSONObject("run")
+                            assertEquals("redo", run.getString("action"))
+                            assertEquals("同一任务续做仍是一行", UUID.nameUUIDFromBytes("redo:fixture".encodeToByteArray()).toString(), run.getString("id"))
+                        }
                         if (label == "builtin") assertEquals(emptyList<String>(), f.byokHeaders.last())
                         else assertEquals(listOf("$module:$label"), f.strategyHeaders.last())
                     }
@@ -285,9 +296,27 @@ class OfficialLlmA3Test {
         }
     }
 
+    @Test fun everyRequestCarriesItsLedgerRun() = runBlocking {
+        val f = Fixture()
+        f.selectOfficial()
+        f.settings.consentProcessors("p1")
+        f.withDatabase { db ->
+            suspend fun send(use: LlmUse) = f.digest.failover.request(use, db.memory(), f.client::chatJson)(f.digest.preset, "", "s", "u")
+            val outer = app.resound.official.LedgerRun("0123456789abcdef", "import_training", app.resound.official.RunAction.Manual)
+            kotlinx.coroutines.withContext(outer.part(2, 3)) { send(LlmUse.ImportMinutes) }
+            repeat(2) { send(LlmUse.AskSuggestion) }
+            send(LlmUse.Todo)
+        }
+        val runs = f.sent.map { it.getJSONObject("run") }
+        assertEquals("""{"id":"0123456789abcdef","name":"import_training","action":"manual","stage":"part","part":2,"total":3}""", runs[0].toString())
+        assertEquals(listOf("ask_suggestion", "ask_suggestion", ""), runs.drop(1).map { it.optString("name") })
+        assertEquals(listOf("auto", "auto", "manual"), runs.drop(1).map { it.getString("action") })
+        assertEquals(4, runs.map { it.getString("id") }.distinct().size)
+    }
+
     @Test fun officialWirePurposeForEveryCallSite() = runBlocking {
         val expected = mapOf("合并事件" to "digest", "回顾" to "review", "夜里周报" to "review", "技能" to "skill",
-            "重做技能" to "skill", "导入纪要" to "skill", "技能生成" to "draft", "专题整理" to "topic",
+            "重做技能" to "skill", "导入纪要" to "topic", "技能生成" to "draft", "专题整理" to "topic",
             "手动待办" to "todo", "寻物" to "things", "问答推荐" to "ask")
         val f = Fixture()
         f.selectOfficial()
@@ -334,6 +363,24 @@ class OfficialLlmA3Test {
         f.code = null
         assertEquals("服务端选模", f.run().actualModel)
         assertEquals(1, f.requestsSeen.count { it == "/v1/trial/claim" })
+    }
+
+    @Test fun lostIdentityStopsDigestAndAskUntilUserActs() = runBlocking {
+        val f = Fixture()
+        f.selectOfficial()
+        f.settings.consentProcessors("p1")
+        f.lost = true
+        val failure = runCatching { f.run() }.exceptionOrNull() as LlmException
+        assertEquals(LlmError.OfficialNeedsUser, failure.type)
+        assertEquals(OfficialError.IdentityLost, failure.officialError)
+        assertFalse(failure.type.retryable)
+        val (preset, key) = f.providers.credentials()
+        val ask = runCatching {
+            f.client.streamChat(preset, key, JSONArray(), JSONArray(), {}, { _, _ -> })
+        }.exceptionOrNull() as LlmException
+        assertEquals(LlmError.OfficialNeedsUser, ask.type)
+        assertEquals(OfficialError.IdentityLost, ask.officialError)
+        assertTrue(f.requestsSeen.isEmpty())
     }
 
     @Test fun processorsChangeRequiresUserAndBlocksUntilNewConsent() = runBlocking {

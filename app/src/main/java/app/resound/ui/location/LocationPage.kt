@@ -154,6 +154,23 @@ fun LocationPage(repo: LocationRepository, bottom: Dp) {
                 }
             }
         }
+        val tripEnabled by repo.settings.tripEnabled.collectAsStateWithLifecycle()
+        val askActivity = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            repo.refreshTrip()
+        }
+        if (enabled) RsCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("识别出行状态", style = RsType.headline, color = c.text)
+                    Text("整理时标记对应录音为出行中，只附状态和时间。", style = RsType.subhead, color = c.textSecondary)
+                }
+                Toggle(tripEnabled) { on ->
+                    repo.settings.setTripEnabled(on)
+                    if (on && !repo.settings.hasActivityPermission()) askActivity.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+                    else repo.refreshTrip()
+                }
+            }
+        }
         if (enabled && (!fg || !bg)) {
             RsCard(color = c.accentSoft) {
                 Text(if (!fg) "需要定位权限" else "建议改成“始终允许”", style = RsType.headline, color = c.text)

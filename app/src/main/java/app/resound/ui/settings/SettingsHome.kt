@@ -66,6 +66,7 @@ private object Tints {
     val capture = Color(0xFF555CA8); val devices = Color(0xFF5278A8); val transcript = Color(0xFF5476A0)
     val voiceprint = Color(0xFF7968AA); val env = Color(0xFF477D93); val location = Color(0xFF487E89)
     val screenTime = Color(0xFF65769C); val night = Color(0xFF6E6AD8)
+    val playback = Color(0xFF5476A0)
     // 整理：紫蓝系
     val model = Color(0xFF7C5CC4); val credits = Color(0xFF676DA4); val skills = Color(0xFF5B5BD6); val push = Color(0xFF3B82C4)
     // 数据：绿
@@ -154,6 +155,16 @@ internal fun SettingsList(
                 }
                 SRow(SettingsGlyph.Mic, Tints.capture, SettingsPage.Capture.title, captureLine,
                     alert = if (status.state == CaptureState.Stopped || status.state == CaptureState.NoPermission) c.critical else null) { onOpen(SettingsPage.Capture) }
+                // 卡 292：录到手机外放时用户先到“记录”里找，紧挨录音管理
+                if (runCatching { AppGraph.playbackSettings }.isSuccess) {
+                    Divider()
+                    SRow(SettingsGlyph.Speaker, Tints.playback, SettingsPage.Playback.title, app.resound.ui.transcript.playbackSummary()) { onOpen(SettingsPage.Playback) }
+                }
+                // 卡 319：和外放声音挨着——一个管这台手机放的，一个管周围的
+                app.resound.ui.envsound.envSoundSummary()?.let { v ->
+                    Divider()
+                    SRow(SettingsGlyph.Wave, Tints.env, SettingsPage.EnvSound.title, v) { onOpen(SettingsPage.EnvSound) }
+                }
                 if (AppGraph.isDevicesReady) {
                     Divider()
                     SRow(SettingsGlyph.Device, Tints.devices, SettingsPage.Devices.title, app.resound.ui.verify.devicesSummary()) { onOpen(SettingsPage.Devices) }
@@ -213,14 +224,11 @@ internal fun SettingsList(
                 }
             }
         }
-        // ---------- 线索：听到的环境、手机、去过哪、睡得怎样，和“一天的线索”一一对应 ----------
+        // ---------- 线索：手机、去过哪、睡得怎样 ----------
         item {
             GroupSection("线索") {
                 var first = true
                 @Composable fun gap() { if (!first) Divider(); first = false }
-                app.resound.ui.envsound.envSoundSummary()?.let { v ->
-                    gap(); SRow(SettingsGlyph.Wave, Tints.env, SettingsPage.EnvSound.title, v) { onOpen(SettingsPage.EnvSound) }
-                }
                 val stOn = if (AppGraph.isScreenTimeReady) AppGraph.screenTimeSettings.enabled.collectAsStateWithLifecycle().value else false
                 gap(); SRow(SettingsGlyph.Clock, Tints.screenTime, SettingsPage.ScreenTime.title, if (stOn) "已开启" else "未开启") { onOpen(SettingsPage.ScreenTime) }
                 if (AppGraph.isLocationReady) {

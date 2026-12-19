@@ -18,10 +18,14 @@ interface RedoDao {
     @Query("DELETE FROM redo_snapshot") suspend fun clear()
     @Query("SELECT * FROM memory_events WHERE deleted = 0 AND startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='memory_events'), 1e25) AND startAt < :end AND endAt > :start ORDER BY startAt, id")
     suspend fun events(start: Long, end: Long): List<MemoryEventEntity>
-    @Query("SELECT * FROM segments WHERE startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND startAt < :end AND endAt > :start ORDER BY startAt, id")
-    suspend fun segments(start: Long, end: Long): List<SegmentEntity>
+    @Query("SELECT s.* FROM segments s WHERE ${RecordingOrigin.ID} IS :origin AND startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND startAt < :end AND endAt > :start ORDER BY startAt, id")
+    suspend fun segments(start: Long, end: Long, origin: Long?): List<SegmentEntity>
     @Query("SELECT * FROM memory_items WHERE eventId IN (:ids)") suspend fun items(ids: List<Long>): List<MemoryItemEntity>
     @Query("SELECT * FROM transcript_lines WHERE eventId IN (:ids) ORDER BY startAt, id") suspend fun eventLines(ids: List<Long>): List<TranscriptLineEntity>
-    @Query("SELECT * FROM skill_cards WHERE deletedAt IS NULL") suspend fun cards(): List<SkillCardRow>
+    // 专属纪要由导入或专题自行维护，不因同一时段的普通事件被重做而删除。
+    @Query("""SELECT * FROM skill_cards WHERE deletedAt IS NULL
+        AND id NOT IN (SELECT cardId FROM import_records WHERE cardId IS NOT NULL)
+        AND id NOT IN (SELECT cardId FROM topics WHERE cardId IS NOT NULL AND sources != ',0,')""")
+    suspend fun cards(): List<SkillCardRow>
     @Update suspend fun item(row: MemoryItemEntity)
 }

@@ -2,6 +2,8 @@ package app.resound.recordings
 
 import android.app.Application
 import android.content.Context
+import androidx.room.Room
+import androidx.sqlite.driver.AndroidSQLiteDriver
 import app.resound.data.*
 import app.resound.push.*
 import kotlinx.coroutines.*
@@ -13,6 +15,7 @@ import org.junit.Assert.*
 import org.junit.runner.RunWith
 import org.robolectric.*
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.SQLiteMode
 import java.io.File
 import java.time.*
 
@@ -107,6 +110,111 @@ class Recording214Test {
         context.getSharedPreferences("214outbox",0),object:PushSecrets {
             override fun read(ref:String)=""; override fun write(ref:String,value:String){}; override fun remove(ref:String){}
         },PushTransport(),{},stateDirectory=File(root,"push"))
+
+    private fun database() = Room.inMemoryDatabaseBuilder(context, CaptureDatabase::class.java)
+        .setDriver(AndroidSQLiteDriver()).build()
+
+    @Test @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun heldRefreshKeepsEligibilityAndOnlyReadsChangedOrNewSegments() = runBlocking {
+        val db = database()
+        try {
+            val rows = (1L..3L).map { id ->
+                row(id).row.segment.let { it.copy(startAt = it.startAt + id * 6000, endAt = it.endAt + id * 6000) }
+            }
+            rows.forEach { db.capture().segment(it) }
+            val overlapping = rows[1]
+            db.memory().insertEvent(MemoryEventEntity(11, overlapping.startAt, overlapping.endAt, "会议", "合成事件",
+                "", "[]", "[]", null, null, null, false, false, now, "test"))
+            db.transcribe().insertLines(listOf(TranscriptLineEntity(segmentId = 1, startAt = rows.first().startAt,
+                endAt = rows.first().endAt, text = "合成原话", speakerTag = null, eventId = 11)))
+            val channels = channels()
+            channels.saveWithSubscription(null, PushKind.LocalFolder, "测试",
+                mapOf("treeUri" to "content://test/tree/folder", "displayName" to "folder"),
+                PushSubscription(audio = AudioPush.All, excludeMedia = true, backfillDays = null), PushFormat.Markdown, false).getOrThrow()
+            val sources = RecordingSources(db, root)
+            val loads = mutableListOf<Set<Long>>()
+            val runtime = RecordingAudioPush(context, channels, { error("保留核算不读全范围") },
+                changes = RecordingSourceChanges(db), byIds = { ids -> loads += ids; sources.loadIds(ids) }, now = { now })
+            val all = setOf(1L, 2L, 3L)
+            assertEquals(all, runtime.protectedIds(all))
+            repeat(3) { assertEquals(all, runtime.protectedIds(all)) }
+            db.transcribe().update(rows.last().copy(sentMillis = 123))
+            assertEquals(all, runtime.protectedIds(all))
+            assertEquals(listOf(all), loads)
+            db.writeSql("UPDATE memory_events SET scene='媒体' WHERE id=11")
+            assertEquals(setOf(3L), runtime.protectedIds(all))
+            assertEquals(listOf(all, setOf(1L, 2L)), loads)
+            db.memory().hideEvent(11)
+            assertEquals(all, runtime.protectedIds(all))
+            assertEquals(listOf(all, setOf(1L, 2L), setOf(1L, 2L)), loads)
+        } finally { db.close() }
+    }
+
+    @Test @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun audioCursorSurvivesRestartAndRewritesCompleteDailyTextAfterEditAndPrivacyDelete() = runBlocking {
+        val db = database()
+        try {
+            val channels = channels()
+            val subscription = PushSubscription(audio = AudioPush.All, audioText = AudioText.Both, backfillDays = null)
+            val id = channels.saveWithSubscription(null, PushKind.LocalFolder, "测试",
+                mapOf("treeUri" to "content://test/tree/folder", "displayName" to "folder"),
+                subscription, PushFormat.Markdown, false).getOrThrow()
+            for (key in 1L..3L) {
+                val data = row(key).row
+                db.capture().segment(data.segment)
+                db.transcribe().insertLines(data.lines.map { it.copy(text = "段落$key") })
+            }
+            var clock = now - 1000
+            val sources = RecordingSources(db, root)
+            var full = 0
+            var days = 0
+            val idLoads = mutableListOf<Set<Long>>()
+            val remote = Remote()
+            fun runtime() = RecordingAudioPush(context, channels,
+                { keys -> full++; sources.loadIds(keys) }, { _, _ -> remote }, {},
+                changes = RecordingSourceChanges(db), byIds = { keys -> idLoads += keys; sources.loadIds(keys) },
+                pendingSource = sources::loadIds, daySource = { keys -> days++; sources.loadIds(keys) }, now = { clock })
+
+            val daily = RecordingKeepRules.dailyPath(day.toString())
+            assertFalse(runtime().run(id))
+            assertEquals(3, remote.audio)
+            assertFalse(remote.texts.containsKey(daily))
+            assertFalse(runtime().run(id))
+            assertEquals(1, full)
+            assertTrue(idLoads.isEmpty())
+            assertEquals(0, days)
+
+            clock = now
+            assertFalse(runtime().run(id))
+            assertEquals(1, days)
+            for (key in 1L..3L) assertTrue(remote.texts.getValue(daily).contains("段落$key"))
+            db.writeSql("UPDATE transcript_lines SET text='修改段落' WHERE id=2")
+            assertFalse(runtime().run(id))
+            assertEquals(listOf(setOf(2L)), idLoads)
+            assertEquals(2, days)
+            assertTrue(remote.texts.getValue(daily).contains("修改段落"))
+            assertTrue(remote.texts.getValue(daily).contains("段落1"))
+            assertTrue(remote.texts.getValue(daily).contains("段落3"))
+            assertFalse(remote.texts.getValue(daily).contains("：段落2"))
+
+            val deleting = runtime()
+            deleting.withPrivacy(listOf(1)) {
+                db.transcribe().deleteSegmentRow(1)
+                app.resound.privacy.ForgetResult(1, 0, 0, 0)
+            }
+            assertFalse(deleting.run(id))
+            assertEquals(listOf(setOf(2L), setOf(1L)), idLoads)
+            assertEquals(3, days)
+            assertEquals(1, full)
+            assertEquals(3, remote.audio)
+            val final = remote.texts.getValue(daily)
+            assertTrue(final.contains("修改段落") && final.contains("段落3"))
+            assertFalse(final.contains("段落1"))
+            assertEquals(3, deleting.pendingDeletes.first().count { it.manual })
+            assertTrue(remote.deleted.isEmpty())
+        } finally { db.close() }
+    }
+
     @Test fun privacyNeverDeletesRemoteEvenWithOldSwitchOn() = runBlocking {
         // 远端文件一律不自动删：旧设置 audioPrivacyDelete=true 也只列清单，不探测、不删除；逐字稿在下次上传时重写。
         val channels=channels()
@@ -209,4 +317,129 @@ class Recording214Test {
         val constraints=RecordingAudioPush.request(1,true,true,true).workSpec.constraints
         assertTrue(constraints.requiresCharging()); assertEquals(androidx.work.NetworkType.NOT_REQUIRED,constraints.requiredNetworkType)
     }
+    @Test @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun largeSpeechHistoryBoundsSourceWindow() = runBlocking {
+        val stats = app.resound.diagnostics.DatabaseQueryStats { now }
+        val db = Room.inMemoryDatabaseBuilder(context, CaptureDatabase::class.java)
+            .setDriver(app.resound.diagnostics.QueryStatsDriver(AndroidSQLiteDriver(), stats)).build()
+        try {
+            val channels = channels()
+            val sub = PushSubscription(audio = AudioPush.Speech, lines = LinesMode.All, backfillDays = null,
+                summaries = false, legacyTiming = false)
+            val id = channels.saveWithSubscription(null, PushKind.MarkdownFolder, "合成通道",
+                mapOf("url" to "https://example.invalid/dav/", "account" to "test@example.invalid", "password" to "test", "folder" to "test"),
+                sub, PushFormat.Markdown, false).getOrThrow()
+            db.writeSql("""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<24000)
+                INSERT INTO segments(id,startAt,endAt,sourceId,path,sizeBytes,status)
+                SELECT n,?+n*90000,?+n*90000+1000,'mic',?||n||'.ogg',5,'Done' FROM seq""",
+                arrayOf<Any>(now-26*86400000L, now-26*86400000L, root.path+"/"))
+            db.writeSql("""INSERT INTO transcript_lines(id,segmentId,startAt,endAt,text)
+                SELECT id,id,startAt,endAt,?||id FROM segments WHERE id%4=0""", arrayOf("合成原话".repeat(20)))
+            db.writeSql("""INSERT INTO env_sounds(segmentId,startAt,endAt,path,verdict,tags,sounds,scores,skipped,markMedia,restored,reportedWrong,elapsedMs)
+                SELECT id,startAt,endAt,path,'Media','','','',1,1,0,0,0 FROM segments WHERE id%4=1""")
+            repeat(4) { row((it+1)*4L) }
+            val sources = RecordingSources(db, root, includeImports = true)
+            var largest = 0
+            var total = 0
+            val bean = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null)
+            fun allocated() = Class.forName("com.sun.management.ThreadMXBean").getMethod("getTotalThreadAllocatedBytes").invoke(bean) as Long
+            fun used(): Long { System.gc(); return Runtime.getRuntime().let { it.totalMemory()-it.freeMemory() } }
+            var base = used()
+            var allocation = allocated()
+            fun track(rows: List<RecordingSource>): List<RecordingSource> {
+                total += rows.size
+                if (rows.size > largest) {
+                    largest = rows.size
+                    println("source=$largest liveDelta=${used()-base}")
+                }
+                return rows
+            }
+            val remote = Remote()
+            var continuations = 0
+            fun runtime() = RecordingAudioPush(context, channels,
+                { track(sources.loadIds(it)) }, { _, _ -> remote }, {},
+                changes = RecordingSourceChanges(db), byIds = { track(sources.loadIds(it)) },
+                continueUpload = { continuations++ }, now = { now })
+            assertFalse(runtime().run(id))
+            println(stats.current())
+            println("audio total=$total allocated=${allocated()-allocation}")
+            assertEquals(4, remote.audio)
+            assertEquals(1, continuations)
+            assertFalse(runtime().run(id))
+            val loaded = total
+            assertFalse(runtime().run(id))
+            assertEquals(loaded, total)
+            assertEquals(1, continuations)
+            assertEquals(4, remote.audio)
+            assertEquals(26, remote.texts.size)
+
+            suspend fun measure(linesPerSegment: Int) {
+                if (linesPerSegment > 1) db.writeSql("""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?)
+                    INSERT INTO transcript_lines(segmentId,startAt,endAt,text)
+                    SELECT s.id,s.startAt+n,s.endAt,?||n FROM segments s,seq WHERE s.id%4=0""",
+                    arrayOf<Any>(linesPerSegment,"合成原话".repeat(20)))
+                base = used()
+                allocation = allocated()
+                channels.subscriptions.attachPublicationSources(db) { now }
+                val state = PushSyncState(File(root,"timed$linesPerSegment.json"), indexed=true, partial=true)
+                val zone = ZoneId.systemDefault()
+                val history = app.resound.platform.ZoneHistory(emptyList(),zone.id)
+                val channel = channels.channels.value.single()
+                val timed = TimedPush(channel, state,now,zone,history,channels.subscriptions.publicationDates,
+                    { date, lines -> channels.subscriptions.archiveSource(date,lines,false,history) },
+                    channels.subscriptions.publicationChanges,true) { _,_->null }
+                val packet = timed.prepare(TimedSelection.select(sub,org.json.JSONObject(),now,zone,true),false,false)
+                state.json.put("timedPending",packet.json)
+                state.save()
+                println("timed days=${packet.days.length()} liveDelta=${used()-base} allocated=${allocated()-allocation}")
+                println(stats.current())
+                assertEquals(0, packet.days.length())
+                assertEquals(0, packet.files.length())
+                val reopened = PushSyncState(File(root,"timed$linesPerSegment.json"), indexed=true, partial=true, folder=true)
+                assertEquals(26, reopened.folderIndex!!.sectionKeys("timedPending/days").size)
+                assertEquals(27, reopened.folderIndex!!.sectionKeys("timedPending/files").size)
+                assertEquals(0, TimedPacket(reopened.json.getJSONObject("timedPending")).days.length())
+            }
+            measure(1)
+            measure(16)
+            assertTrue("一次加载了 $largest 段", largest <= 256)
+        } finally { db.close() }
+    }
+    @Test @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun audioQueueRechecksDeletedAndNewRowsBetweenBatches() = runBlocking {
+        val db = database()
+        try {
+            val channels = channels()
+            val subscription = PushSubscription(audio = AudioPush.Speech, backfillDays = 2)
+            val id = channels.saveWithSubscription(null, PushKind.LocalFolder, "分批",
+                mapOf("treeUri" to "content://test/tree/folder", "displayName" to "folder"),
+                subscription, PushFormat.Markdown, false).getOrThrow()
+            suspend fun insert(key: Long) {
+                val data = row(key).row
+                db.capture().segment(data.segment)
+                db.transcribe().insertLines(data.lines.map { it.copy(text = "原话$key") })
+            }
+            for (key in 1L..22L) insert(key)
+            val sent = mutableListOf<String>()
+            val remote = object : Remote() {
+                override suspend fun audio(path: String, file: File) { sent += file.name }
+            }
+            var more = 0
+            fun runtime() = RecordingAudioPush(context, channels, RecordingSources(db, root)::loadIds,
+                { _, _ -> remote }, {}, changes = RecordingSourceChanges(db), continueUpload = { more++ }, now = { now })
+            assertFalse(runtime().run(id))
+            assertEquals(20, sent.size)
+            runtime().withPrivacy(listOf(21L)) {
+                db.transcribe().deleteSegmentRow(21)
+                app.resound.privacy.ForgetResult(1,0,0,0)
+            }
+            insert(23)
+            assertFalse(runtime().run(id))
+            assertEquals((1..23).filterNot { it == 21 }.map { "$it.ogg" }, sent)
+            assertEquals(1, more)
+            val text = remote.texts.values.single()
+            assertTrue("原话1" in text && "原话23" in text && "原话21" !in text)
+        } finally { db.close() }
+    }
+
 }

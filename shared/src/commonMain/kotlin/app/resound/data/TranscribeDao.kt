@@ -29,6 +29,13 @@ data class AsrAttemptEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, v
 data class SegmentWithLines(@Embedded val segment: SegmentEntity,
     @Relation(parentColumn = "id", entityColumn = "segmentId") val lines: List<TranscriptLineEntity>)
 
+data class DayTranscript(@Embedded val segment: SegmentEntity,
+    @Relation(parentColumn = "id", entityColumn = "segmentId") val lines: List<TranscriptLineEntity>,
+    val importName: String?, val originId: Long?)
+
+data class RecordingEvent(val id: Long, val startAt: Long, val endAt: Long, val scene: String, val title: String)
+data class RecordingEventLink(val segmentId: Long, val eventId: Long)
+
 data class QueueCounts(val pending: Int, val failed: Int, val running: Boolean)
 data class VoiceprintCounts(val processed: Int, val pending: Int)
 data class AsrUsageTotals(val todayMillis: Long, val totalMillis: Long)
@@ -42,9 +49,6 @@ abstract class TranscribeDao {
     abstract suspend fun recordedSpeechMillis(since: Long, until: Long): Long
 
     @Transaction open suspend fun <T> transaction(block: suspend () -> T): T = block()
-    @Query("""SELECT EXISTS(SELECT 1 FROM segments WHERE (sourceId='mic' OR speakerIntervals IS NOT NULL) AND status='Done' AND playbackMillis>0
-        GROUP BY date(startAt/1000.0, 'unixepoch', 'localtime') HAVING SUM(playbackMillis)>1800000)""")
-    abstract fun hasHeavyPlaybackDay(): Flow<Boolean>
 
     /** 只读时间元数据；空白句子不算首次转写。 */
     @Query("SELECT MIN(startAt) FROM transcript_lines WHERE LENGTH(TRIM(text, CHAR(9) || CHAR(10) || CHAR(13) || ' ' || CHAR(12288))) > 0")
@@ -69,6 +73,17 @@ abstract class TranscribeDao {
         (SELECT eventId FROM transcript_lines WHERE segmentId = :segmentId))""")
     abstract suspend fun exportEvents(segmentId: Long, from: Long, until: Long): List<MemoryEventEntity>
 
+    @Query("""SELECT id,startAt,endAt,scene,title FROM memory_events WHERE deleted=0
+        AND startAt >= :from - COALESCE((SELECT duration FROM history_bounds WHERE source='memory_events'),1e25)
+        AND startAt < :until AND endAt > :from ORDER BY startAt,id""")
+    abstract suspend fun recordingEvents(from: Long, until: Long): List<RecordingEvent>
+
+    @Query("SELECT id,startAt,endAt,scene,title FROM memory_events WHERE deleted=0 AND id IN (:ids)")
+    abstract suspend fun recordingEventsByIds(ids: List<Long>): List<RecordingEvent>
+
+    @Query("SELECT DISTINCT segmentId,eventId FROM transcript_lines WHERE segmentId IN (:ids) AND eventId IS NOT NULL")
+    abstract suspend fun recordingEventLinks(ids: List<Long>): List<RecordingEventLink>
+
     /** 只导出仍有效的待办与约定，已合并或忽略的旧项不再展示。 */
     @Query("""SELECT * FROM memory_items WHERE eventId IN (:eventIds)
         AND deleted = 0 AND mergedInto IS NULL AND status != 'Ignored'
@@ -89,9 +104,11 @@ abstract class TranscribeDao {
     abstract suspend fun setAudioState(ids: List<Long>, state: Int)
     @Query("SELECT EXISTS(SELECT 1 FROM segments) OR EXISTS(SELECT 1 FROM memory_events) OR EXISTS(SELECT 1 FROM marks)")
     abstract fun audioUsageChanges(): Flow<Boolean>
+    /** 路径按落盘时的写法存（安卓上是 /data/user/0/…，经软链接指向 /data/data/…），两种写法的根目录都要认。 */
     @Query("""SELECT DISTINCT date(startAt/1000.0,'unixepoch','localtime') FROM segments
-        WHERE localAudio=1 AND substr(path,1,length(:root))=:root AND lower(substr(path,-4))='.ogg' ORDER BY 1 DESC""")
-    abstract suspend fun recordingDays(root: String): List<String>
+        WHERE localAudio=1 AND (substr(path,1,length(:root))=:root OR substr(path,1,length(:canonicalRoot))=:canonicalRoot)
+        AND lower(substr(path,-4))='.ogg' ORDER BY 1 DESC""")
+    abstract suspend fun recordingDays(root: String, canonicalRoot: String): List<String>
     // 先取少量收藏事件/标记，再逐个对录音段做区间比对（CROSS JOIN 固定外层顺序）。
     // 旧写法让每段录音去扫全部事件，几万段时一次要 8 秒，且推录音每次刷新都会调用。
     @Query("""SELECT DISTINCT s.id FROM (
@@ -105,6 +122,12 @@ abstract class TranscribeDao {
     abstract suspend fun hasImportPath(ogg: String, m4a: String): Boolean
     @Query("SELECT * FROM segments WHERE sourceId = 'import' AND localAudio >= 0 AND status NOT IN ('Running','Done','Empty','SkippedPlayback','SkippedEnv')")
     abstract suspend fun importedAudio(): List<SegmentEntity>
+
+    @Transaction
+    @Query("""SELECT s.*, r.fileName AS importName, r.id AS originId FROM segments s
+        LEFT JOIN import_records r ON r.id=s.importRecordId AND ${RecordingOrigin.FILE_RECORD}
+        WHERE s.startAt >= :start AND s.startAt < :end ORDER BY s.startAt DESC, s.id DESC""")
+    abstract fun dayTranscripts(start: Long, end: Long): Flow<List<DayTranscript>>
 
     @Transaction
     @Query("SELECT * FROM segments WHERE startAt >= :start AND startAt < :end ORDER BY startAt DESC, id DESC")
@@ -127,8 +150,22 @@ abstract class TranscribeDao {
     @Query("SELECT * FROM asr_usage WHERE day >= :from AND day <= :to ORDER BY day")
     abstract fun usageBetween(from: String, to: String): Flow<List<AsrUsageEntity>>
     @Query("SELECT * FROM asr_usage") abstract fun observeUsage(): Flow<List<AsrUsageEntity>>
+    // 只重新转写不另发整理请求。已经在等整理的，换版本后再取新原话。
+    @Query("""UPDATE import_records SET revision=revision+1,
+        speakersReady=CASE WHEN summaryRequested=1 THEN 0 ELSE speakersReady END,
+        status=CASE WHEN summaryRequested=1 THEN 'Transcribing' ELSE status END
+        WHERE id=:id AND ${RecordingOrigin.FILE_RECORD}""")
+    abstract suspend fun invalidateImportSpeech(id: Long)
+
+    @Query("SELECT ${RecordingOrigin.ID} FROM segments s WHERE s.id=:id")
+    abstract suspend fun originId(id: Long): Long?
+
+    /** 导入文件的唯一编号；记录 id 换机后会重新从 1 开始，不能用来区分文件。 */
+    @Query("SELECT pendingId FROM import_records WHERE id=:id")
+    abstract suspend fun importKey(id: Long): String?
+
     // 超时只影响本段：到期后排在其他候选后面，避免长段反复占住队首。
-    @Query("SELECT * FROM segments WHERE status = 'Pending' OR (status = 'Failed' AND nextRetryAt <= :now) ORDER BY CASE WHEN EXISTS (SELECT 1 FROM topic_spans ts CROSS JOIN topics t ON t.id = ts.topicId WHERE ts.id IN (SELECT id FROM topic_spans WHERE startAt>=segments.startAt-COALESCE((SELECT duration FROM history_bounds WHERE source='topic_spans'),1e25) AND startAt<=segments.endAt             UNION ALL SELECT duration FROM history_bounds WHERE source GLOB 'topic_open:*') AND t.status IN ('Running', 'Paused', 'Ended', 'Summarizing', 'Failed') AND segments.startAt < COALESCE(ts.endAt, :now) AND segments.endAt > ts.startAt) THEN 0 ELSE 1 END, CASE WHEN error = '转写超时，等待重试' THEN 1 ELSE 0 END, startAt, id")
+    @Query("SELECT s.* FROM segments s WHERE status = 'Pending' OR (status = 'Failed' AND nextRetryAt <= :now) ORDER BY CASE WHEN EXISTS (SELECT 1 FROM topic_spans ts CROSS JOIN topics t ON t.id = ts.topicId WHERE ts.id IN (SELECT id FROM topic_spans WHERE startAt>=s.startAt-COALESCE((SELECT duration FROM history_bounds WHERE source='topic_spans'),1e25) AND startAt<=s.endAt             UNION ALL SELECT duration FROM history_bounds WHERE source GLOB 'topic_open:*') AND ${app.resound.topic.TopicSources.MATCH} AND t.status IN ('Running', 'Paused', 'Ended', 'Summarizing', 'Failed') AND s.startAt < COALESCE(ts.endAt, :now) AND s.endAt > ts.startAt) THEN 0 ELSE 1 END, CASE WHEN error = '转写超时，等待重试' THEN 1 ELSE 0 END, startAt, id")
     protected abstract suspend fun candidateRows(now: Long): List<SegmentEntity>
     @Transaction
     open suspend fun candidates(now: Long): List<SegmentEntity> {
@@ -293,5 +330,7 @@ abstract class TranscribeDao {
         addTokens(day, (input ?: 0).coerceAtLeast(0), (output ?: 0).coerceAtLeast(0))
     }
     @Insert abstract suspend fun attempt(row: AsrAttemptEntity)
+    @Query("SELECT errorType FROM asr_attempts WHERE segmentId = :segmentId ORDER BY id DESC LIMIT 1")
+    abstract suspend fun lastAttemptError(segmentId: Long): String?
     @Query("SELECT * FROM asr_attempts ORDER BY id DESC LIMIT 20") abstract suspend fun recentAttempts(): List<AsrAttemptEntity>
 }

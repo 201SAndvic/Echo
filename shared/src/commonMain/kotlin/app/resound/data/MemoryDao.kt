@@ -2,6 +2,7 @@ package app.resound.data
 
 import androidx.room.*
 import app.resound.topic.OUTSIDE_TOPICS
+import app.resound.importer.BOUND_IMPORT
 import app.resound.usage.UsagePurpose
 import kotlinx.coroutines.flow.Flow
 
@@ -72,6 +73,8 @@ data class MemoryItemEntity(
     @ColumnInfo(defaultValue = "0") val attributionUncertain: Boolean = false,
 )
 
+data class SegmentOrigin(val id: Long, val originId: Long?)
+
 data class ItemRepeatCount(val id: Long, val repeats: Int)
 
 /** 节奏基准只用时间和事件统计字段，不能读取七天原话正文。 */
@@ -100,6 +103,9 @@ abstract class MemoryDao {
 
     @Query("UPDATE memory_events SET transcriptEditedAt = NULL WHERE id = :id AND transcriptEditedAt = :revision")
     abstract suspend fun dismissTranscriptEdit(id: Long, revision: Long)
+
+    @Query("SELECT * FROM memory_items WHERE eventId IN (:ids) AND deleted=0")
+    abstract suspend fun itemsForEvents(ids: List<Long>): List<MemoryItemEntity>
 
     @Update abstract suspend fun writeItem(row: MemoryItemEntity)
     @Query("SELECT * FROM memory_items WHERE mergedInto IN (:ids) AND deleted = 0")
@@ -132,16 +138,17 @@ abstract class MemoryDao {
 
 
     // ---------- 整理 ----------
+    // 认人就绪按实际入库任务检查，包括归入日常来源的设备切片。
     /** 已转写、还没整理过的句子（按时间）。稀疏筛选先扫原话，避免时间排序索引全量回表。 */
     @Query(
         """SELECT l.* FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId
-           WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
+           WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $DAILY_OR_DATE_CHECK AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
     )
     abstract suspend fun undigestedLines(): List<TranscriptLineEntity>
 
     @Query(
         """SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId
-           WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
+           WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $DAILY_OR_DATE_CHECK AND $OUTSIDE_TOPICS AND l.voiceInputPendingUntil IS NULL AND (s.importRecordId IS NULL OR EXISTS (SELECT 1 FROM import_records r WHERE r.id = s.importRecordId AND r.ingestComplete = 1 AND r.speakersReady = 1)) ORDER BY l.startAt, l.id""",
     )
     abstract suspend fun undigestedCount(): Int
 
@@ -154,16 +161,24 @@ abstract class MemoryDao {
     @Query("SELECT * FROM transcript_lines WHERE id IN (:ids) ORDER BY startAt, id")
     abstract suspend fun refreshLines(ids: List<Long>): List<TranscriptLineEntity>
 
+    @Query("SELECT s.id,${RecordingOrigin.ID} AS originId FROM segments s WHERE s.id IN (:ids)")
+    abstract suspend fun segmentOrigins(ids: List<Long>): List<SegmentOrigin>
+
     /** 某时间范围内还没转写完的录音段数（会补进来的，整理要等它们） */
     @Query(
-        """SELECT COUNT(*) FROM segments WHERE startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND endAt > :start AND startAt < :end
-           AND (status IN ('Pending', 'Running') OR (status = 'Failed' AND nextRetryAt IS NOT NULL))""",
+        """SELECT COUNT(*) FROM segments s INDEXED BY index_segments_startAt WHERE startAt >= :start - COALESCE((SELECT duration FROM history_bounds WHERE source='segments'), 1e25) AND endAt > :start AND startAt < :end
+           AND ${RecordingOrigin.ID} IS :source AND (status IN ('Pending', 'Running') OR (status = 'Failed' AND nextRetryAt IS NOT NULL))""",
     )
-    abstract suspend fun unfinishedSegments(start: Long, end: Long): Int
+    abstract suspend fun unfinishedSegments(start: Long, end: Long, source: Long? = null): Int
 
-    @Query("SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND $OUTSIDE_TOPICS")
+    @Query("SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND ${RecordingOrigin.ID} IS NULL AND $OUTSIDE_TOPICS")
     abstract fun observeUndigestedCount(): Flow<Int>
 
+    /** 卡 297：某段时间里等着整理的句子编号（条件和上面的“N 句等着整理”一致），首页原话视图标状态用 */
+    @Query("SELECT l.id FROM transcript_lines l CROSS JOIN segments s ON s.id = l.segmentId WHERE l.digestedAt IS NULL AND s.status = 'Done' AND s.playbackDigest != 1 AND ${RecordingOrigin.ID} IS NULL AND $OUTSIDE_TOPICS AND l.startAt >= :start AND l.startAt < :end")
+    abstract fun observeUndigestedIds(start: Long, end: Long): Flow<List<Long>>
+
+    @Update abstract suspend fun writeEvent(row: MemoryEventEntity)
     @Insert abstract suspend fun insertEvent(row: MemoryEventEntity): Long
     @Insert abstract suspend fun insertItems(rows: List<MemoryItemEntity>)
     @Insert protected abstract suspend fun insertManualItem(row: MemoryItemEntity): Long
@@ -182,7 +197,7 @@ abstract class MemoryDao {
     @Query("UPDATE transcript_lines SET digestedAt = :at WHERE id IN (:ids)")
     abstract suspend fun markDigested(ids: List<Long>, at: Long)
 
-    @Query("SELECT COUNT(*) FROM transcript_lines l WHERE l.id IN (:ids) AND NOT ($OUTSIDE_TOPICS)")
+    @Query("SELECT COUNT(*) FROM transcript_lines l CROSS JOIN segments s ON s.id=l.segmentId WHERE l.id IN (:ids) AND NOT ($OUTSIDE_TOPICS)")
     abstract suspend fun topicLineCount(ids: List<Long>): Int
 
     /** 一次整理的结果原子写入：事件、提取项、句子归属、整理标记 */
@@ -500,3 +515,8 @@ abstract class MemoryDao {
         repairMergedItems()
     }
 }
+
+// 旧版改时间的日期复核保留原事件指针，仅回填日期，不能生成事件。新文件在移动事务内直接换算。
+private const val DAILY_OR_DATE_CHECK = """(${RecordingOrigin.ID} IS NULL OR (l.eventId IS NOT NULL AND EXISTS
+    (SELECT 1 FROM import_records r WHERE r.id=s.importRecordId AND r.summaryRequested=0 AND r.status='Done'
+        AND NOT EXISTS (SELECT 1 FROM skill_cards c WHERE c.id=r.cardId AND c.entity GLOB '$BOUND_IMPORT'))))"""

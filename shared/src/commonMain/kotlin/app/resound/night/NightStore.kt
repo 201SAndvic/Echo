@@ -54,9 +54,9 @@ class NightStore(val db: CaptureDatabase,private val scope: CoroutineScope,initi
             }
         })
     }.stateIn(scope, SharingStarted.Eagerly, SleepWindows.fallback)
-    override val quietConflict = combine(config, quiet, automaticWindow) { s, q, auto ->
-        NightRules.conflict(s, q, auto)
-    }.stateIn(scope, SharingStarted.Eagerly, NightRules.conflict(initial, quiet.value))
+    override val quietOverlaps = combine(config, quiet, automaticWindow) { s, q, auto ->
+        QuietOverlaps.find(s, q, auto)
+    }.stateIn(scope, SharingStarted.Eagerly, QuietOverlaps.find(initial, quiet.value))
     init { if(initial.enabled)scope.launch { download() } }
     override fun update(settings: NightSettings) {
         NightRules.validate(settings)
@@ -193,6 +193,22 @@ class NightStore(val db: CaptureDatabase,private val scope: CoroutineScope,initi
         return dao.insert(NightRow(date=date.toString(),kind=window.recordKind,windowId=window.id,start=session.screenOff,end=session.lastAt,state=s.state.name,payload=json.encodeToString(s),signals=json.encodeToString(session),createdAt=now(),updatedAt=now()))
     }
     suspend fun addEvent(id: Long,event: NightEvent,certainty: Double=1.0): Long = dao.insertEvent(NightEventRow(nightId=id,start=event.start,end=event.end,kind=event.kind.name,payload=json.encodeToString(event),certainty=certainty,vetoed=false))
+    /** 整晚底噪（dB）：取自包络；旧版本记在信号里的，有就沿用 */
+    private suspend fun backgroundLevels(id: Long, session: NightSession): List<Int> =
+        session.signals.filter { it.kind==LEGACY_BACKGROUND }.map { it.value.toInt() }.ifEmpty {
+            dao.envelope(id)?.let(decodeEnvelope)?.backgroundDb?.map { it.toInt() }.orEmpty()
+        }
+
+    /** 旧版本每 5 秒记一条底噪信号，和包络重复，一晚几百 KB。已整理好且有包络的夜晚去掉这些信号；结果不变（底噪改从包络取）。 */
+    suspend fun compactSignals() {
+        for (id in dao.nightsWithLegacyBackground()) {
+            val row = dao.get(id) ?: continue
+            if (row.state != NightState.Ready.name || dao.envelope(id) == null) continue
+            val session = session(row)
+            dao.update(row.copy(signals = json.encodeToString(session.copy(signals = session.signals.filter { it.kind != LEGACY_BACKGROUND }))))
+        }
+    }
+
     suspend fun recompute(id: Long) {
         val row=dao.get(id) ?: return;val old=summary(row);val session=session(row)
         val generated = setOf("Awake","Playback","Gap","Turn")
@@ -207,12 +223,12 @@ class NightStore(val db: CaptureDatabase,private val scope: CoroutineScope,initi
         val history = baseline.history
         val sleep=SleepEstimate.calculate(session,events,row.end,baseline.latency,old.times)
         sleep.awake.forEach { addEvent(id,NightEvent(0,NightEventKind.Awake,it.start,it.end,text=SleepEstimate.awakeText(it,session.signals))) }
-        val (confidence,reasons)=NightPresentation.confidence(session,session.signals.filter { it.kind=="background" }.map { it.value.toInt() })
+        val (confidence,reasons)=NightPresentation.confidence(session,backgroundLevels(id,session))
         val sound=events.filter { it.kind in setOf(NightEventKind.Snore,NightEventKind.Cough,NightEventKind.SleepTalk) }
         val s=old.copy(state=NightState.Ready,times=sleep.times,sleepMillis=sleep.millis,awakeCount=sleep.count,awakeMillis=sleep.awake.sumOf { it.millis },
             snoreMillis=NightRules.merge(events.filter { it.kind==NightEventKind.Snore }.map { NightSpan(it.start,it.end) }).sumOf { it.millis },
             coughCount=events.count { it.kind==NightEventKind.Cough },talkCount=events.count { it.kind==NightEventKind.SleepTalk },
-            snoreBreaks=events.count { it.kind==NightEventKind.SnoreBreak },confidence=confidence,reasons=reasons+if(sound.isEmpty())listOf("没听到睡眠声音，确认手机放在床边") else emptyList())
+            snoreBreaks=events.count { it.kind==NightEventKind.SnoreBreak },confidence=confidence,reasons=reasons+if(sound.isEmpty() && !NightPresentation.quietedLong(session))listOf("没听到睡眠声音，确认手机放在床边") else emptyList())
         val questions=rows.filter { it.kind in setOf("Snore","Cough") && it.certainty<.8 }.sortedBy { it.certainty }.take(3).map { it.id }.toSet()
         rows.forEach { r->val e=json.decodeFromString<NightEvent>(r.payload);if(e.asked!=(r.id in questions))dao.updateEvent(r.copy(payload=json.encodeToString(e.copy(asked=r.id in questions)))) }
         dao.update(row.copy(state=s.state.name,payload=json.encodeToString(s.copy(sentence=NightPresentation.sentence(s,history,settings.value.sharedRoom))),signals=json.encodeToString(session.copy(originalTimes=session.originalTimes ?: sleep.times)),updatedAt=now()))
@@ -239,3 +255,5 @@ class NightStore(val db: CaptureDatabase,private val scope: CoroutineScope,initi
     suspend fun notifyPrivacyChanged() = privacyChanged()
     fun notifyChanged()=changed()
 }
+
+private const val LEGACY_BACKGROUND = "background"

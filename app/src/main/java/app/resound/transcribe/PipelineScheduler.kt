@@ -7,12 +7,14 @@ import android.os.SystemClock
 import app.resound.AppGraph
 import app.resound.ResoundApp
 import app.resound.PipelineProgress
+import app.resound.capture.CaptureTuning
 import app.resound.digest.AndroidDigestTiming
 import app.resound.digest.AndroidDigestSettings
 import app.resound.digest.DigestMode
 import app.resound.scheduling.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.withLock
 
 /** 安卓条件与资源适配；所有系统、进程内、手动和回顾机会都进入 offer。 */
 internal class PipelineScheduler(private val app: ResoundApp) {
@@ -29,10 +31,10 @@ internal class PipelineScheduler(private val app: ResoundApp) {
         PipelineDue.Mode.IntervalDigest, (AppGraph.digestSettings as AndroidDigestSettings).intervalMinutes.value,
         store.history(PipelineDue.Mode.IntervalDigest)))
 
-    fun trigger(source: String, foreground: Boolean = false) = app.scope.launch {
+    /** 打开 App、亮屏、接电、心跳都只补做已经到点的，不另外触发整理，避免每次打开都花一次点数 */
+    fun trigger(source: String) = app.scope.launch {
         try {
-            val mode = if (foreground && app.digestRunner.shouldOrganizeOnForeground()) FOREGROUND_DIGEST else PipelineModes.AUTO
-            offer(source, mode, inProcess = true)
+            offer(source, PipelineModes.AUTO, inProcess = true)
         }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -41,11 +43,36 @@ internal class PipelineScheduler(private val app: ResoundApp) {
         }
     }
 
+    suspend fun screenOffRealtime(signalRemaining: () -> Unit, takeMore: () -> Boolean): Boolean {
+        var started = 0L
+        val deferLocal = DeferLocalAsr(app.transcribeScheduler::enqueueDeferredBatch) { hasRemaining ->
+            // 最多连续并入半个攒批周期。有人等锁则在当前上传组结束后交接，不抢走下一轮信号。
+            if (gate.shouldYield || SystemClock.elapsedRealtime() - started >= CaptureTuning.BATCH_DELAY_MS / 2) {
+                if (hasRemaining) signalRemaining()
+                false
+            } else hasRemaining || takeMore()
+        }
+        return withDeferredBatch(deferLocal) {
+            var result: PipelineOffer
+            do {
+                result = offer("进程内实时转写", PipelineModes.REALTIME, inProcess = true, prepare = {
+                    started = SystemClock.elapsedRealtime()
+                    TranscribePowerDiagnostics.execution(app, TranscribePowerDiagnostics.Execution.InProcess)
+                    null
+                })
+                // 手动或周期轮可能只看到了保存前的快照。等它退出后再走同一个入口。
+                if (result is PipelineOffer.Busy) gate.mutex.withLock {}
+            } while (result is PipelineOffer.Busy)
+            result
+        }
+    }
+
     suspend fun offer(source: String, mode: String = PipelineModes.AUTO, periodic: Boolean = false,
-                      manual: Boolean = false, inProcess: Boolean = false,
+                      manual: Boolean = false, inProcess: Boolean = false, batched: Boolean = false,
                       round: PipelineRound = app.pipelineDiagnostics.round(source, mode),
                       prepare: suspend () -> String? = { null }): PipelineOffer {
-        val request = PipelineRequest(mode, periodic, manual)
+        val request = PipelineRequest(mode, periodic, manual,
+            merging = inProcess && mode == PipelineModes.REALTIME, batched = batched)
         var entered = false
         var lockStart: Long? = null
         try {
@@ -83,7 +110,7 @@ internal class PipelineScheduler(private val app: ResoundApp) {
                         app.pipelineDiagnostics.record(round)
                         var intervalDeferred = false
                         val onIntervalDeferred: (() -> Unit)? = if (due?.mode == PipelineDue.Mode.IntervalDigest) {
-                            { intervalDeferred = true; round.note("新原话不足一分钟，留到下一轮") }
+                            { intervalDeferred = true; round.note("新原话较少，攒多些再整理") }
                         } else null
                         val result = AndroidPipeline(app, round.mode, onIntervalDeferred).run(manual,
                             timing = { name, millis -> round.stages[name] = millis },

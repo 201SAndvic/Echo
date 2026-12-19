@@ -2,7 +2,12 @@ package app.resound.backup
 
 import android.content.Context
 import app.resound.digest.SecretStore
+import app.resound.official.RecoveryCodeFile
+import app.resound.official.recoveryStore
+import app.resound.backup.PreferenceBackupPolicy.RECOVERY_GROUP
+import app.resound.backup.PreferenceBackupPolicy.RECOVERY_KEY
 import app.resound.diagnostics.FailureNotes
+import app.resound.transcribe.migratePlayback
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -102,8 +107,24 @@ internal object BackupSettings {
             }
             secrets.put(name, entries)
         }
+        recoveryForBackup(context)?.let { secrets.getJSONObject(RECOVERY_GROUP).put(RECOVERY_KEY, it) }
         File(target, "secrets.json").writeText(DayVolumeRows.canonical(secrets))
     }
+    fun recoveryForBackup(context: Context): String? = try {
+        context.recoveryStore().forBackup()
+    } catch (e: CancellationException) { throw e }
+    catch (_: Exception) {
+        FailureNotes.note("backup/recovery-read")
+        null
+    }
+
+    // JSON 解析错误可能包含密钥文件原文，不能把原异常交给备份日志。
+    fun secrets(text: String): JSONObject = try { JSONObject(text) }
+    catch (_: Exception) { throw BackupFailure("备份密钥文件损坏") }
+
+    fun recoveryCode(secrets: JSONObject): String? =
+        (secrets.optJSONObject(RECOVERY_GROUP)?.opt(RECOVERY_KEY) as? String)?.let(RecoveryCodeFile::parse)
+
     fun validate(settings: JSONObject, secrets: JSONObject) {
         settings.keys().forEach { name ->
             require(name in prefs || name in PreferenceBackupPolicy.excluded)
@@ -123,12 +144,17 @@ internal object BackupSettings {
     }
     fun apply(context: Context, source: File, write: (String, String, String) -> Unit = LocalSecretWriter(context)) {
         val settings = JSONObject(File(source, "settings.json").readText())
-        val secrets = JSONObject(File(source, "secrets.json").readText())
+        val secrets = secrets(File(source, "secrets.json").readText())
         validate(settings, secrets)
         settings.keys().forEach { name ->
             if (name !in prefs) return@forEach
             val edit = context.getSharedPreferences(name, 0).edit()
             val entries = settings.getJSONObject(name)
+            if (name == "transcribe" && !entries.has("playbackMode")) {
+                val skip = entries.optJSONObject("skipPlayback")?.opt("value") as? Boolean
+                val digest = entries.optJSONObject("includePlaybackDigest")?.opt("value") as? Boolean
+                if (skip != null || digest != null) edit.putString("playbackMode", migratePlayback(skip, digest).name)
+            }
             if (name == "backup" && !entries.has("cloud")) edit.putString("cloud", CloudKind.Nutstore.name)
             // 老备份只记录树 URI，不能误沿用当前手机的下载目录选择。
             if (name == "backup" && entries.has("localTree") && !entries.has("localDownloads")) edit.putBoolean("localDownloads", false)
@@ -152,9 +178,11 @@ internal object BackupSettings {
         }
         secrets.keys().forEach { name ->
             val entries = secrets.getJSONObject(name)
-            entries.keys().forEach { key ->
+            entries.keys().forEach secret@ { key ->
+                if (name == RECOVERY_GROUP && key == RECOVERY_KEY) return@secret
                 if (write !is LocalSecretWriter || PreferenceBackupPolicy.secret(name, key)) write(name, key, entries.getString(key))
             }
         }
+        recoveryCode(secrets)?.let { context.recoveryStore().found(it) }
     }
 }

@@ -11,11 +11,15 @@ import app.resound.audio.playbackState
 import app.resound.audio.speakerMedia
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withTimeoutOrNull
 
 object PlaybackPolicy {
     fun skip(durationMillis: Long, playbackMillis: Long, enabled: Boolean) =
@@ -23,36 +27,40 @@ object PlaybackPolicy {
     /** 判定在共用层 speakerMedia；这里保留原签名，既有测试用真实安卓常量锁住同一条路径。 */
     fun speaker(usage: Int, routedType: Int?, outputs: List<Int>) = speakerMedia(usage, routedType, outputs)
 }
+
+internal data class PlaybackObservation(
+    val state: PlaybackState,
+    val speakerRoute: Boolean,
+    val musicActive: Boolean,
+    val volumeZero: Boolean,
+    val configs: List<PlaybackConfigSnapshot>,
+)
+
 /**
  * 公共回调列出的是“还没释放”的播放器，不只是正在出声的：很多应用暂停、切走后播放器仍挂着，
  * 只看列表会一直当成在外放。所以列表只用来判断“会不会走扬声器”，
  * 真正在不在出声另问系统 isMusicActive。本 App 当前没有音频播放器。
  *
- * 对外发布 [PlaybackState]：系统回调与设备变化立即重算；有活动播放配置时每 500 毫秒
- * 轮询 isMusicActive 并发布，停播后主动发布 false。重算由上游这一个协程串行完成；
- * 系统回调只在有订阅者时注册，最后一个订阅者离开即注销并停轮询，无订阅者时不占资源。
+ * 播放配置或设备变化立即重算，同时发布播放状态和诊断快照。有播放配置时，事件后每隔 500 毫秒
+ * 短查两次，再每隔 3 秒兜底。没有播放配置时只等回调。最后一个订阅者离开时注销回调。
  */
 class PlaybackMonitor(context: Context, scope: CoroutineScope) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
-    private val changes = Channel<Unit>(Channel.CONFLATED)
-    private val callback = object : AudioManager.AudioPlaybackCallback() {
-        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) { changes.trySend(Unit) }
-    }
-    private val devices = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { changes.trySend(Unit) }
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) { changes.trySend(Unit) }
-    }
     private val observed = flow {
+        val changes = Channel<Unit>(Channel.CONFLATED)
+        val callback = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) { changes.trySend(Unit) }
+        }
+        val devices = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { changes.trySend(Unit) }
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) { changes.trySend(Unit) }
+        }
         manager.registerAudioPlaybackCallback(callback, handler)
         try {
             manager.registerAudioDeviceCallback(devices, handler)
             try {
-                while (true) {
-                    emit(compute())
-                    val active = manager.activePlaybackConfigurations.isNotEmpty()
-                    if (active) withTimeoutOrNull(ACTIVE_CHECK_MS) { changes.receive() } else changes.receive()
-                }
+                emitAll(playbackUpdates(changes, ::compute))
             } finally {
                 manager.unregisterAudioDeviceCallback(devices)
             }
@@ -61,20 +69,45 @@ class PlaybackMonitor(context: Context, scope: CoroutineScope) {
         }
     }.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null)
 
-    val updates = observed.filterNotNull()
-    val current get() = observed.value ?: PlaybackState(false, false)
+    internal val observations = observed.filterNotNull()
+    val updates = observations.map { it.state }.distinctUntilChanged()
+    val current get() = observed.value?.state ?: PLAYBACK_IDLE
 
     @Suppress("DEPRECATION")
-    private fun compute(): PlaybackState {
-        val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device -> device.type }
+    private fun compute(): PlaybackObservation {
+        val active = manager.activePlaybackConfigurations
         val exposesRoute = Build.VERSION.SDK_INT >= 33
-        val configs = manager.activePlaybackConfigurations.map { configuration ->
+        val configs = active.map { configuration ->
             val route = if (exposesRoute) configuration.audioDeviceInfo?.type else null
             PlaybackConfigSnapshot(configuration.audioAttributes.usage, route)
         }
         val playing = manager.isMusicActive
         val volume = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        return playbackState(configs, outputs, playing, volume)
+        val outputs = if (configs.isEmpty()) emptyList() else
+            manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+        val speakerRoute = configs.any { speakerMedia(it.usage, it.routedType, outputs) }
+        return PlaybackObservation(playbackState(configs, outputs, playing, volume), speakerRoute, playing, volume == 0, configs)
     }
-    private companion object { const val ACTIVE_CHECK_MS = 500L }
+}
+
+private val PLAYBACK_IDLE = PlaybackState(false, false)
+private const val PLAYBACK_SETTLE_MS = 500L
+private const val PLAYBACK_SETTLE_CHECKS = 2
+private const val PLAYBACK_FALLBACK_MS = 3_000L
+
+internal fun playbackUpdates(changes: ReceiveChannel<Unit>, read: () -> PlaybackObservation) = flow {
+    var quickChecks = PLAYBACK_SETTLE_CHECKS
+    while (true) {
+        val observation = read()
+        emit(observation)
+        if (observation.configs.isEmpty()) {
+            changes.receive()
+            quickChecks = PLAYBACK_SETTLE_CHECKS
+        } else {
+            // 回调和混音状态可能不同步，事件后沿用短间隔复查两次。
+            val wait = if (quickChecks > 0) PLAYBACK_SETTLE_MS else PLAYBACK_FALLBACK_MS
+            if (withTimeoutOrNull(wait) { changes.receive() } != null) quickChecks = PLAYBACK_SETTLE_CHECKS
+            else if (quickChecks > 0) quickChecks--
+        }
+    }
 }

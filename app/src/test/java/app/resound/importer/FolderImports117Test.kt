@@ -79,6 +79,7 @@ class FolderImports117Test {
         folders.scan()
         val entry = requireNotNull(importer.next())
         assertEquals(ImportKind.Training, entry.kind); assertNull(entry.asr)
+        assertTrue(entry.record(now).startEstimated)
         assertEquals(original.modified, entry.startAt); assertTrue(importer.pending.value.isEmpty())
         assertEquals(listOf(1), notifications); assertEquals(1, folders.state.value.lastImported)
         assertEquals(now, folders.state.value.lastImportedAt)
@@ -87,6 +88,27 @@ class FolderImports117Test {
         folders = repository(); folders.scan(); folders.scan()
         assertNull(importer.next()); assertEquals(1, folders.state.value.folders.single().imported)
         assertArrayEquals(source.bytes.getValue(original.uri), source.bytes.values.first())
+    }
+
+    @Test fun missingModificationTimeRequiresStableSizeAndUsesActualDuration() = runBlocking {
+        folders.addHistory(tree, ImportKind.Normal, FolderHistory.OnlyNew)
+        source.file(modified = 0)
+        folders.scan()
+        assertNull(importer.next())
+        source.file(content = ByteArray(160_000) { 2 }, modified = 0)
+        folders.scan()
+        assertNull(importer.next())
+        now += 10_000
+        folders.scan()
+        val entry = requireNotNull(importer.next())
+        assertEquals(now - 3000, entry.startAt)
+        assertTrue(entry.pending.info.importTime)
+        assertTrue(entry.record(now).startEstimated)
+        assertEquals(entry.startAt, db.folderRecordings().all().single().startAt)
+        assertNull(folders.state.value.folders.single().lastError)
+        folders.scan()
+        assertEquals(1, importer.progress.value.queued)
+        assertEquals(1, wakeups)
     }
 
     @Test fun newCallEntersQueueAfterTwoManualRefreshes209() = runBlocking {
@@ -110,10 +132,11 @@ class FolderImports117Test {
     }
 
     @Test fun oldFilesIncludingEmptyGrowingFileAreIgnoredButNewFileImports() = runBlocking {
-        source.file("old.wav"); source.file("empty.wav", ByteArray(0))
+        val old = source.file("old.wav"); source.file("empty.wav", ByteArray(0))
         folders.addFolder(tree, ImportKind.Normal, false)
         source.file("empty.wav", byteArrayOf(1, 2, 3))
         folders.scan(); assertNull(importer.next())
+        assertFalse(importer.receive(listOf(old.uri)).single().getOrThrow().alreadyImported)
         source.file("new.wav", ByteArray(100) { 7 })
         folders.scan(); folders.scan()
         assertEquals("new.wav", importer.next()!!.pending.info.displayName)

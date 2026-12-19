@@ -2,6 +2,7 @@ package app.resound.importer
 
 import android.content.Context
 import app.resound.data.CaptureDatabase
+import app.resound.data.RecordingOrigin
 import app.resound.devices.*
 import kotlinx.coroutines.*
 import java.io.File
@@ -22,7 +23,7 @@ internal fun deviceImport(context: Context, db: CaptureDatabase, importer: Andro
                     val effective = if (slice.from == 0L && slice.to == file.durationMillis) slice.copy(to = actualDuration) else slice
                     deviceWav(source, converted, file.format, effective)
                     if (old != null) db.imports().update(old.copy(error = null, ingestComplete = false))
-                    importer.receiveDevice(converted, id, file.name, effective.start, effective.to - effective.from, "device:$key")
+                    importer.receiveDevice(converted, id, file.name, effective.start, effective.to - effective.from, RecordingOrigin.DEVICE_PREFIX + key)
                 } finally { converted.delete() }
             }
             while (true) {
@@ -34,8 +35,11 @@ internal fun deviceImport(context: Context, db: CaptureDatabase, importer: Andro
                 delay(250)
             }
         }
-        if (slice.from == 0L && slice.to == file.durationMillis)
-            db.folderImports().remember(ImportFingerprint(audioFingerprint(source), System.currentTimeMillis()))
+        if (slice.from == 0L && slice.to == file.durationMillis) {
+            val fingerprint = audioFingerprint(source)
+            db.folderImports().remember(ImportFingerprint(fingerprint, System.currentTimeMillis()))
+            db.imports().byPending(id)?.let { db.folderImports().link(fingerprint, it.id) }
+        }
     }
 
 /** 所有封装格式复用系统解码；裸 PCM16 约定为 16kHz 单声道小端。 */

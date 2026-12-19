@@ -83,7 +83,7 @@ suspend fun customRecognize(client: HttpClient, urls: List<String>, key: String,
                         "这个模型不支持分说话人，请把说话人改成自动" else type.human
                     throw AsrException(type, detail = detail, status = code, diagnosis = diagnosis)
                 }
-                val sentences = try { customTranscription(r.limitedText(1_000_000, "识别响应不完整或格式异常"), duration, separateSpeakers) }
+                val sentences = try { customTranscription(r.limitedText(1_000_000, "识别响应不完整或格式异常"), duration, separateSpeakers, mossModel = model.contains("moss", ignoreCase = true)) }
                     catch(e: AsrException) { throw e }
                     catch(caught: IllegalArgumentException) {
                         FailureNotes.record("net/NetCustomAsr.kt:parse", caught)

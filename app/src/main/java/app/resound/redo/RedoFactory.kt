@@ -11,6 +11,9 @@ import app.resound.digest.*
 import app.resound.transcribe.*
 import app.resound.digest.snapshot
 import app.resound.official.strategy.FeatureAttempt
+import app.resound.official.BillingTask
+import app.resound.official.LedgerRun
+import app.resound.official.RunAction
 import app.resound.official.strategy.FeatureStrategy
 import app.resound.skills.*
 import app.resound.usage.UsagePurpose
@@ -29,6 +32,7 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
     provider: SourceAsrProvider,
     situation: SituationLookup? = null,
     files: SkillFiles = SkillFiles(context),
+    importCheckpoints: app.resound.importer.ImportCheckpoints = app.resound.importer.ImportCheckpoints(context, db),
 ): RedoEngine {
     return RedoEngine(db, chooser, customRetry = { settings.customRetry.value }, recognize = { segment, source ->
         val timing = SegmentTimings(segment.id, source, segment.endAt - segment.startAt)
@@ -69,7 +73,7 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
         val events = mutableListOf<DigestPrompt.ParsedEvent>()
         val items = mutableListOf<DigestPrompt.ParsedItem>()
         val models = mutableListOf<String>()
-        suspend fun generate(batch: List<TranscriptLineEntity>, preferred: LlmPreset? = null) {
+        suspend fun generate(batch: List<TranscriptLineEntity>, billingTask: String, preferred: LlmPreset? = null) {
             var requireEvidence = false
             var hiddenSpeakers = emptySet<Long>()
             lateinit var attempt: FeatureAttempt
@@ -93,7 +97,8 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
                     val (text, _) = contextPrompt.transcript(batch, unseparated = hiddenSpeakers)
                     val input = DigestPrompt.withTodoContext(DigestPrompt.withHotwords(text, hotwords()), memory.unfinishedForDigest(),
                         memory.ignoredForDigest(System.currentTimeMillis() - 60L * 86_400_000))
-                    val today = LocalDate.now()
+                    val today = if (db.transcribe().originId(batch.first().segmentId) == null) LocalDate.now()
+                        else java.time.Instant.ofEpochMilli(batch.first().startAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
                     val prompt = attempt.prompt(template, today.toString()) {
                         app.resound.digest.core.DigestPrompt.withUserRules(it, digestSettings.userRules.value)
                     }
@@ -101,16 +106,16 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
                     contextPrompt.system(DigestPrompt.system(prompt, today, context.appName)) to input
                 }) { actual, secret, system, input -> attempt.request {
                     withContext(app.resound.official.OfficialLlmRequest(app.resound.official.OfficialFeature.Digest,
-                        deterministic = attempt.deterministicDigest)) { request(actual, secret, system, input) }
+                        deterministic = attempt.deterministicDigest) + BillingTask(billingTask)) { request(actual, secret, system, input) }
                 } }
             } catch (e: LlmException) {
                 if (!e.truncated && e.type != LlmError.Truncated) throw e
                 val (left, right) = splitForRetry(batch, 2) ?: throw e
-                generate(left, preferred)
-                generate(right, preferred)
+                generate(left, BillingTask.part(billingTask, 0), preferred)
+                generate(right, BillingTask.part(billingTask, 1), preferred)
                 return
             } catch (e: ResizeRedo) {
-                for (part in e.batches) generate(part, e.actual)
+                for ((i, part) in e.batches.withIndex()) generate(part, BillingTask.part(billingTask, i), e.actual)
                 return
             }
             withContext(NonCancellable) {
@@ -127,7 +132,7 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
             events += merged
             models += merged.map { reply.actualModel ?: preset.model }
         }
-        generate(lines)
+        generate(lines, currentCoroutineContext()[BillingTask]?.id ?: BillingTask.newId())
         val at = System.currentTimeMillis()
         RedoDigest(events.mapIndexed { eventIndex, e -> MemoryEventEntity(startAt = e.startAt, endAt = e.endAt,
             scene = if (items.none { it.eventIndex == eventIndex && it.category in setOf("待办", "约定") } && db.envSound().media(e.startAt, e.endAt)) "媒体" else e.scene, title = e.title, summary = e.summary,
@@ -194,8 +199,13 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
                 indexed.forEach { (id, l) -> appendLine("[$id] ${SkillInputs.time(l.startAt)} ${SkillInputs.speaker(l)}：${l.text}") }
             }, indexed)
             val (preset, key) = digestSettings.skillCredentials(skill.presetId)
-            val reply = digestSettings.failover.request(LlmUse.RedoSkill, db.memory(), llm::chatJson)(preset, key, SkillPrompt.system(skill, files.prompt(skill
-                .id), date), SkillInputs.user(input, hotwords()))
+            // 重新整理顺带重做的技能单独成行，用户才看得到是哪个技能扣的；同一次任务里同一技能合在一起
+            val outer = currentCoroutineContext()[LedgerRun]?.id ?: LedgerRun.newId()
+            val run = LedgerRun.skill(skill, RunAction.Redo, java.util.UUID.nameUUIDFromBytes("$outer:${skill.id}".encodeToByteArray()).toString())
+            val reply = withContext(run) {
+                digestSettings.failover.request(LlmUse.RedoSkill, db.memory(), llm::chatJson)(preset, key,
+                    SkillPrompt.system(skill, files.prompt(skill.id), date), SkillInputs.user(input, hotwords()))
+            }
             withContext(NonCancellable) { db.memory().addUsage(LocalDate.now().toString(), reply.promptTokens, reply.completionTokens, UsagePurpose.Skill, reply.cachedTokens) }
             val rows = SkillOutput.parse(reply.content, skill, date, input, System.currentTimeMillis(), false).rows
             val timed = rows.map { row ->
@@ -207,5 +217,7 @@ internal fun createRedoEngine(context: Context, db: CaptureDatabase, chooser: An
                 "重做技能 ${skill.id}：门槛复核丢弃 ${rows.size - accepted.size} 张")
             accepted.take(skill.maxCardsPerDay)
         }
-    }, pauseMillis = { digestSettings.pauseMinutes.value * 60_000L })
+    }, pauseMillis = { digestSettings.pauseMinutes.value * 60_000L }, importSummary = { presetId ->
+        app.resound.importer.AndroidImportKinds.generator(context, db, digestSettings, llm, hotwords, importCheckpoints.files, presetId)
+    })
 }

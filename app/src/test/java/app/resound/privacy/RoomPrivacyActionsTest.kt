@@ -101,6 +101,28 @@ class RoomPrivacyActionsTest {
         assertEquals(ForgetResult(1, 1, 1, 2), privacy.deleteRecent(10))
         assertEquals(0, count("memory_events")); assertEquals(0, count("memory_items"))
     }
+    /** 导入文件与手机同一时段：删导入不动手机的标记和屏幕记录；设备同步的录音算手机录音，照常清；按时间范围删除照常全清 */
+    @Test fun deletingImportedFileKeepsPhoneMarksAndScreenTime() = runBlocking {
+        suspend fun record(name: String, device: Boolean) = db.imports().insert(app.resound.importer.ImportRecordRow(pendingId = name,
+            fileName = name, kind = "Normal", startAt = 100_000, endAt = 101_000, byChannel = false, ingestComplete = true, deviceRecording = device))
+        suspend fun phone() {
+            db.marks().insert(app.resound.marks.MarkRow(at = 100_500, beforeMillis = 0, afterMillis = 0, label = null, source = "test", createdAt = now))
+            db.screenTime().insertEvents(listOf(ScreenEventRow(at = 100_500, pkg = "test", cls = "", type = 1)))
+        }
+        suspend fun left() = db.marks().overlapping(0, now).size to db.screenTime().events(0, now).size
+        val file = record("file", false); val device = record("device", true)
+        for (id in 1L..3L) { segment(id, 100_000); db.transcribe().update(db.transcribe().segment(id).copy(importRecordId = if (id == 3L) device else file)) }
+        db.memory().insertEvent(eventRow(1).copy(startAt = 100_000, endAt = 101_000)); line(1, 1, 1)
+        phone()
+        assertEquals(1, privacy.forgetEvent(1).events)
+        assertEquals(1, privacy.forgetSegment(2).segments)
+        assertEquals(1 to 1, left())
+        assertNull(db.screenTime().state(SCREEN_SOURCE)?.floor)
+        assertEquals(1, privacy.forgetSegment(3).segments)
+        assertEquals(0 to 0, left())
+        phone(); privacy.deleteRange(0, now)
+        assertEquals(0 to 0, left())
+    }
     @Test fun sequentialBatchDeletionWorksBeyondFiveEvents() = runBlocking {
         for (id in 1L..20L) {
             event(id); segment(id, now - id); line(id, id, id)
@@ -113,19 +135,32 @@ class RoomPrivacyActionsTest {
         assertEquals(0, count("memory_events")); assertEquals(0, count("memory_items"))
         assertEquals(0, count("transcript_lines")); assertEquals(0, count("segments"))
     }
+    @Test fun batchCommitsOnceAndLeavesFilesToDurableBackgroundCleanup() = runBlocking {
+        for (id in 1L..4L) { event(id); segment(id, now - id); line(id, id, id); db.memory().insertItems(listOf(item(id, id, id))) }
+        event(5); segment(5, now - 5); line(5, 5, 5)
+        var guards = 0
+        var later: (suspend () -> Unit)? = null
+        val actions = RoomPrivacyActions(db, now = { now }, voiceprintGuard = { guards++; it() }, cleanupLater = { later = it })
+        assertEquals(ForgetResult(4, 4, 4, 4), actions.forgetEvents(listOf(1, 2, 3, 4)))
+        assertEquals(1, guards)
+        assertEquals(1, count("memory_events")); assertEquals(1, count("segments"))
+        // 记录已删，文件还在队列里；即使后台那次没跑成，重启后也能接着清。
+        assertTrue(File(directory, "1.ogg").exists()); assertEquals(4, db.privacy().pendingCleanup().size)
+        assertNotNull(later)
+        assertTrue(RoomPrivacyActions(db).retryFileCleanup())
+        assertEquals(listOf("5.ogg"), directory.list()!!.toList())
+        assertTrue(actions.eventProgress.value.isEmpty())
+    }
     @Test fun forgetEventRemovesAudioSamplesExclusionsAndFeaturesButKeepsEnrollment() = runBlocking {
         event(1); segment(1, 1); line(1, 1, 1)
         db.memory().insertItems(listOf(item(1, 1, 1)))
         db.voiceprint().saveSample(VoiceprintSampleEntity(source = "line", sourceLineId = 1, segmentId = 1, groupKey = "tag:0", vector = byteArrayOf(1), durationMillis = 1000, createdAt = now))
         db.voiceprint().saveSample(VoiceprintSampleEntity(source = "enroll", sourceLineId = null, segmentId = null, groupKey = null, vector = byteArrayOf(1), durationMillis = 1000, createdAt = now))
         db.voiceprint().exclude(VoiceprintExclusionEntity(1, "tag:0", now))
-        val cache = VoiceprintFeatureCache(File(directory, "features"))
+        val cache = VoiceprintFeatureCache(File(directory, "db${VoiceprintFeatureCache.DIRECTORY}"))
         val key = cache.key(db.transcribe().segment(1), db.voiceprint().lines(1))
         cache.write(key, VoiceprintFeatureCache.Feature(null, 1000))
-        val actions = RoomPrivacyActions(db, removeFeatures = { segment, lines ->
-            assertEquals(0, count("segments")) // 文件清理发生在事务提交之后。
-            cache.remove(cache.key(segment, lines))
-        })
+        val actions = RoomPrivacyActions(db, featureFiles = { segment, lines -> cache.files(listOf(cache.key(segment, lines))) })
         assertEquals(ForgetResult(1, 1, 1, 1), actions.forgetEvent(1))
         assertEquals(0, count("transcript_lines")); assertEquals(0, count("voiceprint_exclusions"))
         assertEquals("enroll", db.voiceprint().allSamples().single().source)
@@ -134,7 +169,9 @@ class RoomPrivacyActionsTest {
         // 同一录音分属两件事时，不顺带抹掉另一件事的文字。
         event(2); event(3); segment(2, 2); line(2, 2, 2); line(3, 2, 3)
         db.memory().insertItems(listOf(item(2, 2, 2), item(3, 3, 3)))
+        db.voiceprint().saveOther(VoiceprintOtherEntity(2, "tag:0", 3, "auto", 2, now, byteArrayOf(1)))
         assertEquals(ForgetResult(0, 1, 1, 1), privacy.forgetEvent(2))
+        assertEquals(0, count("voiceprint_others"))
         assertEquals(3L, db.voiceprint().lines(2).single().id)
         assertEquals(1, count("memory_events")); assertEquals(1, count("memory_items"))
         assertFalse(File(directory, "2.ogg").exists())

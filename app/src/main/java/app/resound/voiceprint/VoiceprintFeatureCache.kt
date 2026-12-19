@@ -8,7 +8,7 @@ import app.resound.data.TranscriptLineEntity
 import java.io.*
 import java.security.MessageDigest
 
-/** 样本之外的可重建缓存；不增表。调用方在 gate 内读写，先落缓存再提交处理时间。 */
+/** 样本之外的可重建缓存；不增表。按文件同步读取，提交前由调用方核对快照。 */
 internal class VoiceprintFeatureCache(private val directory: File?) {
     data class Feature(val vector: FloatArray?, val durationMillis: Long)
     private val memory = mutableMapOf<String, Feature>() // 仅供内存数据库使用。
@@ -25,9 +25,11 @@ internal class VoiceprintFeatureCache(private val directory: File?) {
     }
 
     fun windowKey(segment: SegmentEntity, lines: List<TranscriptLineEntity>, window: WindowedVoiceprint.Window): String =
-        "w2-${key(segment, lines)}-${window.start}-${window.end}"
+        windowKey(key(segment, lines), window)
 
-    fun read(key: String): Feature? {
+    fun windowKey(key: String, window: WindowedVoiceprint.Window) = "w2-$key-${window.start}-${window.end}"
+
+    @Synchronized fun read(key: String): Feature? {
         if (directory == null) return memory[key]
         return try {
             DataInputStream(AtomicFile(File(directory, key)).openRead()).use { input ->
@@ -48,7 +50,7 @@ internal class VoiceprintFeatureCache(private val directory: File?) {
             null }
     }
 
-    fun write(key: String, feature: Feature) {
+    @Synchronized fun write(key: String, feature: Feature) {
         if (directory == null) { memory[key] = feature; return }
         FeatureChanges.change(directory, key) { writeFile(directory, key, feature) }
     }
@@ -66,21 +68,37 @@ internal class VoiceprintFeatureCache(private val directory: File?) {
         } catch (e: Exception) { file.failWrite(stream); throw e }
     }
 
-    fun remove(key: String) {
+    @Synchronized fun remove(key: String) {
         memory.remove(key)
         directory?.let { dir -> FeatureChanges.change(dir, key) {
             // AtomicFile 的正常文件与中断写入残留一起清掉。
-            for (suffix in listOf("", ".bak", ".new")) {
+            for (suffix in SUFFIXES) {
                 val file = File(dir, key + suffix)
                 check(file.delete() || !file.exists())
             }
         } }
     }
 
-    fun clear() {
+    /** 只列磁盘上存在的；中断写入的残留也算。 */
+    fun files(keys: List<String>): List<String> = directory?.let { dir ->
+        keys.filter { key -> SUFFIXES.any { File(dir, key + it).exists() } }.map { File(dir, it).path }
+    }.orEmpty()
+
+    @Synchronized fun clear() {
         memory.clear()
         directory?.let { dir -> FeatureChanges.change(dir, "clear") {
             dir.listFiles()?.forEach { check(it.delete() || !it.exists()) }
         } }
+    }
+
+    companion object {
+        const val DIRECTORY = ".voiceprint-features"
+        private val SUFFIXES = listOf("", ".bak", ".new")
+        /** 清理队列里的特征文件要走 [remove]，让备份知道它已删除。不是特征文件返回 false。 */
+        fun removeQueued(file: File): Boolean {
+            val directory = file.parentFile?.takeIf { it.name.endsWith(DIRECTORY) } ?: return false
+            VoiceprintFeatureCache(directory).remove(file.name)
+            return true
+        }
     }
 }

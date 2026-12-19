@@ -6,6 +6,7 @@ import app.resound.transcribe.AsrResult
 import app.resound.transcribe.AsrSentence
 import io.ktor.client.HttpClient
 import io.ktor.http.encodeURLParameter
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -23,7 +24,8 @@ enum class OfficialAsrFallbackReason {
     ConsentRequired, WalletMoved, UpdateRequired, AudioUnavailable, ServiceUnavailable
 }
 
-data class OfficialAsrFallback(val segmentId: Long?, val reason: OfficialAsrFallbackReason, val at: Long)
+data class OfficialAsrFallback(val segmentId: Long?, val reason: OfficialAsrFallbackReason, val at: Long,
+                               val identityError: OfficialError? = null)
 internal class OfficialAsrDeclined(val reason: OfficialAsrFallbackReason) : Exception()
 
 class OfficialAudioHttpTransport(private val client: suspend () -> HttpClient) : OfficialTransport {
@@ -75,6 +77,7 @@ class OfficialCloudAsr(
         networkAllowed: () -> Boolean, readAudio: suspend () -> ByteArray?,
         beforeUpload: suspend () -> Unit, local: suspend () -> AsrResult,
     ): AsrResult {
+        var identityError: OfficialError? = null
         val reason = try {
             gate.withLock {
                 fun checkAllowed() {
@@ -116,7 +119,8 @@ class OfficialCloudAsr(
                     }
                     checkUpload()
                     beforeUpload()
-                    return client.recognizeAsr(OfficialAsrRequest(id, format, durationMillis), audio, revision, now(), ::checkUpload)
+                    return client.recognizeAsr(OfficialAsrRequest(id, format, durationMillis), audio, revision, now(),
+                        currentCoroutineContext()[LedgerRun] ?: LedgerRun.liveTranscription(day.first), ::checkUpload)
                 } catch (e: OfficialException) {
                     if (e.error == OfficialError.ProcessorsChanged && consentIssue.value == null)
                         consentIssue.value = ConsentIssue(revision)
@@ -133,12 +137,16 @@ class OfficialCloudAsr(
                 OfficialError.WalletFrozen -> OfficialAsrFallbackReason.Paused
                 OfficialError.Network -> OfficialAsrFallbackReason.Network
                 OfficialError.ProcessorsChanged -> OfficialAsrFallbackReason.ConsentRequired
+                OfficialError.IdentityLost -> {
+                    identityError = e.error
+                    OfficialAsrFallbackReason.ServiceUnavailable
+                }
                 OfficialError.WalletMoved -> OfficialAsrFallbackReason.WalletMoved
                 OfficialError.UpdateRequired -> OfficialAsrFallbackReason.UpdateRequired
                 else -> OfficialAsrFallbackReason.ServiceUnavailable
             }
         }
-        fallback.value = OfficialAsrFallback(segmentId, reason, now())
+        fallback.value = OfficialAsrFallback(segmentId, reason, now(), identityError)
         return local()
     }
 }

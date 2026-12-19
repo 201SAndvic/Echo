@@ -53,6 +53,13 @@ class LocationSettings(context: Context) {
     private val _enabled = MutableStateFlow(prefs.getBoolean("enabled", false))
     val enabled: StateFlow<Boolean> = _enabled
     fun setEnabled(on: Boolean) { prefs.edit().putBoolean("enabled", on).apply(); _enabled.value = on }
+    private val _tripEnabled = MutableStateFlow(prefs.getBoolean("tripEnabled", false))
+    val tripEnabled: StateFlow<Boolean> = _tripEnabled
+    fun setTripEnabled(on: Boolean) {
+        prefs.edit().putBoolean("tripEnabled", on).apply()
+        _tripEnabled.value = on
+    }
+    fun hasActivityPermission() = granted(Manifest.permission.ACTIVITY_RECOGNITION)
     fun hasForeground() = granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION)
     fun hasBackground() = granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
     /** 手机“位置信息”总开关；关着时有权限也拿不到任何位置。 */
@@ -84,12 +91,15 @@ class LocationSettings(context: Context) {
 /** 系统定位回调 → 过滤 → 入库。不依赖谷歌服务，小米国行可用。 */
 class LocationTracker(context: Context, private val dao: LocationDao, private val scope: CoroutineScope) {
     private val app = context.applicationContext
+    internal val trip = TripContext(app)
     private val manager = app.getSystemService(LocationManager::class.java)
-    private var running = false
+    internal var tripWanted: () -> Boolean = { false }
+    @Volatile private var running = false
     private var lastSaved: LocationPoint? = null
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError
     private fun save(fix: android.location.Location) {
+        trip.onFix(fix)
         val fixTime = fix.time
         val row = LocationPoint(
             at = if (fixTime > 0) fixTime else System.currentTimeMillis(),
@@ -150,13 +160,14 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
 
     @SuppressLint("MissingPermission")
     @Synchronized fun start() {
-        if (running) return
+        if (running) { trip.setActive(tripWanted()); return }
         val providers = manager.allProviders
         val available = preferredProviders().filter { it in providers }
         val use = if (available.firstOrNull() == LocationManager.FUSED_PROVIDER) available.take(1) else available
         try {
             for (p in use) manager.requestLocationUpdates(p, INTERVAL_MS, 0f, listener, Looper.getMainLooper())
             running = use.isNotEmpty()
+            trip.setActive(running && tripWanted())
             _lastError.value = if (use.isEmpty()) "手机没有可用的定位来源" else null
             if (running) fixNow(force = true)
         } catch (e: SecurityException) {
@@ -166,6 +177,7 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
     }
 
     @Synchronized fun stop() {
+        trip.setActive(false)
         if (!running) return
         manager.removeUpdates(listener); running = false
     }
@@ -196,19 +208,27 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
 }
 
 class LocationRepository(val settings: LocationSettings, val tracker: LocationTracker, private val dao: LocationDao, val places: PlaceResolver) {
+    fun refreshTrip() = tracker.trip.setActive(tracker.isRunning && settings.tripEnabled.value && settings.enabled.value)
+    fun tripPeriods(start: Long, end: Long): List<LongRange> =
+        if (settings.tripEnabled.value) tracker.trip.between(start, end) else emptyList()
     private fun range(date: LocalDate): Pair<Long, Long> {
         val zone = ZoneId.systemDefault()
         return date.atStartOfDay(zone).toInstant().toEpochMilli() to date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
     }
     fun day(date: LocalDate): Flow<List<LocationPoint>> = range(date).let { (a, b) -> dao.between(a, b) }
-    suspend fun clear(date: LocalDate): Int = range(date).let { (a, b) -> dao.deleteBetween(a, b) }
+    suspend fun clear(date: LocalDate): Int = range(date).let { (a, b) ->
+        dao.deleteBetween(a, b).also { tracker.trip.remove(a, b) }
+    }
     fun latest(): Flow<LocationPoint?> = dao.latestFlow()
 
     companion object {
         fun create(context: Context, database: CaptureDatabase, scope: CoroutineScope): LocationRepository {
             val dao = database.location()
             val settings = LocationSettings(context)
-            return LocationRepository(settings, LocationTracker(context, dao, scope), dao, PlaceResolver(context, database.places(), settings))
+            val tracker = LocationTracker(context, dao, scope)
+            val repo = LocationRepository(settings, tracker, dao, PlaceResolver(context, database.places(), settings))
+            tracker.tripWanted = { settings.enabled.value && settings.tripEnabled.value }
+            return repo
         }
     }
 }

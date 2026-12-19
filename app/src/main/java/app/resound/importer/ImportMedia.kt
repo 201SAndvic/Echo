@@ -18,18 +18,22 @@ internal class ImportFailure(message: String) : Exception(message)
 internal data class SharedAudio(val name: String, val modified: Long?, val source: String = "")
 internal data class AudioMetadata(val duration: Long, val date: String?, val channels: Int = 1)
 
-internal fun suggestedStart(date: String?, modified: Long?, duration: Long): Long? {
+// 未填写创建时间的 MP4 可能读出 1904 年。仅校验文件内的录制时间，不限制用户手选时间。
+internal fun validRecordingTime(at: Long?, now: Long = System.currentTimeMillis()): Long? =
+    at?.takeIf { it >= 946_684_800_000L && it - 86_400_000L <= now }
+
+internal fun suggestedStart(date: String?, modified: Long?, duration: Long, now: Long = System.currentTimeMillis()): Long? {
     val recorded = date?.let { value ->
         runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
             ?: runCatching { OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrNull()
-            ?: listOf("yyyyMMdd'T'HHmmss.SSSX", "yyyyMMdd'T'HHmmssX", "yyyy-MM-dd HH:mm:ss").firstNotNullOfOrNull { pattern ->
+            ?: listOf("uuuuMMdd'T'HHmmss.SSSX", "uuuuMMdd'T'HHmmssX", "uuuu-MM-dd HH:mm:ss").firstNotNullOfOrNull { pattern ->
                 runCatching {
-                    val parsed = DateTimeFormatter.ofPattern(pattern).parse(value)
+                    val parsed = DateTimeFormatter.ofPattern(pattern).withResolverStyle(java.time.format.ResolverStyle.STRICT).parse(value)
                     runCatching { Instant.from(parsed) }.getOrElse { LocalDateTime.from(parsed).atZone(ZoneId.systemDefault()).toInstant() }.toEpochMilli()
                 }.getOrNull()
             }
     }
-    return recorded ?: modified?.takeIf { it > 0 }?.minus(duration)
+    return validRecordingTime(recorded, now) ?: modified?.takeIf { it > duration }?.minus(duration)
 }
 
 internal class ImportMedia(private val context: Context) {
@@ -37,7 +41,7 @@ internal class ImportMedia(private val context: Context) {
         // 最终仍用 MediaExtractor/MediaCodec 验证；扩展名兼容只返回 application/octet-stream 的文件应用。
         internal fun accepts(name: String, mime: String) = mime.startsWith("audio/") || mime.startsWith("video/") ||
             name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) in
-                setOf("mp3", "m4a", "mp4", "aac", "wav", "ogg", "opus", "flac", "amr", "3gp", "3gpp", "mkv", "mka", "webm")
+                setOf("mp3", "m4a", "mp4", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "3gp", "3gpp", "mkv", "mka", "webm")
     }
 
     fun shared(uri: Uri): SharedAudio {
@@ -52,7 +56,7 @@ internal class ImportMedia(private val context: Context) {
                 cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED).takeIf { it >= 0 }?.let {
                     if (!cursor.isNull(it)) modified = cursor.getLong(it)
                 }
-                if (modified == null) cursor.getColumnIndex("date_modified").takeIf { it >= 0 }?.let {
+                if ((modified ?: 0) <= 0) cursor.getColumnIndex("date_modified").takeIf { it >= 0 }?.let {
                     if (!cursor.isNull(it)) modified = cursor.getLong(it) * 1000 // MediaStore 是秒。
                 }
             }

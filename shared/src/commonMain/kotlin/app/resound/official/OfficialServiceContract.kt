@@ -92,7 +92,7 @@ data class CreditCharge(
     val wallet: Wallet,
 )
 
-/** 额度明细的一行（服务端流水）。 */
+/** 服务端逐笔流水，只用来核算当天云端转写扣了多少；给用户看的明细用 [LedgerDay]。 */
 data class LedgerEntry(
     val id: String,
     val at: Long,
@@ -109,6 +109,32 @@ data class LedgerEntry(
     val tier: MemberTier? = null,
     val periods: Int = 0,
 )
+
+/** 额度明细的一页，按天从近到远；[next] 传给下一次查询，没有更早的记录时为 null */
+data class LedgerPage(val days: List<LedgerDay>, val next: String?)
+/** 一天。[date] 为北京时间的 yyyy-MM-dd，和每日用量同一种分法。[usage] 每类一行，用得多的在前 */
+data class LedgerDay(val date: String, val usedMillicredits: Long, val usage: List<LedgerUsage>, val credits: List<LedgerCredit>)
+/** 一天里某一类用了多少；技能按名字分开。 */
+data class LedgerUsage(
+    val category: LedgerCategory,
+    val title: String,
+    /** 名字只在本机有，不能写进反馈信息 */
+    val custom: Boolean,
+    val charge: LedgerAmount,
+    /** 各用了几次；旧记录没有，为空 */
+    val times: Map<RunTrigger, Int>,
+    val lastAt: Long,
+    val unfinishedAt: Long? = null,
+)
+/** 入账、退款、到期等点数进出 */
+data class LedgerCredit(val id: String, val at: Long, val kind: LedgerKind, val title: String, val charge: LedgerAmount,
+    val tier: MemberTier? = null, val periods: Int = 0)
+/** 正数为入账，负数为扣点。[unfinished]：其中没完成、但已产生用量的请求数 */
+data class LedgerAmount(val deltaMillicredits: Long, val sources: Map<CreditSource, Long>, val unfinished: Int = 0)
+enum class RunTrigger(val wire: String) { Auto("auto"), Manual("manual"), Redo("redo") }
+enum class LedgerCategory(val wire: String) {
+    Digest("digest"), Transcribe("asr"), Skill("skill"), Topic("topic"), Import("import"), Ask("ask"), Review("review"), Other("other")
+}
 
 enum class LedgerKind { Trial, Redeem, Purchase, Charge, Refund, Adjust, Expire }
 enum class CreditSource(val wire: String) { Trial("trial"), Subscription("subscription"), Pack("pack") }
@@ -150,7 +176,16 @@ data class Storefront(
     val redeemLabel: String? = null,
     /** 商品下面的用量说明（“分钟数按实际使用估算……”）；旧服务端没有 */
     val usageNote: String? = null,
+    /** 1 点约能整理几分钟说话，可以是小数；旧服务端没有时用 [Catalog.minutesPerCredit] */
+    val digestMinutesPerCredit: Double? = null,
+    /** 余额下面那句，含 {minutes}；没有时用 App 自带的 */
+    val balanceLine: String? = null,
+    /** 官方服务页的规则；没有时用 App 自带的 */
+    val rules: List<String> = emptyList(),
 )
+
+/** 按这个用户自己最近的用量估算 1 点能整理几分钟；[line] 是对应的说明，含 {minutes} */
+data class UsageEstimate(val minutesPerCredit: Double, val line: String?)
 
 data class StoreDisplay(
     val showPrices: Boolean = true, val showBadges: Boolean = true,
@@ -219,13 +254,18 @@ data class Notice(
 
 /** 首页要显示的官方公告：已生效、未结束、受众对得上、没被关掉 */
 fun visibleNotices(notices: List<Notice>, now: Long, wallet: Wallet?, dismissed: Set<String>): List<Notice> = notices.filter { n ->
-    (n.effectiveAt == null || n.effectiveAt <= now) && (n.endsAt == null || now < n.endsAt) && n.id !in dismissed &&
-        when (n.audience) {
-            "paid" -> wallet != null && (wallet.paidMillicredits > 0 || wallet.hasRecoveryCode)
-            "trial" -> wallet != null && wallet.trialClaimed && wallet.paidMillicredits == 0L && !wallet.hasRecoveryCode
-            else -> true
-        }
+    (n.effectiveAt == null || n.effectiveAt <= now) && n.id !in dismissed && n.openTo(now, wallet)
 }
+
+private fun Notice.openTo(now: Long, wallet: Wallet?) = (endsAt == null || now < endsAt) && when (audience) {
+    "paid" -> wallet != null && (wallet.paidMillicredits > 0 || wallet.hasRecoveryCode)
+    "trial" -> wallet != null && wallet.trialClaimed && wallet.paidMillicredits == 0L && !wallet.hasRecoveryCode
+    else -> true
+}
+
+/** 官方服务页的公告：首页关掉的、提前通知还没生效的都能看到；新的在前，没写时间的排最后 */
+fun noticeHistory(notices: List<Notice>, now: Long, wallet: Wallet?): List<Notice> =
+    notices.filter { it.openTo(now, wallet) }.sortedByDescending { it.effectiveAt ?: 0 }
 
 /** 处理方名单（/v1/processors，与 iOS i64 同格式）。 */
 data class Processors(val revision: String, val items: List<Processor>, val trainingUse: String)
@@ -261,8 +301,16 @@ enum class OfficialError(val wire: String, val needsUser: Boolean, val retryable
     OrderInvalid("ORDER_INVALID", true, false),
     UpdateRequired("CLIENT_TOO_OLD", true, false),
     Upstream("UPSTREAM_ERROR", false, true),
+    ChallengeInvalid("CHALLENGE_INVALID", false, true),
+    AssertionInvalid("ASSERTION_INVALID", false, true),
+    InvalidRequest("INVALID_REQUEST", false, true),
+    IdentityLost("", true, false),
+    IdentityUnavailable("", false, true),
     Network("", false, true),
     Unknown("", false, true);
+
+    /** 本机身份用不了（缺钥或密钥库读不出），界面要给出找回入口 */
+    val identityProblem: Boolean get() = this == IdentityLost || this == IdentityUnavailable
 
     companion object {
         fun fromWire(code: String?): OfficialError = entries.firstOrNull { it.wire.isNotEmpty() && it.wire == code } ?: Unknown
@@ -313,7 +361,15 @@ interface OfficialService {
     val available: StateFlow<Boolean>
     /** 本机是否已在官方服务注册过；没注册过的不要为了显示余额去调签名接口（会触发注册） */
     val registered: Boolean get() = false
+    /** 本机身份的问题：IdentityLost、IdentityUnavailable，null 为正常或还没用过 */
+    val identityIssue: StateFlow<OfficialError?>
+    /** 本机记着的恢复码，以及从备份找到、等用户确认的恢复码。 */
+    val savedRecovery: StateFlow<SavedRecovery>
+    /** 用户选择不转回，忘掉找到的码。 */
+    suspend fun dismissFoundRecovery()
 
+    /** 仅在用户确认后调用。旧密钥仍缺失或不可用才归档重开，已恢复或已重开则复用。 */
+    suspend fun startNewIdentity()
     suspend fun refreshCatalog(): Catalog
     suspend fun refreshWallet(): Wallet
     suspend fun processors(): Processors
@@ -324,8 +380,11 @@ interface OfficialService {
     /** 这台手机此刻能不能领体验点、能领多少（只查不发；未注册时会先注册）。查不到（网络等）返回 null */
     suspend fun trialStatus(): TrialStatus? = null
 
-    suspend fun ledger(beforeId: String?, limit: Int): List<LedgerEntry>
+    /** 每天每类一行的明细；[before] 传上一页的 [LedgerPage.next]，[limit] 为天数 */
+    suspend fun ledger(before: String?, limit: Int): LedgerPage
     suspend fun dailyUsage(days: Int): List<DailyUsage>
+    /** 按自己最近的用量估算；用得太少、旧服务端或取不到时为 null */
+    suspend fun usageEstimate(): UsageEstimate? = null
 
     suspend fun redeem(code: String): Wallet
     /** 取服务端图片资源（如公众号二维码）；只接受 /v1/assets/<id> */
@@ -333,7 +392,7 @@ interface OfficialService {
     suspend fun createOrder(productId: String, kind: PaymentKind): Order
     suspend fun orderState(orderId: String): Order
 
-    /** 生成恢复码（首次充值后）。返回明文，只在此刻可见，服务端只存哈希 */
+    /** 生成并返回新恢复码，服务端只存哈希 */
     suspend fun createRecoveryCode(): String
     /** 用恢复码把钱包迁到本机；成功后返回新的恢复码（旧码作废），界面要求用户重新保存 */
     suspend fun restore(code: String): Pair<Wallet, String>

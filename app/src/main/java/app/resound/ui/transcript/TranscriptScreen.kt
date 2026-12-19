@@ -130,6 +130,16 @@ import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.util.Locale
 
+/** 卡 324：同一次导入的各段排在一起（放在它第一次出现的位置），不和手机录的、别的文件交叉；其余顺序不变 */
+internal fun importsTogether(day: List<SegmentTranscript>): List<SegmentTranscript> {
+    val groups = day.filter { it.importRecordId != null }.groupBy { it.importRecordId }
+    val placed = mutableSetOf<Long>()
+    return day.flatMap { seg ->
+        val id = seg.importRecordId ?: return@flatMap listOf(seg)
+        if (placed.add(id)) groups.getValue(id) else emptyList()
+    }
+}
+
 /** 原话页：转写队列状态、转写设置、按天查看每段录音转出来的文字。 */
 @Composable
 fun TranscriptScreen(
@@ -141,7 +151,7 @@ fun TranscriptScreen(
     var dayOffset by remember { mutableIntStateOf(0) }
     val date = remember(dayOffset) { LocalDate.now().minusDays(dayOffset.toLong()) }
     // 话都已记在语音输入那条里的录音段不显示
-    val segments by remember(date) { repo.day(date.toKotlinLocalDate()).map { day -> day.filterNot { it.status == TranscriptStatus.Done && it.lines.isEmpty() } } }
+    val segments by remember(date) { repo.day(date.toKotlinLocalDate()).map { day -> importsTogether(day.filterNot { it.status == TranscriptStatus.Done && it.lines.isEmpty() }) } }
         .collectAsStateWithLifecycle(initialValue = null)
     val hasKey by settings.ready.collectAsStateWithLifecycle()
     val realtime = (settings as? AndroidTranscribeSettings)?.realtime?.collectAsStateWithLifecycle()?.value == true
@@ -180,7 +190,15 @@ fun TranscriptScreen(
         val (d, segId) = focus ?: return@LaunchedEffect
         if (d != date) return@LaunchedEffect
         val i = segments?.indexOfFirst { it.segmentId == segId } ?: return@LaunchedEffect
-        if (i >= 0) { listState.animateScrollToItem(segmentItemIndex(i)); PlayerNav.transcriptFocus = null }
+        if (i >= 0) {
+            listState.animateScrollToItem(segmentItemIndex(i)); PlayerNav.transcriptFocus = null
+            // 卡 297：首页段落卡点“多选”跳过来时，直接进入多选并勾上这段
+            PlayerNav.transcriptSelect?.let { want ->
+                val ids = order.filter { it in want }
+                ids.forEachIndexed { k, id -> if (k == 0 && !selection.active) selection.start(id) else if (id !in selection.ids) selection.toggle(id, order) }
+            }
+            PlayerNav.transcriptSelect = null
+        }
     }
     var viewport by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var boxTop by remember { mutableStateOf(0f) }
@@ -256,14 +274,11 @@ fun TranscriptScreen(
                     if (selection.active) selection.rangeTo(id, order) else selection.start(id)
                 },
                 onTap = { selection.toggle(id, order) },
-                onPlay = { LinePlayer.play(context, seg.lines.sortedBy { it.startAt }, 0, PlaySource.Transcript(date)) },
-                onCopy = {
-                    val text = seg.lines.sortedBy { it.startAt }.joinToString("\n") { l -> "${lineTime(l.startAt)} ${speakerLabel(l)}：${l.text}" }
-                    (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
-                        .setPrimaryClip(android.content.ClipData.newPlainText("原话", text))
-                    Toast.makeText(context, "已复制这段原话", Toast.LENGTH_SHORT).show()
-                },
-                onSelect = { selection.start(id) })
+                actions = SegmentActions(
+                    play = { LinePlayer.play(context, seg.lines.sortedBy { it.startAt }, 0, PlaySource.Transcript(date)) },
+                    copy = { copySegment(context, seg) },
+                    export = { exporting = listOf(id) to exportTitle(dayEvents, seg.startAt, seg.endAt) },
+                    select = { selection.start(id) }))
           }
         }
     }
@@ -502,8 +517,9 @@ private fun SettingsCard(settings: TranscribeSettings) {
         Text(when {
             realtime == true && local -> "录完一段就转。电量低于 20% 或手机发热时先攒着，每 30 分钟补转一次。"
             realtime == true -> "录完一段就上传转写，更及时，也更耗电和流量。电量低或手机发热时改为每 30 分钟一次。"
-            else -> "每 $interval 分钟把攒下的录音转写一次。整理成事件另在「整理模型」里设置。"
+            else -> "每 $interval 分钟把攒下的录音转写一次。"
         }, style = RsType.caption, color = c.textTertiary)
+        app.resound.ui.settings.RelatedSetting("多久整理成事件，另外设置", app.resound.ui.settings.SettingsPage.Model, "digest-timing")
         if (!local) {
             Divider()
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -514,12 +530,6 @@ private fun SettingsCard(settings: TranscribeSettings) {
                 Toggle(wifiOnly) { settings.setWifiOnly(it) }
             }
         }
-    }
-
-    // ③ 外放的声音
-    RsCard(Modifier.animateContentSize(), padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
-        PlaybackSkipCard(local, topDivider = false)
-        PlaybackTitleCard()
     }
 
     // ④ 说话人
@@ -748,12 +758,18 @@ private fun Toggle(on: Boolean, onChange: (Boolean) -> Unit) = app.resound.ui.ve
 // ---------- 每段录音 ----------
 
 @Composable
-private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Boolean,
+internal fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Boolean,
                         onPlaybackAction: (PlaybackTranscriptAction) -> Unit,
                         onRetry: () -> Unit = {}, onDelete: () -> Unit = {},
                         /** 多选时是否选中；不在多选为 null */
                         selected: Boolean? = null, onLongPress: () -> Unit = {}, onTap: () -> Unit = {},
-                        onPlay: () -> Unit = {}, onCopy: () -> Unit = {}, onSelect: () -> Unit = {}) {
+                        /** 卡 297：在哪儿显示（原话页 / 首页），菜单按 [SegmentMenu] 里同一份清单取舍 */
+                        place: SegmentPlace = SegmentPlace.TranscriptPage,
+                        actions: SegmentActions = SegmentActions(),
+                        /** 卡 297：首页收起长原话，只露前几句，点“展开”看全部；为 null 不收起 */
+                        collapsedLines: Int? = null,
+                        /** 卡 297：卡片底部一行（首页标“等着整理 / 已整理成某事”） */
+                        footer: (@Composable () -> Unit)? = null) {
     val c = Rs.colors
     val bg by animateColorAsState(if (selected == true) c.accentSoft else c.card, label = "segSel")
     // 长按整张卡进入多选；多选时点卡片勾选（原话里的点按播放等暂停）
@@ -779,12 +795,19 @@ private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Bo
             seg.asrSource?.let { TranscriptionSourceBadge(it) }
             StatusChip(seg)
             // 长按才有的操作放一个看得见的入口：播放、复制、多选，并提示长按一句话还能做什么
-            if (selected == null) SegmentMenu(seg, onPlay, onCopy, onSelect)
+            if (selected == null) SegmentMenu(seg, place, actions)
+        }
+        // 卡 324：导入的录音标明来自哪个文件，点了看这次导入
+        seg.importRecordId?.let { id ->
+            Text("导入 · ${seg.importName.orEmpty().substringBeforeLast('.')}", style = RsType.caption.copy(fontWeight = FontWeight.Medium), color = c.accent,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp).springClick { if (selected == null) PlayerNav.openImport = id })
         }
         Spacer(Modifier.height(10.dp))
         AnimatedContent(seg.status, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(150)) }, label = "segBody") { status ->
             when (status) {
-                TranscriptStatus.Done -> PlaybackHeldDone(seg, onPlaybackAction)
+                TranscriptStatus.Done -> if (collapsedLines == null || seg.lines.size <= collapsedLines + 1) PlaybackHeldDone(seg, onPlaybackAction)
+                    else CollapsibleLines(seg, collapsedLines, onPlaybackAction)
                 TranscriptStatus.Running -> Placeholder()
                 TranscriptStatus.Pending -> Note(if (realtime) "马上转写" else "等下一轮转写")
                 TranscriptStatus.Empty -> Note("只有声音，没识别出说话内容")
@@ -799,12 +822,27 @@ private fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: Bo
                 TranscriptStatus.Quiet -> FailedActions(seg.error ?: "多次转写失败", retry = if (seg.audioAvailable) onRetry else null, onDelete = onDelete)
             }
         }
+        footer?.let { Spacer(Modifier.height(10.dp)); it() }
     }
     // 多选时整张卡盖一层：点 = 勾选，长按 = 选到这段（原话里的点按播放暂停）
     if (selected != null) Box(Modifier.matchParentSize().combinedClickable(
         interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onTap, onLongClick = onLongPress))
     }
 }
+
+/** 卡 297：段落卡显示在哪儿。菜单项只有 [SegmentMenu] 里一份清单，每项写明在哪儿显示，以后改菜单两处一起变 */
+internal enum class SegmentPlace { TranscriptPage, Home }
+
+/** 段落卡菜单的动作；没传的项不显示 */
+internal class SegmentActions(
+    val play: (() -> Unit)? = null,
+    val copy: (() -> Unit)? = null,
+    val export: (() -> Unit)? = null,
+    /** 原话页：进入多选；首页：跳到原话页并勾上这段 */
+    val select: (() -> Unit)? = null,
+    /** 首页：在原话页打开这段 */
+    val openPage: (() -> Unit)? = null,
+)
 
 @Composable
 private fun TranscriptionSourceBadge(source: TranscribeSource) {
@@ -815,19 +853,55 @@ private fun TranscriptionSourceBadge(source: TranscribeSource) {
 }
 
 @Composable
-private fun SegmentMenu(seg: SegmentTranscript, onPlay: () -> Unit, onCopy: () -> Unit, onSelect: () -> Unit) {
+private fun SegmentMenu(seg: SegmentTranscript, place: SegmentPlace, actions: SegmentActions) {
     val c = Rs.colors
     var open by remember { mutableStateOf(false) }
     val hasLines = seg.lines.isNotEmpty()
+    // 同一份清单：标签、出现条件、在哪儿显示都写在这里
+    val items = buildList<Pair<String, () -> Unit>> {
+        if (hasLines && seg.audioAvailable) actions.play?.let { add("播放这段" to it) }
+        if (hasLines) actions.copy?.let { add("复制这段原话" to it) }
+        if (hasLines) actions.export?.let { add("导出这段" to it) }
+        actions.select?.let { add("多选（导出、删除、重新转写）" to it) }
+        if (place == SegmentPlace.Home) actions.openPage?.let { add("在原话页打开" to it) }
+    }
+    if (items.isEmpty()) return
     Box {
         Text("⋯", style = RsType.headline, color = c.textSecondary,
             modifier = Modifier.padding(start = 6.dp).clip(CircleShape).springClick { open = true }.padding(horizontal = 10.dp, vertical = 2.dp))
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = c.card) {
-            if (hasLines && seg.audioAvailable) DropdownMenuItem(text = { Text("播放这段", style = RsType.body, color = c.text) }, onClick = { open = false; onPlay() })
-            if (hasLines) DropdownMenuItem(text = { Text("复制这段原话", style = RsType.body, color = c.text) }, onClick = { open = false; onCopy() })
-            DropdownMenuItem(text = { Text("多选（导出、删除、重新转写）", style = RsType.body, color = c.text) }, onClick = { open = false; onSelect() })
+            items.forEach { (label, run) -> DropdownMenuItem(text = { Text(label, style = RsType.body, color = c.text) }, onClick = { open = false; run() }) }
             if (hasLines) Text("长按一句话：修改文字、标说话人、加入热词", style = RsType.caption, color = c.textTertiary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).widthIn(max = 220.dp))
+        }
+    }
+}
+
+/**
+ * 卡 297：首页里长原话先收起，只露前 [shown] 句；每点一次多展开 20 句。
+ * 分块画：每块单独记住，展开时只画新加的 20 句，已经画好的不重画，几百句的长会议也不顿。
+ * 播放仍按整段顺序往下播；滑出屏幕后回到收起，回来时不用一次重画几百句。
+ */
+@Composable
+private fun CollapsibleLines(seg: SegmentTranscript, shown: Int, onAction: (PlaybackTranscriptAction) -> Unit) {
+    val c = Rs.colors
+    var count by remember(seg.segmentId) { androidx.compose.runtime.mutableIntStateOf(shown) }
+    val chunks = remember(seg.lines, shown) { listOf(seg.lines.take(shown)) + seg.lines.drop(shown).chunked(20) }
+    val all = count >= seg.lines.size
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        var drawn = 0
+        chunks.forEachIndexed { k, chunk ->
+            if (drawn >= count) return@forEachIndexed
+            androidx.compose.runtime.key(k) { SpeakerLines(chunk, playlist = seg.lines) }
+            drawn += chunk.size
+        }
+        val left = seg.lines.size - count
+        Text(when { all -> "收起"; count == shown && left <= 20 -> "展开全部 ${seg.lines.size} 句"; else -> "再展开 ${minOf(20, left)} 句（还有 $left 句）" },
+            style = RsType.subhead.copy(fontWeight = FontWeight.Medium), color = c.accent,
+            modifier = Modifier.clip(CircleShape).springClick { count = if (all) shown else count + 20 }.padding(horizontal = 4.dp, vertical = 4.dp))
+        if (seg.playbackDigestReview == app.resound.transcribe.PlaybackDigestReview.AwaitingApproval) Row(verticalAlignment = Alignment.CenterVertically) {
+            Note(heldNote(seg), modifier = Modifier.weight(1f))
+            Pill("参与整理", filled = false, onClick = { onAction(PlaybackTranscriptAction.IncludeInNextDigest) })
         }
     }
 }
@@ -886,7 +960,7 @@ fun runLabel(done: Int, total: Int, verb: String = "转写中") = if (total > 0)
 
 /** 原话：同一说话人连续的句子并成一组，左侧是说话人标记。 */
 @Composable
-fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
+fun SpeakerLines(lines: List<TranscriptLine>, playlist: List<TranscriptLine> = lines, showSource: Boolean = false) {
     val c = Rs.colors
     val voiceprint = LocalVoiceprint.current
     val context = LocalContext.current
@@ -927,7 +1001,7 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
             LinePlayer.currentLineId == line.id -> LinePlayer.toggle()
             // 还不知道有没有原声：直接交给播放器去找，找不到它会说明原因
             line.segmentId in playable || (audioState == null && line.segmentId > 0) ->
-                LinePlayer.play(context, lines, lines.indexOf(line), playSource)
+                LinePlayer.play(context, playlist, playlist.indexOf(line), playSource)
             line.segmentId > 0 -> Toast.makeText(context, AudioAvailability.goneReason(line.startAt) + "，只剩文字", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1035,7 +1109,7 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
                             draft = selected.text; editing = selected.id; menuFor = null
                         })
                         if (selected.segmentId in playable) DropdownMenuItem(text = { Text("从这里播放", style = RsType.body, color = c.text) }, onClick = {
-                            LinePlayer.play(context, lines, lines.indexOf(selected), playSource); menuFor = null
+                            LinePlayer.play(context, playlist, playlist.indexOf(selected), playSource); menuFor = null
                         })
                         // 认错的词加进热词：以后转写认得准，整理时也会按热词纠正同音字
                         if (app.resound.AppGraph.isHotwordsReady) DropdownMenuItem(text = { Text("加入热词", style = RsType.body, color = c.text) }, onClick = {
@@ -1043,16 +1117,17 @@ fun SpeakerLines(lines: List<TranscriptLine>, showSource: Boolean = false) {
                         })
                         // 语音输入的句子本来就是你说的，不用纠正说话人
                         if (voiceprint != null && selected.voiceInput == null) {
-                        DropdownMenuItem(text = { Text("这是谁 / 输入名字", style = RsType.body, color = c.text) }, onClick = {
-                            assignFor = selected.id; menuFor = null
+                        DropdownMenuItem(text = { Text("是我说的", style = RsType.body, color = c.text) }, onClick = {
+                            menuFor = null
+                            editScope.launch { Toast.makeText(context, app.resound.ui.voiceprint.progressAfterMark(voiceprint, selected.id), Toast.LENGTH_SHORT).show() }
                         })
-                        DropdownMenuItem(text = { Text("这是我", style = RsType.body, color = c.text) }, onClick = {
-                            voiceprint.markMe(selected.id); menuFor = null
-                            Toast.makeText(context, "已记下，正在学习你的声音", Toast.LENGTH_SHORT).show()
-                        })
-                        DropdownMenuItem(text = { Text("不是我", style = RsType.body, color = c.text) }, onClick = {
+                        // 已经写着别人的名字时，“不是我”没有意义
+                        if (selected.speakerName == null || selected.speakerName == "我") DropdownMenuItem(text = { Text("不是我说的", style = RsType.body, color = c.text) }, onClick = {
                             voiceprint.markNotMe(selected.id); menuFor = null
                             Toast.makeText(context, "已记下，这段不再标成你", Toast.LENGTH_SHORT).show()
+                        })
+                        DropdownMenuItem(text = { Text("是谁说的…", style = RsType.body, color = c.text) }, onClick = {
+                            assignFor = selected.id; menuFor = null
                         })
                         }
                     }
@@ -1085,6 +1160,14 @@ private fun VoiceInputContext(v: app.resound.transcribe.VoiceInputMeta) {
             }
         }
     }
+}
+
+/** 复制一段原话（原话页、首页共用，格式一致） */
+internal fun copySegment(context: android.content.Context, seg: SegmentTranscript) {
+    val text = seg.lines.sortedBy { it.startAt }.joinToString("\n") { l -> "${lineTime(l.startAt)} ${speakerLabel(l)}：${l.text}" }
+    (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+        .setPrimaryClip(android.content.ClipData.newPlainText("原话", text))
+    Toast.makeText(context, "已复制这段原话", Toast.LENGTH_SHORT).show()
 }
 
 private fun lineTime(at: Long) = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault())

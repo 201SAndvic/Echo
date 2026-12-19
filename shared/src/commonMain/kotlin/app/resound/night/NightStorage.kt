@@ -62,6 +62,9 @@ data class NightDreamRow(@PrimaryKey(autoGenerate = true) val id: Long = 0, val 
     @Query("SELECT EXISTS(SELECT 1 FROM night_feedback WHERE nightId=:id)")
     suspend fun hasFeedback(id: Long): Boolean
     @Query("SELECT * FROM nights WHERE id = :id") suspend fun get(id: Long): NightRow?
+    /** 旧版本留下底噪信号的已整理夜晚（只取编号，不读大字段） */
+    @Query("SELECT id FROM nights WHERE state='Ready' AND instr(signals,'\"kind\":\"background\"')>0 AND id IN (SELECT nightId FROM night_envelope)")
+    suspend fun nightsWithLegacyBackground(): List<Long>
     @Query("SELECT * FROM nights WHERE date = :date AND kind = :kind") suspend fun onDate(date: String, kind: String = "night"): NightRow?
     @Query("SELECT payload FROM nights WHERE kind='night' AND state='Ready' AND date BETWEEN :from AND :to")
     fun autoSamples(from: String, to: String): Flow<List<String>>
@@ -84,6 +87,9 @@ data class NightDreamRow(@PrimaryKey(autoGenerate = true) val id: Long = 0, val 
     @Query("DELETE FROM night_events WHERE id = :id") suspend fun deleteEvent(id: Long)
     @Query("SELECT * FROM night_clips WHERE nightId = :id ORDER BY start") suspend fun clips(id: Long): List<NightClipRow>
     @Query("SELECT * FROM night_clips WHERE id = :id") suspend fun clip(id: Long): NightClipRow?
+    /** 录音包“附上睡眠声音”：时间段内还保存着声音、已处理完的片段 */
+    @Query("SELECT * FROM night_clips WHERE path IS NOT NULL AND candidate=0 AND start BETWEEN :from AND :to ORDER BY start,id")
+    suspend fun keptClips(from: Long, to: Long): List<NightClipRow>
     // 卡 210：没确认的到期删；确认过的最多留 90 天（从录下那刻算，覆盖“给医生的一页”最长范围）
     @Query("""SELECT * FROM night_clips WHERE path IS NOT NULL AND
         ((confirmed = 0 AND expiresAt <= :at) OR (confirmed = 1 AND start <= :at - 7776000000))""") suspend fun expired(at: Long): List<NightClipRow>

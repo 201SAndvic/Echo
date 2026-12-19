@@ -49,6 +49,8 @@ internal class LocalProblemReports(
                 LlmDiagnostics(context).supportProblems().forEach { appendLine(it.line(ZoneId.systemDefault())) }
                 appendLine("\n最近闪退（最多 10 条）"); appendLine(crashes.dump())
                 appendLine("\n其他运行日志"); appendLine(diagnostics.readText())
+                appendLine("\n外放判定（最近 60 次状态变化，时间戳为毫秒）")
+                (context.applicationContext as? app.resound.ResoundApp)?.let { appendLine(it.playbackDiagnostics.dump()) }
                 appendLine("\n自动转写/整理记录（最近7天，最多2000行）")
                 (context.applicationContext as? app.resound.ResoundApp)?.let { appendLine(it.pipelineDiagnostics.dump()) }
                 appendLine("\n各线程 CPU 时间（最近 1008 次；DefaultDispatcher/IO 合并）")
@@ -82,7 +84,7 @@ internal class LocalProblemReports(
 }
 
 /** 宁可遮掉看似凭证的长标识，也不把密钥交给分享目标。 */
-internal fun scrubProblemReport(text: String): String = text
+internal fun scrubProblemReport(text: String): String = app.resound.official.RecoveryCodeFile.redact(text)
     .replace(Regex("sk-[A-Za-z0-9_-]+"), "[密钥已隐藏]")
     .replace(Regex("[A-Za-z0-9+/_-]{32,}={0,2}")) {
         if (it.value.trimEnd('=') == app.resound.onboarding.LocalOnboarding.ELAPSED) it.value else "[长串已隐藏]"

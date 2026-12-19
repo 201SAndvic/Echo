@@ -38,11 +38,14 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 128
-        versionName = "2026.12.12" + (providers.gradleProperty("previewNumber").orNull?.let {
+        versionCode = 143
+        versionName = "2026.12.19" + (providers.gradleProperty("previewNumber").orNull?.let {
             require(it.matches(Regex("[1-9][0-9]*"))) { "previewNumber 必须为正整数" }
             "-preview.$it"
         } ?: "")
+        // 负责人手机长期装的“可采样版”：-Pprofileable 打开后电脑可用 simpleperf 等现场采样；
+        // 包名、签名、版本号与正式版相同，覆盖安装不动数据。默认关闭，对外发布的包不带。
+        manifestPlaceholders["profileableShell"] = providers.gradleProperty("profileable").isPresent.toString()
         // 只给小米 14 Pro 用：只打包 64 位 ARM 的原生库
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -140,7 +143,7 @@ dependencies {
     implementation("androidx.room:room-ktx:2.8.4")
     implementation("androidx.work:work-runtime-ktx:2.10.5")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.25.1")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("org.json:json:20240303")
