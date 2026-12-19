@@ -50,7 +50,9 @@ internal class UpdateRemote(
                         output.toByteArray()
                     }
                     require(bytes.size <= MAX_MANIFEST)
-                    UpdateManifest.parse(bytes.toString(Charsets.UTF_8)).also { require(preview || !it.preview) }.copy(previewSource = preview)
+                    val json = bytes.toString(Charsets.UTF_8)
+                    (if (source.github) UpdateManifest.githubRelease(json) else UpdateManifest.parse(json))
+                        .also { require(preview || !it.preview) }.copy(previewSource = preview)
                 }
                 log("check source=${source.name} code=${manifest.versionCode} ms=${elapsed(start)} result=ok")
                 return manifest

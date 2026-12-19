@@ -9,7 +9,7 @@ class AppChannelTest {
     @Test fun directUsesIndependentDistribution() {
         val channel = AppChannel.fromId("direct")
         assertEquals(AppChannel.DIRECT, channel)
-        assertFalse(channel.selfUpdateEnabled)
+        assertTrue(channel.selfUpdateEnabled)
         assertEquals(PaymentChannels(false, false, false), channel.paymentChannels)
     }
 

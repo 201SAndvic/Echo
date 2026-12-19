@@ -24,6 +24,7 @@ class UpdateEngineTest {
             val platform = FakePlatform()
             val engine = engine(server, scope, platform, MemoryUpdateStore())
             try {
+                assertTrue(engine.autoCheck.value)
                 server.enqueue(MockResponse().setBody(fixtureManifest().json()))
                 engine.checkNow()
                 engine.skip()

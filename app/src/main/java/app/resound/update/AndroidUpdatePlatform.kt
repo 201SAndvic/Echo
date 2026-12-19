@@ -21,8 +21,10 @@ internal class AndroidUpdatePlatform(
         val archive = manager.getPackageArchiveInfo(apk.path, PackageManager.GET_SIGNING_CERTIFICATES)
             ?: throw UpdateFailure(UPDATE_INTEGRITY_ERROR, "archive_unreadable")
         val current = manager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        if (manifest.github && archive.versionName != manifest.versionName)
+            throw UpdateFailure("安装包版本不匹配，已删除", "version_name")
         validateIdentity(archive.packageName, archive.longVersionCode, current.longVersionCode,
-            manifest.versionCode, signers(archive), signers(current))
+            if (manifest.github) null else manifest.versionCode, signers(archive), signers(current))
     }
     override suspend fun backup(progress: (String, Float) -> Unit) = backup.run(progress)
     override fun canInstall() = manager.canRequestPackageInstalls()
@@ -83,9 +85,9 @@ internal class AndroidUpdatePlatform(
         ?.map { java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() }?.toSet().orEmpty()
 
     companion object {
-        internal fun validateIdentity(packageName: String?, version: Long, installed: Long, expected: Int,
+        internal fun validateIdentity(packageName: String?, version: Long, installed: Long, expected: Int?,
             newSigners: Set<String>, currentSigners: Set<String>) {
-            if (packageName != app.resound.BuildConfig.APPLICATION_ID || version <= installed || version != expected.toLong())
+            if (packageName != app.resound.BuildConfig.APPLICATION_ID || version <= installed || (expected != null && version != expected.toLong()))
                 throw UpdateFailure("安装包不适用于Echo，已删除", "package_or_version")
             if (newSigners.isEmpty() || currentSigners.isEmpty() || newSigners != currentSigners)
                 throw UpdateFailure("安装包签名不对，已删除", "signature")

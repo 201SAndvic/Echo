@@ -453,7 +453,11 @@ class ResoundApp : Application(), app.resound.official.RecoveryOwner {
             kotlinx.coroutines.flow.combine(settings.source, settings.modelRevision) { source, _ ->
                 source == TranscribeSource.Local && !app.resound.transcribe.local.LocalModels.speakersEnabled(this)
             }, transcripts.clock, scope)
-        val updater = app.resound.update.DisabledAppUpdater(BuildConfig.VERSION_NAME)
+        val updater = if (AppGraph.channel.selfUpdateEnabled) {
+            app.resound.update.createUpdater(this, backupRepository)
+        } else {
+            app.resound.update.DisabledAppUpdater(BuildConfig.VERSION_NAME)
+        }
         AppGraph.updater = updater
         AppGraph.problemReports = app.resound.diagnostics.LocalProblemReports(this, crashes, AppGraph.stats, updater,
             database.memory(), digestSettings.failover, supportId = { AppGraph.officialSupportId?.value })
@@ -464,8 +468,13 @@ class ResoundApp : Application(), app.resound.official.RecoveryOwner {
         AppGraph.deviceScanError = cards.lastError
         inputs.attachCards(cards, AppGraph.deviceCards, scope)
         pipelineScheduler
-        app.resound.update.UpdateWork.cancelPending(this)
-        app.resound.update.UpdateNotifications.dismissAll(this)
+        if (updater is app.resound.update.UpdateEngine) {
+            app.resound.update.UpdateWork.schedule(this, updater.autoCheck.value, updater.previewChannel.value)
+            registerActivityLifecycleCallbacks(app.resound.update.UpdateForegroundChecks(updater, scope))
+        } else {
+            app.resound.update.UpdateWork.cancelPending(this)
+            app.resound.update.UpdateNotifications.dismissAll(this)
+        }
         with(pushChannels) {
             val app = this@ResoundApp
             attachSubscriptions(app, database, backupRepository, scope)

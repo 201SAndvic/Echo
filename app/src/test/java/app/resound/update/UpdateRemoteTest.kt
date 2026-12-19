@@ -18,6 +18,28 @@ import java.util.concurrent.TimeUnit
 class UpdateRemoteTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun githubReleaseChecksSameDayRevisionWithoutSeparateManifest() {
+        MockWebServer().use { server ->
+            server.start()
+            val hash = "a".repeat(64)
+            server.enqueue(MockResponse().setBody("""
+                {"tag_name":"v2026.12.19-r2","draft":false,"prerelease":false,"body":"检测更新",
+                 "assets":[{"name":"Echo-2026.12.19-r2.apk","state":"uploaded","size":100,"digest":"sha256:$hash"}]}
+            """.trimIndent()))
+            val source = UpdateSource("Echo GitHub", server.url("/releases/latest").toString(), github = true) { _, file ->
+                server.url("/download/$file").toString()
+            }
+            val update = UpdateRemote(listOf(source)).check()
+            assertEquals("/releases/latest", server.takeRequestOrFail().path)
+            assertEquals(hash, update.apk.sha256)
+            assertEquals("检测更新", update.notes)
+            assertTrue(update.newerThan(143, "2026.12.19"))
+            assertFalse(update.newerThan(144, "2026.12.19-r2"))
+            assertFalse(update.newerThan(145, "2026.12.20"))
+            assertEquals(update, UpdateManifest.parse(update.json()))
+        }
+    }
+
     @Test fun resumesInterruptedBodyFromTheSavedRange() {
         MockWebServer().use { server ->
             val bytes = fixture("new.bin").readBytes()

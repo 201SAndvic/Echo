@@ -109,7 +109,8 @@ internal class UpdateEngine(
             restore()
             val release = manifest ?: return@withLock
             if (session.toLong() != store.long("session")) return@withLock
-            if ((platform.installedVersionCode() ?: versionCode) >= release.versionCode) {
+            val installed = platform.installedVersionCode() ?: versionCode
+            if (if (release.github) installed > versionCode else installed >= release.versionCode) {
                 watchdog?.cancel()
                 store.save("session" to null, "fallback" to null)
                 fallback.value = null
@@ -225,7 +226,7 @@ internal class UpdateEngine(
                 }
                 // 跳过的版本：自动检查当作已是最新、不通知；手动检查照常显示，方便改主意
                 val skipped = !manual && store.long("skipVersion") >= result.versionCode
-                if (!result.newerThan(versionCode) || skipped) {
+                if (!result.newerThan(versionCode, currentVersion) || skipped) {
                     manifest = null; patch = null
                     store.save("manifest" to null, "ready" to null)
                     mutable.value = UpdateState.UpToDate(now())
@@ -258,7 +259,7 @@ internal class UpdateEngine(
             "manifestPreview") == 1L || release.preview) } }.onFailure {
                 FailureNotes.record("update/UpdateEngine.kt:132", it)
             }.getOrNull() }
-        if ((seen > 0 && seen != versionCode) || (saved != null && !saved.newerThan(versionCode))) {
+        if ((seen > 0 && seen != versionCode) || (saved != null && !saved.newerThan(versionCode, currentVersion))) {
             directory.listFiles()?.forEach { kotlin.check(it.deleteRecursively()) }
             store.save("manifest" to null, "ready" to null, "session" to null, "fallback" to null, "installedHash" to null)
             if (versionCode > seen) platform.afterReplacement()
