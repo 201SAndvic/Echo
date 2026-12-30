@@ -20,31 +20,42 @@ import kotlinx.coroutines.runBlocking
  * 修改前保存本机回滚副本；失败或中断时还原，不能打开混合版本数据。
  */
 internal object BackupRestore {
+    const val CHECKING = "正在检查备份，记录多的话要几分钟…"
+    private const val SNAPSHOT = "正在给手机上现在的记录留一份快照…"
+    private const val RESTARTING = "准备好了，正在重启…"
+    /** 重启后首页提示一次“恢复成功”；只在恢复已经提交后写，写不进去也不影响恢复结果 */
+    const val JUST_RESTORED = "restoreJustCompleted"
+    private fun announce(context: Context) {
+        context.getSharedPreferences("backup", 0).edit().putBoolean(JUST_RESTORED, true).commit()
+    }
     private fun pending(context: Context) = File(context.noBackupFilesDir, "backup-restore")
     fun restore(
         context: Context, client: RemoteStore, name: String, database: CaptureDatabase,
         storedPassphrase: String? = null, suppliedPassphrase: String? = null,
-        closeDatabase: () -> Unit, restartProcess: () -> Unit,
+        closeDatabase: () -> Unit, restartProcess: () -> Unit, onProgress: (String) -> Unit = {},
     ) {
         if (client.metadata(name) == null) throw BackupFailure("备份文件名无效")
         val download = File(context.cacheDir, "resound-restore-${java.util.UUID.randomUUID()}.download")
         try {
+            onProgress("正在下载备份…")
             client.download(name, download)
             restoreFile(context, download, database, storedPassphrase, suppliedPassphrase, closeDatabase, restartProcess,
-                fetchBase = client::download, expectedName = name)
+                fetchBase = client::download, expectedName = name, onProgress = onProgress)
         } finally { download.delete() }
     }
     fun restoreFile(
         context: Context, source: File, database: CaptureDatabase,
         storedPassphrase: String? = null, suppliedPassphrase: String? = null,
         closeDatabase: () -> Unit, restartProcess: () -> Unit,
-        fetchBase: ((String, File) -> Unit)? = null, expectedName: String? = null,
+        fetchBase: ((String, File) -> Unit)? = null, expectedName: String? = null, onProgress: (String) -> Unit = {},
+        prepareTransfer: ((File) -> Unit)? = null,
     ) {
         if (DayVolumes.isBundle(source)) {
             val bundle = File(context.cacheDir, "resound-bundle-${java.util.UUID.randomUUID()}")
             try {
+                onProgress("正在读取备份…")
                 DayVolumes.unzip(source, bundle, ::volumePath)
-                restoreVolumes(context, DirectoryVolumeStore(bundle), database, storedPassphrase, suppliedPassphrase, closeDatabase, restartProcess)
+                restoreVolumes(context, DirectoryVolumeStore(bundle), database, storedPassphrase, suppliedPassphrase, closeDatabase, restartProcess, onProgress = onProgress)
             } finally { bundle.deleteRecursively() }
             return
         }
@@ -53,6 +64,7 @@ internal object BackupRestore {
         val workspace = File(context.cacheDir, "resound-restore-$id").apply { check(mkdirs()) }
         val verified = File(context.noBackupFilesDir, "resound-restore-$id")
         try {
+            onProgress(CHECKING)
             IncrementalBackup.verify(source, verified, workspace, database.readSqlBlocking("PRAGMA user_version") { check(it.step()); it.getLong(0).toInt() },
                 storedPassphrase, suppliedPassphrase, fetchBase, expectedName)
             // 先在隔离副本上走同一套 Room 迁移和 schema 校验，失败不替换本机数据。
@@ -74,23 +86,30 @@ internal object BackupRestore {
             } catch (caught: Exception) {
                 FailureNotes.record("backup/BackupRestore.kt:62", caught)
                 throw BackupFailure("备份数据库迁移或校验失败，未恢复数据") }
+            prepareTransfer?.invoke(verified)
+            onProgress(SNAPSHOT)
             snapshot(context, database)
             stage(context, verified)
+            onProgress(RESTARTING)
             closeDatabase()
             restartProcess()
         } finally { workspace.deleteRecursively(); verified.deleteRecursively() }
     }
     fun restoreVolumes(context: Context, store: VolumeStore, database: CaptureDatabase,
-        stored: String?, supplied: String?, closeDatabase: () -> Unit, restartProcess: () -> Unit, checkpoint: String? = null) {
+        stored: String?, supplied: String?, closeDatabase: () -> Unit, restartProcess: () -> Unit, checkpoint: String? = null,
+        onProgress: (String) -> Unit = {}) {
         if (pending(context).exists()) throw BackupFailure("已有待恢复数据，请重启 App")
         val id = java.util.UUID.randomUUID()
         val work = File(context.cacheDir, "resound-restore-$id").apply { check(mkdirs()) }
         val verified = File(context.noBackupFilesDir, "resound-restore-$id")
         try {
+            onProgress("正在读取备份…")
             val source = if (checkpoint == null) HistoryVolumes.latest(store, work) else HistoryVolumes.selected(store, checkpoint, work)
-            DayVolumes.restore(context, source, work, verified, stored, supplied)
+            DayVolumes.restore(context, source, work, verified, stored, supplied, onProgress)
+            onProgress(SNAPSHOT)
             snapshot(context, database)
             stage(context, verified)
+            onProgress(RESTARTING)
             closeDatabase()
             restartProcess()
         } finally { work.deleteRecursively(); verified.deleteRecursively() }
@@ -123,6 +142,7 @@ internal object BackupRestore {
             if (done.exists()) {
                 app.resound.importer.ImportCheckpoints.clearAfterRestore(context)
                 journal.clear()
+                announce(context)
                 done.deleteRecursively()
             }
             else if (journal.ready) { journal.rollback(); journal.clear() }
@@ -139,8 +159,13 @@ internal object BackupRestore {
             return
         }
         try {
-            journal.prepare()
+            val move = File(pending,"move")
+            journal.prepare(move.isDirectory)
             applyContents(context, pending, beforeWrite)
+            if (move.isDirectory) {
+                EchoTransfer.apply(context,move)
+                journal.installMedia(move)
+            }
             check(done.deleteRecursively())
             check(pending.renameTo(done))
         } catch (caught: Exception) {
@@ -152,6 +177,7 @@ internal object BackupRestore {
         }
         app.resound.importer.ImportCheckpoints.clearAfterRestore(context)
         journal.clear()
+        announce(context)
         done.deleteRecursively()
     }
 
@@ -162,7 +188,7 @@ internal object BackupRestore {
             val file = File(db.path + suffix); check(!file.exists() || file.delete())
         }
         // 回放副本不属于备份；恢复后旧样本不得借用本机残留文件或原录音。
-        SampleAudioStore.afterRestore(context)
+        if (!File(pending,"move").isDirectory) SampleAudioStore.afterRestore(context)
         // 缓存可重建；旧缓存不能混入恢复后的数据。
         check(File(data, BackupArchive.FEATURES).deleteRecursively())
         // 旧备份没有自定义模板时，也必须清掉本机的覆盖文本。
@@ -172,7 +198,7 @@ internal object BackupRestore {
         val volumes = File(pending, "day-volumes").isFile
         // 日卷沿用既有顺序：先恢复设置再替换数据库，journal 仍负责整体回滚。
         if (volumes) BackupSettings.apply(context, pending)
-        pending.walkTopDown().filter { it.isFile }.forEach { source ->
+        pending.walkTopDown().onEnter { it != File(pending,"move") }.filter { it.isFile }.forEach { source ->
             val path = source.relativeTo(pending).invariantSeparatorsPath
             if (path in setOf("manifest.json", "settings.json", "secrets.json") || volumes && path == "day-volumes") return@forEach
             require(BackupArchive.allowed(path))

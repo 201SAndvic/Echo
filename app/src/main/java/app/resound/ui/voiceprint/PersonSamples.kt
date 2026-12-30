@@ -54,14 +54,50 @@ private fun SampleSection(repo: VoiceprintRepository, person: VoiceprintPerson, 
     var note by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(confirm) { if (confirm != null) { delay(3_000); confirm = null } }
 
-    SectionHeader("声纹样本", samples?.size)
+    val local = repo as? app.resound.voiceprint.LocalVoiceprintRepository
+    val checks = if (local == null) emptyMap() else remember(local, person.id) {
+        local.checks(person.id)
+    }.collectAsStateWithLifecycle(emptyMap()).value
+    val suspect = checks.values.filter { it.suspect }
+    var pending by remember { mutableStateOf(false) }
+    val review = checks.filterValues { it.suspect || it.paused || it.source == "line-review" || it.source == "auto" }
+    SectionHeader("声纹自测", samples?.size)
+    Hint("每段声音都跟这个人的其他录音比。越接近 1 越像，不代表正确率。至少有 3 份对照且低于 0.45 才提示可疑，环境嘈杂也会影响分数。")
+    if (review.isNotEmpty() || pending) {
+        ConfirmPill(if (pending) "显示全部" else "待确认 · ${review.size}", false) {
+            pending = !pending
+            expanded = true
+        }
+        if (pending && review.isEmpty()) Hint("都处理好了")
+    }
+    if (suspect.isNotEmpty()) {
+        Hint("停用后不再用来认人，录音和名字都会保留。")
+        ConfirmPill("停用全部可疑样本（${suspect.size}）", false) { local?.pauseSamples(person.id, suspect, true) }
+    }
     when {
         samples == null -> Unit
         samples.isEmpty() -> Hint(if (person.id == 0L) "还没有样本。朗读上面的短文，或在原话里指定是你说的。"
             else "还没有样本。录入一段声音，或在下面的原话里点“加入声纹”。")
         else -> Column(Modifier.animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            (if (expanded) samples else samples.take(FOLDED)).forEach { sample ->
+            (if (pending) samples.filter { it.key in review } else if (expanded) samples else samples.take(FOLDED)).forEach { sample ->
                 key(sample.key) {
+                    checks[sample.key]?.let { check ->
+                        val label = when {
+                            check.paused -> "已停用"
+                            check.suspect -> "可能混入别人，建议重听"
+                            check.source == "auto" -> "自动收集，未计入有效样本"
+                            check.source == "line-review" -> "需重新标记"
+                            else -> "人工样本"
+                        }
+                        Hint(label + " · " + (check.score?.let { "相似度 %.2f".format(it) } ?: "暂无可比声音"))
+                        if (check.paused || check.source in setOf("line", "enroll")) {
+                            ConfirmPill(if (check.paused) "恢复使用" else "停用这段", false) {
+                                local?.pauseSamples(person.id, listOf(check), !check.paused)
+                            }
+                        } else if (sample.lineId != null) {
+                            ConfirmPill("确认是本人并重新提取", false) { repo.assignPerson(requireNotNull(sample.lineId), person.id) }
+                        }
+                    }
                     SampleRow(sample, person, confirm == sample.key,
                         onPlay = {
                             if (SamplePlayer.playingKey == sample.key) SamplePlayer.stop()
@@ -78,7 +114,7 @@ private fun SampleSection(repo: VoiceprintRepository, person: VoiceprintPerson, 
                         })
                 }
             }
-            if (samples.size > FOLDED) MoreToggle(expanded, samples.size) { expanded = !expanded }
+            if (!pending && samples.size > FOLDED) MoreToggle(expanded, samples.size) { expanded = !expanded }
         }
     }
     note?.let { Text(it, style = RsType.caption, color = c.critical) }

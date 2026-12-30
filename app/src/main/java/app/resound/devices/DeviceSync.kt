@@ -4,7 +4,9 @@ import app.resound.diagnostics.FailureNotes
 
 import app.resound.data.CaptureDatabase
 import app.resound.data.EventEntity
+import app.resound.data.writeTransaction
 import app.resound.importer.audioFingerprint
+import app.resound.devices.driver.RecordingFile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -32,6 +34,17 @@ internal fun deviceSlice(file: DeviceFile, gapStart: Long?, gapEnd: Long?, offse
     val to = (gapEnd - start + 2000).coerceAtMost(duration)
     return DeviceSlice(from, to, start + from)
 }
+
+/** 用户挑了就只取挑的；没挑时取 [from] 以后开始的，加上以前挑过、还没传完的。[from] 为 null 表示都取 */
+internal fun filesToSync(files: List<DeviceFile>, selected: Set<String>?, from: Long?, unfinished: Set<String>): List<DeviceFile> =
+    files.filter { if (selected != null) it.id in selected else from == null || (it.startedAt ?: 0) >= from || it.id in unfinished }
+
+/** 整份都已经存进Echo的录音；只存了一部分、或只是和别处导入的文件相同的不算 */
+internal fun syncedFiles(rows: List<DeviceTransfer>, files: List<RecordingFile>): Set<String> = files.filter { file ->
+    rows.any { it.imported && !it.deleted && !it.key.startsWith("archive-") && !it.key.startsWith("live-") &&
+        it.fileId == file.id && it.size == file.bytes &&
+        it.startedAt == file.start.epochMillis && it.duration == file.durationMillis && it.fromMillis == 0L && it.toMillis == file.durationMillis }
+}.map { it.id }.toSet()
 
 /** 每个物理设备一个实例，deviceKey 传地址；所有实例共享串行传输锁。调用方在断开时取消调用协程。 */
 internal class DeviceSync(
@@ -92,6 +105,9 @@ internal class DeviceSync(
                     phase(DeviceSyncPhase.Completed);return@withLock
                 }
                 val files = plugin.list(link).filter { mayImportSource(it) && (selectedFileIds == null || it.id in selectedFileIds) }
+                // 断开前已排队的任务也要扣掉这次新确认的实时区间。
+                if (previous.any { !it.imported } && previous.any { it.key.startsWith("live-") })
+                    reconcilePending(files, previous)
                 if (all || start != null || end != null) for (file in files) {
                     try {
                         val slice = deviceSlice(file, start, end, offset, (plugin as? DeviceFileDetails)?.modifiedAt(file)) ?: continue
@@ -156,6 +172,25 @@ internal class DeviceSync(
 
     private fun DeviceTransfer.isFor(file: DeviceFile) =
         fileId == file.id && size == file.bytes && startedAt == file.startedAt && duration == file.durationMillis
+
+    private suspend fun reconcilePending(files: List<DeviceFile>, previous: List<DeviceTransfer>) {
+        val live = previous.filter { it.imported && it.key.startsWith("live-") }
+        for (row in previous) {
+            if (row.imported || row.deleted || row.key.startsWith("archive-")) continue
+            val file = files.firstOrNull { row.isFor(it) && row.format == it.format.name } ?: continue
+            val slice = DeviceSlice(row.fromMillis, row.toMillis, row.phoneStart)
+            val missing = unqueuedRanges(slice, live.filter { it.isFor(file) })
+            if (missing.singleOrNull() == (slice.from to slice.to)) continue
+            // 所有切片共用已下载的原文件和续传位置。旧任务仅结束排队，不能当成整份已保存。
+            db.writeTransaction {
+                for ((from, to) in missing) {
+                    db.deviceSync().save(row.copy(key = deviceTransferKey(deviceKey, file, from, to),
+                        fromMillis = from, toMillis = to, phoneStart = slice.start + from - slice.from))
+                }
+                db.deviceSync().save(row.copy(imported = true, deleted = true))
+            }
+        }
+    }
 
     private suspend fun transfersFor(file: DeviceFile): List<DeviceTransfer> =
         db.deviceSync().rows(deviceKey).filter { it.isFor(file) && it.format == file.format.name }
@@ -242,17 +277,21 @@ internal class DeviceSync(
         val details = plugin as? DeviceFileDetails
         if (!plugin.caps.checksum) return details?.validSize(file, local) ?: (file.bytes == local.length())
         val algorithm = requireNotNull(details?.checksumAlgorithm(file)) { "缺少校验算法" }
-        val digest = MessageDigest.getInstance(algorithm)
-        local.inputStream().use { input ->
-            val block = ByteArray(65_536)
-            var count = input.read(block)
-            while (count >= 0) {
-                digest.update(block, 0, count)
-                count = input.read(block)
-            }
+        val actual = if (algorithm == DriverFileAdapter.CRC32) {
+            val crc = java.util.zip.CRC32()
+            local.eachBlock { block, count -> crc.update(block, 0, count) }
+            java.nio.ByteBuffer.allocate(4).putInt(crc.value.toInt()).array()
+        } else {
+            val digest = MessageDigest.getInstance(algorithm)
+            local.eachBlock { block, count -> digest.update(block, 0, count) }
+            digest.digest()
         }
         val expected = plugin.checksum(link, file)
-        return expected?.contentEquals(digest.digest()) == true
+        return expected?.contentEquals(actual) == true
+    }
+    private inline fun File.eachBlock(use: (ByteArray, Int) -> Unit) = inputStream().use { input ->
+        val block = ByteArray(65_536)
+        while (true) { val count = input.read(block); if (count < 0) break; use(block, count) }
     }
 
     private suspend fun discardIfFinished(cache: DeviceSourceCache, file: DeviceFile) {

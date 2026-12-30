@@ -27,6 +27,9 @@ class AndroidBackupRepository internal constructor(
     private val restartProcess: () -> Unit = { BackupRestore.restart(context) },
     private val clientFactory: (() -> RemoteStore)? = null,
 ) : BackupRepository {
+    private val progress = MutableStateFlow<String?>(null)
+    override val restoreProgress = progress.asStateFlow()
+    private val report: (String) -> Unit = { progress.value = it }
     private val prefs = context.getSharedPreferences("backup", Context.MODE_PRIVATE)
     private val secrets = SecretStore(context, "backup-secrets", "resound-backup-aes-v1")
     private val cloud = CloudSettings(prefs, object : CloudSecrets {
@@ -223,6 +226,7 @@ class AndroidBackupRepository internal constructor(
 
     /** 返回是否需要 WorkManager 退避重试。 */
     internal suspend fun runBackup(periodic: Boolean, respectCooldown: Boolean = false, continuation: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (app.resound.location.PrivacyFence.blocked) return@withContext false
         gate.withLock {
             if (continuation && !prefs.contains("limitedUntil")) return@withLock false
             val automatic = if (continuation) prefs.getBoolean("limitedPeriodic", periodic) else periodic
@@ -297,12 +301,28 @@ class AndroidBackupRepository internal constructor(
     /** 日记错误单独记一次诊断，绝不改已成功的备份状态。取消仍正常向上传递。 */
     private suspend fun syncDiary(client: RemoteStore) {
         val repository = diary ?: return
-        if (!repository.cloudSync.value) return
+        val status = context.getSharedPreferences("diary-sync", Context.MODE_PRIVATE)
+        val epoch = status.getString("syncEpoch", null)
+        fun active() = repository.cloudSync.value && status.getString("syncEpoch", null) == epoch
+        if (!repository.cloudSync.value) {
+            status.edit().remove("pendingFrom").apply()
+            return
+        }
         var failed = false
         val today = java.time.LocalDate.now()
-        for (date in listOf(today.minusDays(1), today)) {
+        // 连续几晚没传成（含备份本身没成功）时，从没传完的那天补起，最多补 30 天。
+        val from = status.getString("pendingFrom", null)?.let(java.time.LocalDate::parse)
+            .let { maxOf(minOf(it ?: today, today.minusDays(1)), today.minusDays(30)) }
+        synchronized(repository) {
+            if (!active()) return
+            status.edit().putString("pendingFrom", from.toString()).commit()
+        }
+        for (date in generateSequence(from) { it.plusDays(1) }.takeWhile { it <= today }) {
             try {
-                client.uploadDiary(date, repository.markdown(date, date, false))
+                if (!active()) return
+                val markdown = repository.markdown(date, date, false)
+                if (!active()) return
+                client.uploadDiary(date, markdown)
             } catch (e: CancellationException) { throw e }
             catch (caught: Exception) {
                 FailureNotes.record("backup/AndroidBackupRepository.kt:164", caught)
@@ -311,13 +331,18 @@ class AndroidBackupRepository internal constructor(
         if (failed) {
             // 不保存原文、响应体、账号或异常信息；诊断写盘失败也不影响 ZIP 备份。
             runCatching {
-                context.getSharedPreferences("diary-sync", Context.MODE_PRIVATE).edit()
+                status.edit()
                     .putLong("lastFailureAt", System.currentTimeMillis())
                     .putString("lastFailure", "日记上传失败，下次定时备份时重试").commit()
             }.onFailure {
                 FailureNotes.record("backup/AndroidBackupRepository.kt:168", it)
             }
             android.util.Log.w("DiarySync", "日记上传失败，下次定时备份时重试")
+        } else {
+            // 当天还会继续记录，下一晚仍要重传，所以只推进到今天。
+            synchronized(repository) {
+                if (active()) status.edit().putString("pendingFrom", today.toString()).apply()
+            }
         }
     }
 
@@ -328,7 +353,8 @@ class AndroidBackupRepository internal constructor(
             while (true) {
                 val remaining = until - System.currentTimeMillis()
                 if (remaining <= 0) break
-                error("网盘限制了请求次数，${(remaining + 59_999) / 60_000} 分钟后继续")
+                val wait = "网盘限制了请求次数，${(remaining + 59_999) / 60_000} 分钟后继续"
+                error(wait); report(wait)
                 Thread.sleep(minOf(60_000L, remaining))
             }
             error(null)
@@ -347,13 +373,13 @@ class AndroidBackupRepository internal constructor(
                         storedPassphrase = runCatching { passphrases.read() }.onFailure {
                             FailureNotes.record("backup/AndroidBackupRepository.kt:184", it)
                         }.getOrNull(), suppliedPassphrase = passphrase,
-                        closeDatabase = database::close, restartProcess = restartProcess)
+                        closeDatabase = database::close, restartProcess = restartProcess, onProgress = report)
                 }
                 error(null)
                 Result.success(Unit)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { val failure = backupError(e); error(failure.human); Result.failure(failure) }
-            finally { refresh(false) }
+            finally { progress.value = null; refresh(false) }
         }
     }
     @Synchronized override fun setLocalFolder(tree: Uri) {
@@ -406,6 +432,7 @@ class AndroidBackupRepository internal constructor(
         HistoryVolumes.list(localVolumes())
     }
     internal suspend fun runLocalBackup(periodic: Boolean): Boolean {
+        if (app.resound.location.PrivacyFence.blocked) return false
         if (periodic && !local.value.auto) return false
         val result = localOperation {
             val store = localVolumes()
@@ -421,7 +448,36 @@ class AndroidBackupRepository internal constructor(
         }
         return (result.exceptionOrNull() as? BackupFailure)?.retryable == true
     }
+    internal suspend fun transfer(uri: Uri, pass: String, exportAudio: Boolean? = null,
+        expected: TransferInfo? = null): Result<TransferInfo> {
+        val job = currentCoroutineContext().job
+        return localOperation(folderOperation = false) {
+            val work = File(context.cacheDir,"echo-transfer-work")
+            check(work.deleteRecursively() && work.mkdirs())
+            try {
+                if (exportAudio != null) {
+                    fun guard() {
+                        job.ensureActive()
+                        if (app.resound.location.PrivacyFence.blocked) throw BackupFailure("隐私区域保护中，暂不能导出")
+                    }
+                    guard()
+                    val (file,info) = EchoTransfer.export(context,database,work,pass,exportAudio,::guard,report)
+                    report("正在写入并读回校验，请不要离开…")
+                    localFiles.export(file,uri,::guard)
+                    info
+                } else {
+                    val input = context.contentResolver.openInputStream(uri) ?: throw BackupFailure("无法打开迁移文件")
+                    EchoTransfer.read(context,database,work,input,pass,expected,job::ensureActive,report) { core,prepare ->
+                        BackupRestore.restoreFile(context,core,database,closeDatabase=database::close,
+                            restartProcess=restartProcess,onProgress=report,prepareTransfer=prepare)
+                    }
+                }
+            } finally { work.deleteRecursively() }
+        }
+    }
+
     override suspend fun exportTo(target: Uri): Result<Unit> {
+        if (app.resound.location.PrivacyFence.blocked) return Result.failure(IllegalStateException("隐私保护中"))
         val job=currentCoroutineContext().job
         return localOperation(folderOperation = false) {
             withWorkspace { work ->
@@ -458,7 +514,7 @@ class AndroidBackupRepository internal constructor(
         BackupRestore.restoreVolumes(context, store, database, runCatching { passphrases.read() }.onFailure {
             FailureNotes.record("backup/AndroidBackupRepository.kt:278", it)
         }.getOrNull(),
-            passphrase, database::close, restartProcess, checkpoint)
+            passphrase, database::close, restartProcess, checkpoint, report)
     }
     private suspend fun <T> cloudOperation(readOnly: Boolean = false, block: suspend () -> T): Result<T> = withContext(Dispatchers.IO) {
         gate.withLock {
@@ -466,7 +522,7 @@ class AndroidBackupRepository internal constructor(
             try { ensureActive(); Result.success(block()).also { if (!readOnly) error(null) } }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { val failure = backupError(e); if (!readOnly) error(failure.human); Result.failure(failure) }
-            finally { if (!readOnly) refresh(false) }
+            finally { if (!readOnly) { progress.value = null; refresh(false) } }
         }
     }
     override suspend fun restoreLocal(name: String, passphrase: String?): Result<Unit> = localOperation {
@@ -479,13 +535,14 @@ class AndroidBackupRepository internal constructor(
     private fun restoreSource(source: Uri, passphrase: String?, name: String? = null) {
         val download = File(context.cacheDir, "resound-import-${UUID.randomUUID()}")
         try {
+            report("正在读取备份…")
             localFiles.read(source, download)
             BackupRestore.restoreFile(context, download, database,
                 storedPassphrase = runCatching { passphrases.read() }.onFailure {
                     FailureNotes.record("backup/AndroidBackupRepository.kt:302", it)
                 }.getOrNull(), suppliedPassphrase = passphrase,
                 closeDatabase = database::close, restartProcess = restartProcess,
-                fetchBase = { base, target -> localFiles.read(localSource(base), target) }, expectedName = name)
+                fetchBase = { base, target -> localFiles.read(localSource(base), target) }, expectedName = name, onProgress = report)
         } finally { download.delete() }
     }
     private suspend fun <T> localOperation(readOnly: Boolean = false, folderOperation: Boolean = true, block: () -> T): Result<T> = withContext(Dispatchers.IO) {
@@ -500,7 +557,7 @@ class AndroidBackupRepository internal constructor(
                     else "本机备份处理失败，请重试")
                 if (folderOperation) { folderError(failure.human); refreshLocal() }
                 if (!readOnly) localError(failure.human); Result.failure(failure)
-            } finally { if (!readOnly) refreshLocal(false) }
+            } finally { if (!readOnly) { progress.value = null; refreshLocal(false) } }
         }
     }
     internal companion object {

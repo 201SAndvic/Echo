@@ -34,7 +34,7 @@ internal object SettingsIndex {
         page("Capture", "录音管理", "录音与后台 收音 听声音 麦克风 录音设置") {
             item("后台保活", "battery", "耗电 电池 省电 被杀 中断 后台")
             item("语音助手唤醒", "wake-word", "小爱同学 唤醒词 语音助手 喊不醒")
-            item("打点记一下", "marks", "打点 标记重点 记一下 重点范围")
+            item("标记范围", "marks", "打点 标记重点 记一下 重点范围")
             item("录音权限", "permissions", "授权 麦克风权限 通知权限 录不了")
             item("免打扰时段", "quiet", "不录 静音 睡觉 午休 勿扰 停录时段")
             item("暂停时长", "pause-length", "暂停多久 半小时 一小时 两小时")
@@ -131,12 +131,16 @@ internal object SettingsIndex {
             item("历史版本保留", "backup-keep", "保留份数 清理备份 恢复点")
             item("恢复数据", "restore", "导入备份 找回数据 换机恢复")
         }
+        page("Storage", "存储空间", "占用 空间不足 手机满了 内存满 清理") {
+            item("清理缓存", "storage-cache", "删除缓存 临时文件 腾空间")
+            item("存储位置", "storage-place", "保存在哪 数据目录 文件路径 储存路径")
+        }
         page("Advanced", "高级诊断", "高级与诊断 排查 故障 日志 高级设置") {
             item("整理要求", "prompts", "整理指令 提示词 prompt 语气 整理规则")
             item("运行记录", "runs", "任务记录 处理记录 整理失败")
             item("守护记录", "watchdog", "被系统杀 重启记录 中断记录 自动恢复")
             item("麦克风占用", "mic-busy", "谁占麦 其他应用 没声音 占用记录")
-            item("导出问题记录", "export-logs", "诊断记录 日志 闪退 反馈 诊断文件")
+            item("导出问题记录", "export-logs", "诊断记录 日志 闪退 诊断文件 发给开发")
             item("日间 / 夜间", "appearance", "主题 深色模式 浅色模式 跟随系统 外观")
         }
         page("Update", "版本更新", "升级 新版本 下载更新") {
@@ -144,11 +148,16 @@ internal object SettingsIndex {
             item("自动检查更新", "auto-update", "自动升级 更新开关 后台检查")
             item("更新日志", "changelog", "更新记录 版本历史 更新了什么 新功能")
             item("跳过这个版本", "skip-version", "暂不更新 忽略版本 不升级")
+            item("接收预览版", "preview", "测试版 抢先体验 preview 内测")
+        }
+        page("Feedback", "问题反馈", "反馈 客服 意见 报错 bug 帮助") {
+            item("写反馈", "feedback-new", "留言 截图 附问题记录 联系开发者")
+            item("我的反馈", "feedback-list", "反馈记录 回复 客服回复 处理进度")
         }
         page("About", "关于Echo", "关于 版本信息 帮助") {
             item("隐私说明", "privacy", "数据安全 密钥安全 上传哪些")
             item("项目主页", "homepage", "开源 源码公开 GitHub FSL MIT 许可")
-            item("接收预览版", "preview", "测试版 抢先体验 preview 内测")
+            item("官网", "website", "taosheng.app 网站 下载页")
         }
     }
 

@@ -65,10 +65,10 @@ internal data class PushResponseProblem(val code: String, val endpoint: String, 
 
 internal class PushResponseSource(private val endpoint: String, private val subject: String?) {
     fun tooLarge(bytes: Long, atLeast: Boolean) = failure(1, bytes, atLeast,
-        subject?.let { "${it}太大，涛声没能读完" } ?: "推送服务响应过大")
+        subject?.let { "${it}太大，Echo没能读完" } ?: "推送服务响应过大")
 
     fun invalid(bytes: Long, error: JSONException) = failure(2, bytes, false,
-        subject?.let { "${it}格式异常，涛声没能读懂" } ?: PushErrors.INVALID_RESPONSE, PushExceptionLocation(error))
+        subject?.let { "${it}格式异常，Echo没能读懂" } ?: PushErrors.INVALID_RESPONSE, PushExceptionLocation(error))
 
     private fun failure(category: Int, bytes: Long, atLeast: Boolean, text: String, location: PushExceptionLocation? = null): PushFailure {
         val code = "P$category-%04X".format(endpoint.hashCode() and 0xFFFF)

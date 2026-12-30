@@ -35,7 +35,7 @@ object CalendarBatchRules {
     }
 
     /**
-     * 确认面板的清单：按时间排，没定日子的排最后。[added] 是已经由涛声写进日历的条目；
+     * 确认面板的清单：按时间排，没定日子的排最后。[added] 是已经由Echo写进日历的条目；
      * [picked] 是用户在面板里给没定日子的待办选的日子。
      */
     fun plan(items: List<MemoryItem>, added: Set<Long>, now: Long, zone: TimeZone, picked: Map<Long, LocalDate> = emptyMap()): List<Entry> {

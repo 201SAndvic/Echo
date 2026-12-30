@@ -25,7 +25,7 @@ object PhoneCalendar {
     val PERMISSIONS = arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
     private const val PREFS = "calendar-links"
     private const val KEY_CALENDAR = "calendarId"
-    private const val LOCAL_NAME = "涛声"
+    private const val LOCAL_NAME = "Echo"
 
     fun granted(context: Context) = PERMISSIONS.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
@@ -62,7 +62,7 @@ object PhoneCalendar {
     fun savedCalendarId(context: Context): Long? = prefs(context).getLong(KEY_CALENDAR, -1L).takeIf { it >= 0 }
     fun rememberCalendar(context: Context, id: Long) { prefs(context).edit().putLong(KEY_CALENDAR, id).apply() }
 
-    /** 手机上一个可写的日历都没有时：在本机新建一个“涛声”日历（不跟账号同步） */
+    /** 手机上一个可写的日历都没有时：在本机新建一个“Echo”日历（不跟账号同步） */
     suspend fun createLocal(context: Context): Long? = withContext(Dispatchers.IO) {
         if (!granted(context)) return@withContext null
         val uri = CalendarContract.Calendars.CONTENT_URI.buildUpon()
@@ -86,7 +86,7 @@ object PhoneCalendar {
 
     /**
      * 写入一条日程，返回日程编号。写入时出错（结果不确定）先回查一次：同一日历里同标题、同开始时间的已经在了就算成功，不重复写。
-     * 默认不设提醒：涛声自己有强提醒，两边一起响会烦。
+     * 默认不设提醒：Echo自己有强提醒，两边一起响会烦。
      */
     suspend fun insert(context: Context, calendarId: Long, draft: CalendarDraft, zone: TimeZone): Long? = withContext(Dispatchers.IO) {
         val t = CalendarBatchRules.providerTimes(draft, zone)
@@ -110,7 +110,7 @@ object PhoneCalendar {
             arrayOf("$calendarId", "$begin", title), "${CalendarContract.Events._ID} DESC")?.use { c -> if (c.moveToFirst()) c.getLong(0) else null }
     }.getOrNull()
 
-    /** 撤销：只删涛声自己刚写进去的那几条 */
+    /** 撤销：只删Echo自己刚写进去的那几条 */
     suspend fun delete(context: Context, eventIds: Collection<Long>) = withContext(Dispatchers.IO) {
         eventIds.forEach { id -> runCatching { context.contentResolver.delete(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id), null, null) } }
     }
@@ -188,7 +188,7 @@ object PhoneCalendar {
 }
 
 /**
- * 哪些待办已经由涛声写进了日历：待办编号 → 日程编号。只存本机、不进备份（日程编号换了手机就对不上）。
+ * 哪些待办已经由Echo写进了日历：待办编号 → 日程编号。只存本机、不进备份（日程编号换了手机就对不上）。
  * 界面直接读 [all]，加入或撤销后列表上的“已在日历”标记会跟着变。
  */
 object CalendarLinks {

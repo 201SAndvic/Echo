@@ -48,11 +48,22 @@ internal class LocalProblemReports(
                 appendLine(validSupportId(supportId())?.let { "支持编号 $it" } ?: NO_OFFICIAL_SUPPORT)
                 LlmDiagnostics(context).supportProblems().forEach { appendLine(it.line(ZoneId.systemDefault())) }
                 appendLine("\n最近闪退（最多 10 条）"); appendLine(crashes.dump())
+                appendLine("\n系统记录的退出原因（最近 ${ExitRecords.LIMIT} 次，更新和正常退出也算）")
+                val exits = ExitRecords(context)
+                appendLine(exits.dump())
+                appendLine(exits.diagnostics())
+                appendLine(app.resound.MediaWorkBudget.dump())
+                context.getSharedPreferences("capture", Context.MODE_PRIVATE).getString("audioProgress", null)
+                    ?.let { appendLine("最近一次录音心跳 $it") }
                 appendLine("\n其他运行日志"); appendLine(diagnostics.readText())
                 appendLine("\n外放判定（最近 60 次状态变化，时间戳为毫秒）")
                 (context.applicationContext as? app.resound.ResoundApp)?.let { appendLine(it.playbackDiagnostics.dump()) }
+                context.getSharedPreferences("review-schedule", Context.MODE_PRIVATE).getString("last", null)
+                    ?.let { appendLine("每日回顾调度 $it") }
                 appendLine("\n自动转写/整理记录（最近7天，最多2000行）")
                 (context.applicationContext as? app.resound.ResoundApp)?.let { appendLine(it.pipelineDiagnostics.dump()) }
+                appendLine("\n收音情况（最近 48 小时，只有音量数字）")
+                appendLine(app.resound.capture.ThreadCpuDiagnostics.dumpSound(context))
                 appendLine("\n各线程 CPU 时间（最近 1008 次；DefaultDispatcher/IO 合并）")
                 appendLine(app.resound.capture.ThreadCpuDiagnostics.dump(context))
                 appendLine("\n数据库查询来源（最近 6 个 10 分钟）")
@@ -78,14 +89,59 @@ internal class LocalProblemReports(
         val directory = File(context.cacheDir, "problem-reports").apply { check(isDirectory || mkdirs()) }
         val stamp = DateTimeFormatter.ofPattern("MMdd-HHmmss-SSS").withZone(ZoneId.systemDefault()).format(at)
         val file = File(directory, "Echo问题记录-${updater.currentVersion}-$stamp.txt")
-        file.writeText(scrubProblemReport(content))
+        val device = context.getSharedPreferences("official-device", Context.MODE_PRIVATE).getString("id", null)
+        val safe = if (device.isNullOrBlank()) content else content.replace(device, "[设备号已隐藏]")
+        file.writeText(limitProblemReport(scrubProblemReport(safe)))
         file
     }
 }
 
 /** 宁可遮掉看似凭证的长标识，也不把密钥交给分享目标。 */
 internal fun scrubProblemReport(text: String): String = app.resound.official.RecoveryCodeFile.redact(text)
+    .replace(Regex("""(?i)\bBearer\s+[^\s,;]+"""), "[令牌已隐藏]")
+    .replace(Regex("""(?i)(?:\b(?:api[_-]?key|key|secret|password|(?:access[_-]?|refresh[_-]?)?token|authorization|cookie|device[_-]?id|android[_-]?id|x-ts-device|transcript|todo|memory|audioPath)\b|密钥|令牌|设备号|原话|转写文字|待办内容|记忆内容|录音文件)["']?\s*[:=：]\s*[^\r\n]*"""), "[敏感字段已隐藏]")
     .replace(Regex("sk-[A-Za-z0-9_-]+"), "[密钥已隐藏]")
     .replace(Regex("[A-Za-z0-9+/_-]{32,}={0,2}")) {
         if (it.value.trimEnd('=') == app.resound.onboarding.LocalOnboarding.ELAPSED) it.value else "[长串已隐藏]"
     }
+
+/** 不同日志按模块拼接，不能直接截文件头。先移除时间最早的整行，再按写入顺序裁剪无时间的行。 */
+internal fun limitProblemReport(text: String): String {
+    val limit = 64 * 1024
+    if (text.toByteArray().size <= limit) return text
+    val marker = "（较早的记录已省略）\n"
+    val lines = text.lines()
+    val sizes = lines.map { it.toByteArray().size + 1 }
+    var total = sizes.sum() + marker.toByteArray().size
+    val stamp = Regex("""(?<![0-9])[12][0-9]{12}(?![0-9])""")
+    // 心跳缺口行的首个时间戳是缺口起点，按它排序会把掉线证据优先删掉，因此排到最后裁。
+    val times = lines.map { line ->
+        if ("心跳缺口" in line) Long.MAX_VALUE else stamp.find(line)?.value?.toLongOrNull() ?: Long.MAX_VALUE
+    }
+    val omit = BooleanArray(lines.size)
+    // 头部包括闪退时间、系统退出原因等体量小但关键的诊断。它们的 13 位时间戳总比后面的运行日志旧，
+    // 若参与全局“删最早”，整节会先被裁光，因此只裁“其他运行日志”之后的动态内容。
+    val headEnd = lines.indexOf("其他运行日志").takeIf { it >= 0 }
+        ?: minOf(6, lines.size)
+    val protectedEnd = headEnd.coerceAtMost(lines.lastIndex)
+    var remaining = limit - marker.toByteArray().size
+    for (index in (protectedEnd + 1 until lines.size).sortedBy { times[it] }) {
+        if (total <= limit) break
+        omit[index] = true
+        total -= sizes[index]
+    }
+    // 即使某台设备上报异常长的型号或头部本身超限，字节上限也要成立。
+    for (index in (0..protectedEnd).sortedBy { times[it] }) {
+        if (total <= limit) break
+        if (!omit[index]) { omit[index] = true; total -= sizes[index] }
+    }
+    return buildString {
+        lines.forEachIndexed { i, line ->
+            if (!omit[i] && sizes[i] <= remaining) {
+                appendLine(line)
+                remaining -= sizes[i]
+            }
+        }
+        append(marker)
+    }
+}

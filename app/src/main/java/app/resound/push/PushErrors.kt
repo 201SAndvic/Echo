@@ -20,7 +20,7 @@ internal object PushErrors {
     const val INVALID_URL = "地址格式不对：需以 http:// 或 https:// 开头"
     const val INVALID_RESPONSE = "服务返回了无法识别的内容：地址可能指向了网页而不是接口"
     const val TIMEOUT = "等待超时：服务没有响应，检查网络或接收端是否卡住"
-    const val CONNECT_TIMEOUT = "连不上对方的服务：检查网络；要用代理访问的，确认代理开着、涛声也走代理"
+    const val CONNECT_TIMEOUT = "连不上对方的服务：检查网络；要用代理访问的，确认代理开着、Echo也走代理"
     const val REPLY_TIMEOUT = "已连上，但对方太久没有回复，内容可能已经送到"
     const val NETWORK = "网络传输中断，请检查连接后重试"
 

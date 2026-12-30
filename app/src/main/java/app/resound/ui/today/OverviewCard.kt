@@ -6,12 +6,15 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -30,7 +33,11 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -163,7 +170,6 @@ private fun PastDayCard(date: LocalDate, speechMillis: Long?, eventCount: Int?, 
     Spacer(Modifier.height(4.dp))
 }
 
-/** 前几天还有原话没整理时才出现：说明差多少、卡在哪，并能直接开始，不用先切回今天 */
 @Composable
 private fun PastDigestRow(memory: MemoryRepository, hasKey: Boolean, waiting: Int, ink: CardInk) {
     val digest by memory.state.collectAsStateWithLifecycle()
@@ -213,6 +219,9 @@ private fun ColumnScope.LiveCard(
     val controls = HomeRules.controls(homeCapture(status.state, inCall), topic != null)
     val lastPause = if (AppGraph.isQuickPrefsReady) AppGraph.quickPrefs.lastPauseMinutes.collectAsStateWithLifecycle().value else 30
 
+    var marksOpen by remember { mutableStateOf(false) }
+    if (marksOpen) TodayMarksSheet { marksOpen = false }
+
     var listenOpen by remember { mutableStateOf(false) }
     val forgetRequested by app.resound.ui.ShellNav.forgetRecent.collectAsStateWithLifecycle()
     if (listenOpen || forgetRequested) ListenSheet(capture, startOnForget = forgetRequested) {
@@ -229,6 +238,8 @@ private fun ColumnScope.LiveCard(
                 (app.resound.ui.verify.resumeAt(status.pausedUntil)?.let { " · ${app.resound.ui.verify.formatUpcoming(it)} 恢复" } ?: "")
             CaptureState.MicBusy -> when {
                 inCall -> "通话中，暂停收音"
+                status.busyDetail == app.resound.audio.CaptureHealth.ZERO_PCM -> "麦克风没有声音"
+                status.busyDetail == app.resound.capture.PhoneMicGate.DETAIL -> "系统麦克风已关闭"
                 // 卡 193：用蓝牙麦时在放视频音乐，蓝牙麦先让出（设置为“让出期间暂停录音”时才会到这里）
                 status.busyDetail == app.resound.audio.MicYield.PLAYBACK -> "放视频音乐中，蓝牙麦已让出"
                 else -> "麦克风被别的应用占用"
@@ -273,8 +284,43 @@ private fun ColumnScope.LiveCard(
           }
           Spacer(Modifier.width(4.dp))
             fun buzz() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            var lastMark by remember(topic?.id) { mutableStateOf<Long?>(null) }
+            var savingMark by remember(topic?.id) { mutableStateOf(false) }
+            fun saveMark(write: suspend () -> HomeSnack?) {
+                if (savingMark) return
+                savingMark = true
+                lastMark = null
+                scope.launch {
+                    try {
+                        val snack = write()
+                        buzz()
+                        if (snack != null) {
+                            HomeSnacks.current = snack
+                            lastMark = snack.id
+                        } else {
+                            Toast.makeText(context, "已标记这个时刻", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "标记失败，请重试", Toast.LENGTH_SHORT).show()
+                    } finally {
+                        savingMark = false
+                    }
+                }
+            }
             when (controls) {
                 HomeControls.Pause, HomeControls.Resume -> {
+                    if (controls == HomeControls.Pause && active && AppGraph.isMarksReady) {
+                        MarkKey(ink, lastMark, onHold = { marksOpen = true }) {
+                            saveMark {
+                                val mark = AppGraph.marks.recording()
+                                HomeSnack(app.resound.marks.MarkFeedback.text(mark.at), "撤销") {
+                                    runCatching { AppGraph.marks.undo(mark.id) }
+                                }
+                            }
+                        }
+                    }
                     if (controls == HomeControls.Pause) RoundKey(ink, filled = false, glyph = Glyph.Pause, label = "暂停") {
                         buzz(); capture.pause(lastPause); onPaused(lastPause)
                     } else RoundKey(ink, filled = true, glyph = Glyph.Play, label = "现在恢复") { buzz(); capture.resume() }
@@ -288,14 +334,12 @@ private fun ColumnScope.LiveCard(
                     val paused = t.status == app.resound.topic.TopicStatus.Paused
                     var confirmEnd by remember(t.id) { mutableStateOf(false) }
                     LaunchedEffect(confirmEnd) { if (confirmEnd) { delay(4000); confirmEnd = false } }
-                    RoundKey(ink, filled = false, glyph = Glyph.Star, label = "记一下", accent = true, badge = t.marks.size) {
-                        buzz(); scope.launch {
-                            // 记下后底部给“撤销”，误触当场就能撤
-                            val r = runCatching { app.resound.ui.topic.TopicMarks.markAndGet() }
-                            val got = r.getOrNull()
-                            if (got != null) HomeSnacks.current = HomeSnack("已记下 ${formatClock(got.third)}", "撤销") {
+                    MarkKey(ink, lastMark, onHold = { marksOpen = true }) {
+                        saveMark {
+                            val got = app.resound.ui.topic.TopicMarks.markAndGet() ?: return@saveMark null
+                            HomeSnack("已标记 ${formatClock(got.third)}", "撤销") {
                                 runCatching { app.resound.ui.topic.TopicMarks.unmark(got.first, got.second) }
-                            } else if (r.isSuccess) Toast.makeText(context, "已记下这个时刻", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                     RoundKey(ink, filled = false, glyph = if (paused) Glyph.Play else Glyph.Pause, label = if (paused) "继续专题" else "暂停专题") {
@@ -346,7 +390,9 @@ private fun ColumnScope.LiveCard(
     val stage = pipeline.stage
     val busy = digest.running || queue.running || stage != null
     val toTranscribe = queue.pending + queue.failed
-    val err = digest.lastError
+    // 第一行是结论，放状态文字里；第二行是服务给的具体原因，另起一行显示全
+    val err = digest.lastError?.substringBefore('\n')
+    val why = digest.lastError?.substringAfter('\n', "").orEmpty()
     val quotaOrAuth = !digest.running && (err == app.resound.digest.LlmError.Quota.human || err == app.resound.digest.LlmError.Auth.human)
     val provider = if (AppGraph.isLlmProvidersReady) AppGraph.llmProviders.let { p ->
         val saved by p.saved.collectAsStateWithLifecycle(); val id by p.activeId.collectAsStateWithLifecycle(); saved.firstOrNull { it.id == id }
@@ -366,7 +412,7 @@ private fun ColumnScope.LiveCard(
                     digest.running -> "按已保存的原话计数"
                     queue.running -> "正在转写录音…"
                     toTranscribe > 0 -> "$toTranscribe 段录音待转写" + (queue.lastError?.let { " · $it" } ?: "")
-                    else -> digestLine(digest.running, digest.pendingLines, digest.lastRunAt, digest.lastError, hasKey, now, nextDigest)
+                    else -> digestLine(digest.running, digest.pendingLines, digest.lastRunAt, err, hasKey, now, nextDigest)
                 },
                 style = RsType.caption, color = ink.soft, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
@@ -376,10 +422,19 @@ private fun ColumnScope.LiveCard(
             if (hasKey) {
                 // 整理出错或暂停时，转写等后台处理中也能重试整理；正常处理中仍显示进度。
                 val retry = err != null && !digest.running
+                // 整理出错（不是额度或密钥这类自己能处理的）时，旁边给个“反馈”，错误编号若有一并带上
+                if (retry && !quotaOrAuth && AppGraph.feedback != null) {
+                    if (!stacked) Spacer(Modifier.width(6.dp))
+                    Text("反馈", style = RsType.caption.copy(fontWeight = FontWeight.SemiBold), color = ink.soft, maxLines = 1,
+                        modifier = Modifier.clip(CircleShape).springClick {
+                            app.resound.ui.settings.FeedbackNav.open("digest", Regex("E-[0-9A-Z]{8}|L-[0-9A-HJKMNP-TV-Z]{6}").find(err.orEmpty())?.value)
+                        }.padding(horizontal = 6.dp, vertical = 5.dp))
+                }
                 if (!stacked) Spacer(Modifier.width(8.dp))
                 Row(
                     Modifier.clip(CircleShape).background(ink.primary).springClick {
-                        if (busy && !retry) Toast.makeText(context, "正在后台处理，请稍等", Toast.LENGTH_SHORT).show() else memory.runNow()
+                        if (busy && !retry) Toast.makeText(context, "正在后台处理，请稍等", Toast.LENGTH_SHORT).show()
+                        else scope.launch { memory.runNow() }
                     }.padding(horizontal = 12.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -433,6 +488,11 @@ private fun ColumnScope.LiveCard(
     } else Row(verticalAlignment = Alignment.CenterVertically) {
         statusText(Modifier.weight(1f))
         actions()
+    }
+    if (hasKey && why.isNotEmpty() && !digest.running && stage == null) {
+        Spacer(Modifier.height(6.dp))
+        // 有待转写时，状态文字在说转写，结论也放到这里
+        Text(if (queue.running || toTranscribe > 0) "$err。$why" else why, style = RsType.caption, color = ink.soft, maxLines = 4, overflow = TextOverflow.Ellipsis)
     }
     // 整理因余额不足 / 密钥无效失败时，直接给出处理入口（DeepSeek 直达充值页，其他去模型设置）
     if (quotaOrAuth) {
@@ -518,22 +578,47 @@ private fun Chevron(down: Boolean, color: Color) {
     }
 }
 
-private enum class Glyph { Pause, Play, Star }
-
-/** 圆形按键：画出来 34dp，可点区域按 44dp 留足 */
+/** 只有保存成功才短暂填充。撤销或再次标记会中断上一次反馈，星星始终是新增入口。 */
 @Composable
-private fun RoundKey(ink: CardInk, filled: Boolean, glyph: Glyph, label: String, accent: Boolean = false, badge: Int = 0, onClick: () -> Unit) {
-    val c = Rs.colors
-    val bg = when {
-        filled -> ink.primary
-        accent && c.isDark -> c.accentSoft
-        else -> ink.pill
+private fun MarkKey(ink: CardInk, lastMark: Long?, onHold: () -> Unit, onClick: () -> Unit) {
+    val star = remember {
+        PathParser().parsePathString(
+            "M11.07 3.35Q12 1.45 12.93 3.35L15.25 8.1L20.5 8.88Q22.47 9.17 21.04 10.56" +
+                "L17.24 14.25L18.13 19.44Q18.48 21.49 16.67 20.54L12 18.08L7.33 20.54" +
+                "Q5.52 21.49 5.87 19.44L6.76 14.25L2.96 10.56Q1.53 9.17 3.5 8.88L8.75 8.1Z"
+        ).toPath()
     }
-    val fg = when {
-        filled -> ink.primaryText
-        accent && c.isDark -> c.accent
-        else -> ink.pillText
+    val outline = remember { Stroke(1.95f, join = StrokeJoin.Round) }
+    val fill = remember { Animatable(0f) }
+    val confirmation = lastMark?.takeIf { it == HomeSnacks.current?.id }
+    LaunchedEffect(confirmation) {
+        fill.snapTo(0f)
+        if (confirmation != null) {
+            fill.animateTo(1f, tween(90))
+            delay(800)
+            fill.animateTo(0f, tween(160))
+        }
     }
+    Box(Modifier.size(48.dp, 44.dp).semanticsLabel("标记").clip(CircleShape)
+        .combinedClickable(onLongClickLabel = "查看今日标记", onLongClick = onHold, onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(34.dp).clip(CircleShape).background(ink.pill), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.size(17.5.dp)) {
+                scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+                    if (fill.value > 0f) drawPath(star, ink.pillText, alpha = fill.value)
+                    drawPath(star, ink.pillText, style = outline)
+                }
+            }
+        }
+    }
+}
+
+private enum class Glyph { Pause, Play }
+
+@Composable
+private fun RoundKey(ink: CardInk, filled: Boolean, glyph: Glyph, label: String, onClick: () -> Unit) {
+    val bg = if (filled) ink.primary else ink.pill
+    val fg = if (filled) ink.primaryText else ink.pillText
     Box(Modifier.size(44.dp).springClick(onClick).semanticsLabel(label), contentAlignment = Alignment.Center) {
         Box(Modifier.size(34.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
             androidx.compose.foundation.Canvas(Modifier.size(12.dp)) {
@@ -546,23 +631,9 @@ private fun RoundKey(ink: CardInk, filled: Boolean, glyph: Glyph, label: String,
                     Glyph.Play -> drawPath(androidx.compose.ui.graphics.Path().apply {
                         moveTo(w * 0.2f, 0f); lineTo(w, h / 2); lineTo(w * 0.2f, h); close()
                     }, fg)
-                    Glyph.Star -> {
-                        val path = androidx.compose.ui.graphics.Path()
-                        for (i in 0 until 10) {
-                            val r = if (i % 2 == 0) w * 0.55f else w * 0.24f
-                            val a = Math.toRadians(-90.0 + i * 36.0)
-                            val x = w / 2 + (r * kotlin.math.cos(a)).toFloat(); val y = h / 2 + (r * kotlin.math.sin(a)).toFloat()
-                            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                        }
-                        path.close(); drawPath(path, fg)
-                    }
                 }
             }
         }
-        // 记下了几处重点：右上角小数字，不另占一行
-        if (badge > 0) Text(if (badge > 9) "9+" else "$badge", style = RsType.caption.copy(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold),
-            color = c.onAccent, modifier = Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 3.dp)
-                .clip(CircleShape).background(c.accent).padding(horizontal = 4.dp, vertical = 1.dp))
     }
 }
 

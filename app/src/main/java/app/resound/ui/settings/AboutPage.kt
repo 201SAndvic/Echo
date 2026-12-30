@@ -128,7 +128,7 @@ fun AboutPage(version: String?, bottom: Dp) {
         AboutCard("原项目与致谢") {
             Text("Echo 衍生自涛声（TaoSheng）。感谢 0xCoach 和所有贡献者。原项目采用 FSL-1.1-MIT 许可。", style = RsType.body, color = c.textSecondary)
             Spacer(Modifier.height(12.dp))
-            HomepageLink()
+            HomepageLink("原项目", "https://github.com/0xCoach/TaoSheng")
         }
     }
 }
@@ -146,15 +146,15 @@ private fun AboutCard(title: String, content: @Composable () -> Unit) {
 /** 点一下用浏览器打开；长按复制（国内打不开时方便发到电脑上） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomepageLink() {
+private fun HomepageLink(title: String, url: String) {
     val c = Rs.colors
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).combinedClickable(
-            onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HOMEPAGE_URL))) } },
+            onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
             onLongClick = {
-                clipboard.setText(AnnotatedString(HOMEPAGE_URL))
+                clipboard.setText(AnnotatedString(url))
                 Toast.makeText(context, "已复制链接", Toast.LENGTH_SHORT).show()
             },
         ).padding(vertical = 4.dp),
@@ -166,8 +166,6 @@ private fun HomepageLink() {
         }
         Text("›", style = RsType.headline.copy(fontWeight = FontWeight.Normal), color = c.textTertiary, textAlign = TextAlign.End)
     }
-    Spacer(Modifier.height(4.dp))
-    Text("长按可复制链接", style = RsType.caption, color = c.textTertiary)
 }
 
 /** “0.2.12-preview.1” 显示成“0.2.12 预览版 1”；正式版原样 */
@@ -199,7 +197,7 @@ internal fun ExportProblemPill(label: String = "导出问题记录", onDone: () 
     }
 }
 
-/** 今天页顶部：上次闪退了，提示一次导出问题记录 */
+/** 今天页顶部：上次闪退了，提示一次去反馈（问题记录自动附上） */
 @Composable
 fun CrashNotice(topGap: Dp = 0.dp) {
     if (!AppGraph.isProblemReportsReady) return
@@ -210,10 +208,17 @@ fun CrashNotice(topGap: Dp = 0.dp) {
     RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
         Text("Echo上次意外退出了", style = RsType.body, color = c.text)
         Spacer(Modifier.height(2.dp))
-        Text("导出问题记录发给开发，方便查原因。", style = RsType.caption, color = c.textSecondary)
+        Text("反馈给开发者，问题记录会自动附上，方便查原因。", style = RsType.caption, color = c.textSecondary)
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            ExportProblemPill()
+            if (AppGraph.feedback != null) Pill("反馈这个问题", filled = true) {
+                AppGraph.problemReports.dismissCrashNotice()
+                FeedbackNav.open("crash")
+            } else ExportProblemPill()
+            if (AppGraph.feedback != null) Text("导出记录", style = RsType.subhead, color = c.textSecondary,
+                modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
+                    app.resound.ui.ShellNav.openSettings(SettingsPage.Advanced)
+                }.padding(horizontal = 10.dp, vertical = 8.dp))
             Text("知道了", style = RsType.subhead, color = c.textSecondary,
                 modifier = Modifier.clip(RoundedCornerShape(50)).clickable { AppGraph.problemReports.dismissCrashNotice() }
                     .padding(horizontal = 12.dp, vertical = 8.dp))

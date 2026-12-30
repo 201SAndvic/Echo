@@ -75,7 +75,10 @@ class LocalResumeQueue192Test {
             shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
             shadowOf(context.getSystemService(BatteryManager::class.java)).setIsCharging(true)
             assertFalse(queue.deferred(7));assertTrue(queue.readyToResume())
+            // Echo 将旧豆包任务迁移到本地，明确选择自定义服务后才清除本地进度。
             queue.prepare(listOf(row.copy(asrSource=TranscribeSource.Doubao.name)),TranscribeSource.Local)
+            assertEquals(2,files.state("segment:7").count)
+            queue.prepare(listOf(row.copy(asrSource=TranscribeSource.Custom.name)),TranscribeSource.Local)
             assertEquals(0,files.state("segment:7").count)
         } finally { audio.delete();directory.deleteRecursively() }
     }

@@ -41,6 +41,7 @@ internal enum class LlmUse(val label: String, val usage: UsagePurpose, val offic
     Topic("专题整理", UsagePurpose.Digest, OfficialFeature.DigestPurpose.Topic),
     Todo("手动待办", UsagePurpose.Digest, OfficialFeature.DigestPurpose.Todo),
     Things("寻物", UsagePurpose.Things, OfficialFeature.DigestPurpose.Things),
+    ClawIntent("微信问题识别", UsagePurpose.Ask, OfficialFeature.Ask),
     AskSuggestion("问答推荐", UsagePurpose.Ask, OfficialFeature.Ask, RunAction.Auto, "ask_suggestion"),
 }
 
@@ -92,6 +93,8 @@ class LlmFailover(
     fun hasBackup(primary: LlmPreset, feature: OfficialPurpose = OfficialFeature.Digest): Boolean = enabled.value && synchronized(providers.guard) {
         backups(primary).any { eligible(it.id, primary, feature) }
     }
+    /** 现在选着的模型停了，有没有别的能接着整理 */
+    fun backupReady() = hasBackup(providers.selected().preset())
     @Synchronized private fun ready(id: String) = (cooling[id]?.until ?: 0) <= now()
 
     /** 仅跟随本轮这一批。备用的明确失败不能抹掉前一次请求仍未确定的事实。 */
@@ -169,9 +172,9 @@ class LlmFailover(
         }
     }, NowMillis(now), LlmInputBudget::inputChars,
         classify = { e -> classify(e, splits = true) },
-        safeCoolingError = { e -> (e as LlmException).let { LlmException(it.type, it.status, it.detail, officialError = it.officialError) } },
+        safeCoolingError = { e -> (e as LlmException).let { LlmException(it.type, it.status, it.detail, officialError = it.officialError, received = it.received) } },
         exhausted = { e, suffix -> when (e) {
-            is LlmException -> LlmException(e.type, e.status, e.detail + suffix, silent = e.silent, officialError = e.officialError)
+            is LlmException -> LlmException(e.type, e.status, e.detail + suffix, silent = e.silent, officialError = e.officialError, received = e.received)
             is LlmInputLimitException -> LlmInputLimitException(e.message + suffix)
             else -> e
         } })

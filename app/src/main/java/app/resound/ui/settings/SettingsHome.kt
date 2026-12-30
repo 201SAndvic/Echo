@@ -171,7 +171,8 @@ internal fun SettingsList(
                 }
                 Divider()
                 val asr = transcribeSettings as? app.resound.transcribe.AndroidTranscribeSettings
-                val asrSource = asr?.source?.collectAsStateWithLifecycle()?.value?.title ?: "本地"
+                val parallel = asr?.extra?.parallel?.collectAsStateWithLifecycle()?.value == true
+                val asrSource = if (parallel) "多服务" else asr?.source?.collectAsStateWithLifecycle()?.value?.title ?: "本地"
                 val asrRealtime = asr?.realtime?.collectAsStateWithLifecycle()?.value == true
                 val asrInterval = transcribeSettings.intervalMinutes.collectAsStateWithLifecycle().value
                 val queue = if (AppGraph.isTranscribeReady) AppGraph.transcripts.queue.collectAsStateWithLifecycle().value else null
@@ -261,13 +262,25 @@ internal fun SettingsList(
                     Divider()
                     SRow(SettingsGlyph.Cloud, Tints.backup, SettingsPage.Backup.title, value, alert = if (failed) c.critical else null) { onOpen(SettingsPage.Backup) }
                 }
+                Divider()
+                SRow(SettingsGlyph.Box, Tints.backup, SettingsPage.Storage.title, "占用与清理") { onOpen(SettingsPage.Storage) }
                 if (AppGraph.isUpdaterReady && AppGraph.channel.selfUpdateEnabled) {
                     val updater = AppGraph.updater
                     val (summary, fresh) = updateSummary(updater.currentVersion, updater.state.collectAsStateWithLifecycle().value)
                     Divider()
                     SRow(SettingsGlyph.Up, Tints.update, SettingsPage.Update.title, summary, alert = if (fresh) c.accent else null) { onOpen(SettingsPage.Update) }
                 }
-                Divider()
+            }
+        }
+        // ---------- 帮助与关于 ----------
+        item {
+            GroupSection("帮助与关于") {
+                val unread = AppGraph.feedback?.state?.collectAsStateWithLifecycle()?.value?.unread == true
+                if (AppGraph.feedback != null) {
+                    SRow(SettingsGlyph.Chat, Tints.about, SettingsPage.Feedback.title, if (unread) "有新消息" else "",
+                        alert = if (unread) c.accent else null) { onOpen(SettingsPage.Feedback) }
+                    Divider()
+                }
                 SRow(SettingsGlyph.Tool, Tints.advanced, SettingsPage.Advanced.title, "运行记录 · 问题记录") { onOpen(SettingsPage.Advanced) }
                 Divider()
                 SRow(SettingsGlyph.Info, Tints.about, SettingsPage.About.title, "") { onOpen(SettingsPage.About) }

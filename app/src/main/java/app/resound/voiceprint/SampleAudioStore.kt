@@ -42,7 +42,7 @@ class SampleAudioStore(private val dir: File?) {
         val previous = destination.length() + staging.length()
         try {
             writeWav(staging, pcm)
-            check(staging.renameTo(destination))
+            java.nio.file.Files.move(staging.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         } finally {
             staging.delete()
             publishStorage(destination.length() + staging.length() - previous)
@@ -82,7 +82,7 @@ class SampleAudioStore(private val dir: File?) {
             return commit {
                 synchronized(this) {
                     val previous = file.length()
-                    check(staging.renameTo(file))
+                    java.nio.file.Files.move(staging.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                     publishStorage(file.length() - previous)
                     file
                 }

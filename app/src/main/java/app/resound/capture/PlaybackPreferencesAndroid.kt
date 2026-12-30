@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-/** [installedAt]：本机首次安装涛声的时间，用来区分默认“不录”和自己选的“不录”（见 [migratePlaybackDefault]）。 */
+/** [installedAt]：本机首次安装Echo的时间，用来区分默认“不录”和自己选的“不录”（见 [migratePlaybackDefault]）。 */
 fun playbackSettings(prefs: SharedPreferences, installedAt: Long): PlaybackSettingsStore = synchronized(PlaybackDefaultLock) {
     val key = "playbackMode"
     val prefix = "playbackApp."

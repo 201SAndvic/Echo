@@ -15,15 +15,38 @@ internal class RestoreJournal(private val context: Context) {
     val ready get() = manifest.baseFile.isFile || File(manifest.baseFile.path + ".bak").isFile
     private val paths = listOf(BackupArchive.DATABASE, BackupArchive.DATABASE + "-wal",
         BackupArchive.DATABASE + "-shm", BackupArchive.DATABASE + "-journal",
-        BackupArchive.FEATURES.trimEnd('/'), BackupArchive.PROMPTS.trimEnd('/'), BackupArchive.SKILLS.trimEnd('/'), "shared_prefs")
+        BackupArchive.FEATURES.trimEnd('/'), BackupArchive.PROMPTS.trimEnd('/'), BackupArchive.SKILLS.trimEnd('/'), "files/night", "shared_prefs")
 
-    fun prepare() {
+    private val moving = mapOf(
+        "segments" to File(context.filesDir,"segments"),
+        "import-segments" to File(context.filesDir,"import-segments"),
+        "voiceprint-samples" to app.resound.voiceprint.SampleAudioStore.directory(context),
+        "comparisons" to File(context.noBackupFilesDir,"comparisons"),
+    )
+
+    // 先提交回滚清单，再在同一文件系统换目录，避免复制数 GB 的旧录音。
+    fun installMedia(move: File) {
+        for ((name,target) in moving) {
+            if (target.exists()) check(target.renameTo(File(root,"old-$name")))
+            val incoming = File(move,name)
+            if (incoming.exists()) check(incoming.renameTo(target))
+            if (name=="voiceprint-samples") {
+                check(target.isDirectory || target.mkdirs())
+                File(target,"no-fallback").outputStream().close()
+            }
+        }
+    }
+
+    fun prepare(transfer: Boolean = false) {
         check(root.deleteRecursively()); check(root.mkdirs())
         val rows = JSONArray()
         for (path in paths) {
             val source = File(data, path)
             rows.put(JSONObject().put("path", path).put("exists", source.exists()))
             if (source.exists()) check(source.copyRecursively(File(root, "original/$path")))
+        }
+        if (transfer) moving.forEach { (name,target) ->
+            rows.put(JSONObject().put("media",name).put("exists",target.exists()))
         }
         val output = manifest.startWrite()
         try { output.write(rows.toString().toByteArray()); manifest.finishWrite(output) }
@@ -37,6 +60,17 @@ internal class RestoreJournal(private val context: Context) {
         val rows = JSONArray(manifest.openRead().bufferedReader().use { it.readText() })
         for (i in 0 until rows.length()) {
             val row = rows.getJSONObject(i)
+            if (row.has("media")) {
+                val name = row.getString("media")
+                val target = moving.getValue(name)
+                val saved = File(root,"old-$name")
+                if (!row.getBoolean("exists")) check(target.deleteRecursively())
+                else if (saved.exists()) {
+                    check(target.deleteRecursively())
+                    check(saved.renameTo(target))
+                } else check(target.exists())
+                continue
+            }
             val path = row.getString("path")
             require(path in paths)
             val saved = File(root, "original/$path")

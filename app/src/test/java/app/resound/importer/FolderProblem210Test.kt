@@ -34,14 +34,14 @@ class FolderProblem210Test {
         override fun acquire(tree: Uri) {}
         override fun granted(tree: Uri)=true
         override fun root(tree: Uri)=FolderDocument(tree,"通话录音",0,0,"vnd.android.document/directory")
-        override fun files(tree: Uri)=listOf(file)
+        override fun visit(tree: Uri, emit: (FolderDocument) -> Unit) = listOf(file).forEach(emit)
         override fun stat(uri: Uri): FolderDocument { statError?.let { throw it };return file }
         override fun fingerprint(document: FolderDocument)=audioFingerprint(ByteArrayInputStream(ByteArray(100) { it.toByte() }))
         override fun metadata(document: FolderDocument)=AudioMetadata(60_000,null)
     }
     @Before fun setup() {
         listOf("folder-imports","imports","folder-import-problems").forEach { context.getSharedPreferences(it,0).edit().clear().commit() }
-        File(context.cacheDir,"import").deleteRecursively()
+        AndroidAudioImporter.directory(context).deleteRecursively()
         db=Room.inMemoryDatabaseBuilder(context,CaptureDatabase::class.java).setDriver(androidx.sqlite.driver.AndroidSQLiteDriver()).addCallback(ImportRecordSchema.callback).build()
         scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
         shadowOf(context.contentResolver).registerInputStreamSupplier(file.uri) { ByteArrayInputStream(ByteArray(100) { it.toByte() }) }
@@ -50,7 +50,7 @@ class FolderProblem210Test {
 
     private suspend fun attempt(inspect: (File)->AudioMetadata): FolderRecording {
         val importer=AndroidAudioImporter(context,scope,inspect=inspect,enqueue={},fingerprints=db.folderImports())
-        val folders=AndroidFolderImports(context,db,scope,importer,docs,{now},{_,_,_->},{})
+        val folders=AndroidFolderImports(context,db,scope,importer,docs,{now},{_,_,_->},{}, deferScan = { false })
         folders.addHistory(tree,ImportKind.Call,FolderHistory.ListAll)
         val records=AndroidFolderRecordings(context,db,scope,importer,docs,{now},folders.state,{})
         val id=db.folderRecordings().all().single().id
@@ -63,6 +63,23 @@ class FolderProblem210Test {
         val dump=FolderImportProblems.dump(context)
         assertTrue(dump.contains("ext=mp3") && dump.contains("reason=暂不支持这种格式"))
         assertFalse(dump.contains("张三") || dump.contains("13800138000"))
+    }
+    /** 卡 342：选文件夹这一步读不了、或选到空文件夹，都要留下记录，且不含文件夹名 */
+    @Test fun folderPickProblemsAreRecorded()=runBlocking {
+        val picked=Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ASounds%2FSecretName")
+        var failure: Exception?=java.io.IOException("/storage/SecretName broken")
+        val source=object: FolderDocuments by docs {
+            override fun visit(tree: Uri, emit: (FolderDocument) -> Unit) { failure?.let { throw it } }
+        }
+        val importer=AndroidAudioImporter(context,scope,inspect={ AudioMetadata(60_000,null) },enqueue={},fingerprints=db.folderImports())
+        val folders=AndroidFolderImports(context,db,scope,importer,source,{now},{_,_,_->},{}, deferScan = { false })
+        val error=runCatching { folders.preview(picked) }.exceptionOrNull()!!
+        assertEquals("读不了这个文件夹，换一个试试",FolderImportProblems.folderReason(error))
+        failure=null
+        assertEquals(0,folders.preview(picked).total)
+        val dump=FolderImportProblems.dump(context)
+        assertTrue(dump,dump.contains("internal=true reason=") && dump.contains("internal=true result=empty"))
+        assertFalse(dump.contains("SecretName"))
     }
     @Test fun permissionAndMissingAreDistinguished()=runBlocking {
         statError=SecurityException("content://calls/document/张三(13800138000)_20250301.mp3 denied")

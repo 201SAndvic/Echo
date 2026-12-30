@@ -52,7 +52,9 @@ class LocationSettings(context: Context) {
     private val prefs = app.getSharedPreferences("location", Context.MODE_PRIVATE)
     private val _enabled = MutableStateFlow(prefs.getBoolean("enabled", false))
     val enabled: StateFlow<Boolean> = _enabled
-    fun setEnabled(on: Boolean) { prefs.edit().putBoolean("enabled", on).apply(); _enabled.value = on }
+    fun setEnabled(on: Boolean) {
+        if (!on) PrivacyFence.lost()
+        prefs.edit().putBoolean("enabled", on).apply(); _enabled.value = on }
     private val _tripEnabled = MutableStateFlow(prefs.getBoolean("tripEnabled", false))
     val tripEnabled: StateFlow<Boolean> = _tripEnabled
     fun setTripEnabled(on: Boolean) {
@@ -98,7 +100,10 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
     private var lastSaved: LocationPoint? = null
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError
+    private val latestFix = MutableStateFlow<LocationPoint?>(null)
+    internal val currentFix: StateFlow<LocationPoint?> = latestFix
     private fun save(fix: android.location.Location) {
+        PrivacyFence.fix(fix)
         trip.onFix(fix)
         val fixTime = fix.time
         val row = LocationPoint(
@@ -108,6 +113,7 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
             accuracy = if (fix.hasAccuracy()) fix.accuracy else 999f,
             provider = fix.provider ?: "?",
         )
+        if (row.at >= (latestFix.value?.at ?: 0L)) latestFix.value = row
         val accepted = synchronized(this) {
             keep(lastSaved, row).also { if (it) lastSaved = row }
         }
@@ -165,7 +171,7 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
         val available = preferredProviders().filter { it in providers }
         val use = if (available.firstOrNull() == LocationManager.FUSED_PROVIDER) available.take(1) else available
         try {
-            for (p in use) manager.requestLocationUpdates(p, INTERVAL_MS, 0f, listener, Looper.getMainLooper())
+            for (p in use) manager.requestLocationUpdates(p, if (PrivacyFence.state.value.enabled) 15000L else INTERVAL_MS, 0f, listener, Looper.getMainLooper())
             running = use.isNotEmpty()
             trip.setActive(running && tripWanted())
             _lastError.value = if (use.isEmpty()) "手机没有可用的定位来源" else null
@@ -196,9 +202,10 @@ class LocationTracker(context: Context, private val dao: LocationDao, private va
         const val MIN_DISTANCE_M = 50f
 
         /** 两个来源会同时回调：一分钟内且没走出精度范围、精度也没更好，就丢掉。 */
-        fun keep(last: LocationPoint?, next: LocationPoint): Boolean {
+        fun keep(last: LocationPoint?, next: LocationPoint, now: Long = System.currentTimeMillis()): Boolean {
+            if (next.at > now + 60_000L) return false
             if (next.accuracy > Track.MAX_ACCURACY_M) return false
-            if (last == null) return true
+            if (last == null || last.at > now + 60_000L) return true
             if (next.at < last.at) return false
             val moved = Track.meters(last.lat, last.lng, next.lat, next.lng)
             if (next.at - last.at < 60_000 && moved < maxOf(next.accuracy.toDouble(), MIN_DISTANCE_M.toDouble()) && next.accuracy >= last.accuracy) return false

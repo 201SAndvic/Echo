@@ -1,5 +1,8 @@
 package app.resound.transcribe
 
+import app.resound.testing.cancelAndWait
+import app.resound.testing.closeTestWork
+import app.resound.testing.startTestWork
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -12,9 +15,7 @@ import androidx.room.Room
 import androidx.sqlite.driver.AndroidSQLiteDriver
 import androidx.work.*
 import androidx.work.impl.WorkManagerImpl
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
-import androidx.work.testing.WorkManagerTestInitHelper
 import app.resound.AppGraph
 import app.resound.ResoundApp
 import app.resound.capture.CaptureTuning
@@ -33,7 +34,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.*
 import org.junit.Assert.*
@@ -84,8 +84,7 @@ class ScreenOffBatch126Test {
                 override suspend fun doWork(): Result = awaitCancellation()
             }
         }
-        WorkManagerTestInitHelper.initializeTestWorkManager(context,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).setWorkerFactory(workerFactory).build())
+        startTestWork(context, workerFactory)
         manager = WorkManager.getInstance(context) as WorkManagerImpl
         installLocalModel()
         settings = AndroidTranscribeSettings(context).apply {
@@ -106,8 +105,7 @@ class ScreenOffBatch126Test {
         shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, caps)
     }
     @After fun close() {
-        manager.cancelAllWork().result.get()
-        WorkManagerTestInitHelper.closeWorkDatabase()
+        closeTestWork()
     }
 
     @Test fun screenOffUnpluggedKeepsFirstBatchAndItsTimer() = runBlocking {
@@ -157,7 +155,21 @@ class ScreenOffBatch126Test {
         }
     }
 
+    @Test fun offlinePolicyBatchesLocallyOnMeteredNetworkWithoutUploading() = runBlocking {
+        network(unmetered = false)
+        withWorkerRunner(null, serviceAlive = true) { app, calls ->
+            insert(app.database, 1)
+            scheduler.segmentSaved(1000)
+            val batch = waitingBatch()
+            assertEquals(NetworkType.NOT_REQUIRED, spec(batch.id).constraints.requiredNetworkType)
+            assertEquals(ListenableWorker.Result.success(), runWorker(app, batch))
+            assertEquals(listOf(TranscribeSource.Local), calls)
+            assertEquals(0L, app.database.transcribe().segment(1).sentMillis)
+        }
+    }
+
     @Test fun meteredNetworkLeavesOneConstrainedRecoveryInsteadOfStartingUploads() = runBlocking {
+        settings.setLocalPolicy(TranscribeSource.Custom, false)
         network(unmetered = false)
         withWorkerRunner(null, serviceAlive = true) { app, calls ->
             for (id in 1L..2L) {
@@ -441,10 +453,15 @@ class ScreenOffBatch126Test {
         scheduler = TranscribeScheduler(app, settings) { serviceAlive }
         ReflectionHelpers.setField(app, "transcribeScheduler", scheduler)
         ReflectionHelpers.setField(app, "transcribeRunner", TranscribeRunner(database.transcribe(), provider, { "test-key" }, { _, _ -> },
-            defaultSource = { settings.queueSource }, localFallbackReady = { settings.ready(TranscribeSource.Local) }))
+            networkAllowed = {
+                val cm = context.getSystemService(ConnectivityManager::class.java)
+                !settings.wifiOnly.value || cm.getNetworkCapabilities(cm.activeNetwork)
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+            },
+            allowsLocal = settings::allowsLocal, defaultSource = { settings.queueSource }, localFallbackReady = { settings.ready(TranscribeSource.Local) }))
         AppGraph.transcribeSettings = settings
         try { check(app, calls) }
-        finally { app.scope.cancel(); database.close() }
+        finally { app.scope.cancelAndWait(); database.close() }
     }
 
     private suspend fun insert(database: CaptureDatabase, id: Long, source: TranscribeSource? = null) {

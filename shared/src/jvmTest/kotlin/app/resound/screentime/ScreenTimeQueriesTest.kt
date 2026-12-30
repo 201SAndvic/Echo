@@ -21,6 +21,7 @@ private class QDao : ScreenTimeDao {
     override suspend fun names() = names.values.sortedBy { it.pkg }
     override suspend fun state(source: String) = states[source]
     override suspend fun gaps(source: String, from: Long, until: Long) = gaps.filter { it.source == source && it.fromAt < until && it.untilAt > from }.sortedBy { it.fromAt }
+    override suspend fun appendEvents(events: List<ScreenEventRow>) { rows += events }
     override suspend fun insertEvents(events: List<ScreenEventRow>) { for (e in events) rows += e }
     override suspend fun upsertNames(names: List<ScreenAppNameRow>) { names.forEach { this.names[it.pkg] = it } }
     override suspend fun insertStateRow(row: ScreenPullStateRow) = if (states.containsKey(row.source)) -1L else { states[row.source] = row; 1L }
@@ -90,6 +91,7 @@ private class StrictDao : ScreenTimeDao {
     override suspend fun names(): List<ScreenAppNameRow> = die()
     override suspend fun state(source: String): ScreenPullStateRow? = die()
     override suspend fun gaps(source: String, from: Long, until: Long): List<ScreenCoverageGapRow> = die()
+    override suspend fun appendEvents(events: List<ScreenEventRow>) = die()
     override suspend fun insertEvents(events: List<ScreenEventRow>) = die()
     override suspend fun upsertNames(names: List<ScreenAppNameRow>) = die()
     override suspend fun insertStateRow(row: ScreenPullStateRow): Long = die()
@@ -264,6 +266,22 @@ class ScreenTimeQueriesTest {
         assertTrue(forgotten.sessions.isEmpty())
         val around = env.queries(QSource(), dao).sessions(f, f + 240_000)
         assertTrue(around.sessions.none { it.from < f + 120_000 && it.until > f + 60_000 })
+    }
+
+    /** #141：删除发生在查询区间之前，使用段也不能越过它延续进来。 */
+    @Test fun deletedGapBeforeQueryWindowStillStopsReplay() = runBlocking {
+        val dao = QDao()
+        val f = T - HOUR
+        dao.insertEvents(listOf(
+            ScreenEventRow(at = f - 600_000, pkg = "player", cls = "Main", type = 1),
+            ScreenEventRow(at = f + 1_800_000, pkg = "android", cls = "", type = 15),
+        ))
+        dao.recordGap(ScreenCoverageGapRow(source = SCREEN_SOURCE, fromAt = f - 300_000, untilAt = f - 240_000, code = GapCode.PRIVACY_DELETED))
+        dao.advanceCoveredUntil(SCREEN_SOURCE, T)
+        val env = Env(on = true).apply { lastPull = T }
+        val result = env.queries(QSource(), dao).sessions(f, T)
+        assertEquals(emptyList<NamedAppSession>(), result.sessions)
+        assertTrue(result.gaps.isEmpty())
     }
 
     /** 停采、拉取失败缺口同样不得被推算成使用。 */

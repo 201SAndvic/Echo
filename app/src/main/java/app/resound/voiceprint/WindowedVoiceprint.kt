@@ -93,7 +93,7 @@ internal object WindowedVoiceprint {
 
     /** 自动样本不参与身份中心，切断自学习反馈。人工离群通过 sampleHealth 标记，保留多种录音条件，绝不删除。 */
     fun trusted(samples: List<VoiceprintSampleEntity>): List<VoiceprintSampleEntity> {
-        val manual = samples.filter { it.source != "auto" && it.source != "line-review" }.filter {
+        val manual = samples.filter { it.source != "auto" && it.source != "line-review" && !it.source.startsWith("paused:") }.filter {
             runCatching { VoiceprintMath.unit(VoiceprintMath.decode(it.vector)) }.onFailure {
                 FailureNotes.record("voiceprint/WindowedVoiceprint.kt:66", it)
             }.isSuccess

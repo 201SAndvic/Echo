@@ -77,13 +77,13 @@ fun StartChecklist(capture: CaptureController, hasLlmKey: Boolean, topGap: andro
             when {
                 !local -> "用云端转写时由云端区分，不用设置"
                 !speakersDownloaded -> "本机转写时分出不同的人，模型约 7 MB"
-                else -> "模型已下载，但开关没打开"
+                else -> "模型已就绪，开关还没打开"
             },
             !local || (speakersDownloaded && speakersOn), SettingsPage.Voiceprint,
             progress = if (local && !speakersDownloaded && speakerWork != null) "说话人模型：" + (asrPrefs.getString("download-Speakers", null) ?: "排队中") else null,
             actions = when {
                 !local || speakerWork != null -> null
-                !speakersDownloaded -> ({ SmallAction("下载", filled = true) { asrPrefs.edit().putBoolean("speakers-enabled", true).apply(); LocalModels.enqueueSpeakers(context) } })
+                !speakersDownloaded -> ({ SmallAction(if (LocalModels.bundled) "准备" else "下载", filled = true) { asrPrefs.edit().putBoolean("speakers-enabled", true).apply(); LocalModels.enqueueSpeakers(context) } })
                 !speakersOn -> ({ SmallAction("打开", filled = true) { asrPrefs.edit().putBoolean("speakers-enabled", true).apply() } })
                 else -> null
             }),

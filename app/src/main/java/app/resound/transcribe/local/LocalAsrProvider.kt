@@ -51,6 +51,7 @@ class LocalAsrProvider(
                         showStatus("NPU 这次没成功，已改用 CPU")
                         return call(audio, LocalBackend.Cpu, language, model, showStatus)
                     }
+                    android.util.Log.i("TaoRoute", "recognize=NPU soc=${LocalModels.soc()}")
                     if (facts.npuCheck != true) settings.recordNpuCheck(checkKey, true)
                     return result
                 }

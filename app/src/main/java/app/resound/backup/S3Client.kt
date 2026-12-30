@@ -61,6 +61,7 @@ internal class S3Client(
     }
     private fun checkBucket() { request("HEAD", url()).close() }
     internal fun putObject(key: String, source: File) {
+        app.resound.location.PrivacyFence.guard()
         checkSize(source.length())
         request("PUT", url(key), source.asRequestBody(), BackupArchive.sha(source)).close()
     }
@@ -70,6 +71,7 @@ internal class S3Client(
             ?: throw BackupFailure("S3 未返回文件大小，稍后自动重试")
     }
     internal fun putText(key: String, value: String, headers: Map<String, String> = emptyMap()) {
+        app.resound.location.PrivacyFence.guard()
         val bytes = value.toByteArray(Charsets.UTF_8); checkSize(bytes.size.toLong())
         request("PUT", url(key), bytes.toRequestBody(), S3Signing.hash(bytes), headers = headers).close()
     }

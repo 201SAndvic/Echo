@@ -33,6 +33,10 @@ class ImportWork(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 Intent(applicationContext, CancelImportReceiver::class.java).setAction(entry.pending.id),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             notification.addAction(0, "取消", cancel)
+            // 卡 345：一次选错几百个时，不用逐个取消
+            if ((AppGraph.importer.progress.value.queued) > 0) notification.addAction(0, "全部停止", PendingIntent.getBroadcast(applicationContext, 1,
+                Intent(applicationContext, CancelImportReceiver::class.java).setAction(CancelImportReceiver.ALL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
         }
         return ForegroundInfo(3028, notification.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
@@ -74,38 +78,50 @@ class ImportWork(context: Context, params: WorkerParameters) : CoroutineWorker(c
                     val channels = if (record!!.byChannel) listOf(0, 1) else listOf(null)
                     for ((channelIndex, channel) in channels.withIndex()) {
                         val pieceId = if (channel == null) id else "$id-ch$channel"
+                        val destination = File(applicationContext.filesDir, "import-segments")
                         ImportSegments(temporary, pieceId, requireNotNull(entry.startAt), record, channel).use { sink ->
                             val segmenter = SpeechSegmenter(sink)
                             var samples = 0L
-                            SileroVad(applicationContext).use { vad ->
-                                ImportDecoder().decode(importer.file(id), channel = channel) { pcm ->
-                                    currentCoroutineContext().ensureActive()
-                                    if (importer.isCancelled(id)) throw ImportFailure("已取消导入")
-                                    if (pcm.isNotEmpty()) {
-                                        vad.accept(pcm) { frame, speech, _ -> segmenter.accept(frame, speech) }
-                                        samples += pcm.size
-                                        segments += sink.save(app.database, File(applicationContext.filesDir, "import-segments"), entry.asr)
-                                        importer.update(id, ((channelIndex * 100 + samples * 100 / 16 / entry.pending.info.durationMillis) / channels.size).toInt().coerceIn(0, 99), segments)
+                            try {
+                                SileroVad(applicationContext).use { vad ->
+                                    ImportDecoder().decode(importer.file(id), channel = channel) { pcm ->
+                                        currentCoroutineContext().ensureActive()
+                                        if (importer.isCancelled(id)) throw ImportFailure("已取消导入")
+                                        if (pcm.isNotEmpty()) {
+                                            vad.accept(pcm) { frame, speech, _ -> segmenter.accept(frame, speech) }
+                                            samples += pcm.size
+                                            segments += sink.save(app.database, destination, entry.asr, samples)
+                                            importer.update(id, ((channelIndex * 100 + samples * 100 / 16 / entry.pending.info.durationMillis) / channels.size).toInt().coerceIn(0, 99), segments)
+                                        }
                                     }
+                                    vad.finish { frame, speech, _ -> segmenter.accept(frame, speech) }
                                 }
-                                vad.finish { frame, speech, _ -> segmenter.accept(frame, speech) }
+                            } catch (e: Exception) {
+                                // 解码在最后一帧前失败，仍提交已完整切出的前段。用户取消时不再入库。
+                                if (e !is CancellationException && sink.waitingForTail && !importer.isCancelled(id)) {
+                                    segments += sink.save(app.database, destination, entry.asr, Long.MAX_VALUE)
+                                }
+                                throw e
                             }
                             segmenter.finish()
-                            segments += sink.save(app.database, File(applicationContext.filesDir, "import-segments"), entry.asr)
+                            segments += sink.save(app.database, destination, entry.asr)
                         }
                     }
                     importer.update(id, 100, segments)
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { error = (e as? ImportFailure)?.message ?: "导入失败，请检查空间或换个音频格式重试" }
                 finally { temporary.deleteRecursively() }
+                // 停止那一刻可能刚好又落了一段；这里补停，不让它单独接着转。
+                val stopped = importer.isStopping(id)
+                if (stopped) app.database.transcribe().stopImported(System.currentTimeMillis())
                 record?.let { old -> app.database.imports().get(old.id)?.let { current ->
                     val failure = error ?: current.error
                     app.database.imports().update(current.copy(ingestComplete = !importer.groupRemaining(recordKey, id),
                         status = if (failure == null) "Transcribing" else "Failed", error = failure,
                         summaryRequested = failure == null))
                 } }
-                importer.finish(id, error)
-                app.runTranscriptionNow() // 部分成功后失败或取消的片段也进入正常队列。
+                importer.finish(id, error.takeUnless { stopped })
+                if (!stopped) app.runTranscriptionNow() // 部分成功后失败或取消的片段也进入正常队列。
             }
             UpdateDiagnostics.record(applicationContext,"audio_import completed")
             android.util.Log.i("ResoundImport","phase=Completed")
@@ -117,13 +133,17 @@ class ImportWork(context: Context, params: WorkerParameters) : CoroutineWorker(c
     }
 }
 
-/** 只取消通知对应的文件，后面的导入继续；不取消整个 WorkManager 链。 */
+/** 只取消通知对应的文件，后面的导入继续；不取消整个 WorkManager 链。“全部停止”见 [AudioImporter.stopAll]。 */
 class CancelImportReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val token = goAsync()
         (context.applicationContext as ResoundApp).scope.launch {
-            try { (AppGraph.importer as AndroidAudioImporter).cancel(intent.action ?: return@launch) }
+            try {
+                val importer = AppGraph.importer as AndroidAudioImporter
+                if (intent.action == ALL) importer.stopAll() else importer.cancel(intent.action ?: return@launch)
+            }
             finally { token.finish() }
         }
     }
+    companion object { const val ALL = "stop-all" }
 }

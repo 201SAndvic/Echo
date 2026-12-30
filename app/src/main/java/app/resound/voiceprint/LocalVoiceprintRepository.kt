@@ -26,6 +26,7 @@ class LocalVoiceprintRepository(
     private val now: () -> Long = System::currentTimeMillis,
     internal val sampleAudioStore: SampleAudioStore = SampleAudioStore(null),
 ) : VoiceprintRepository {
+    internal var onLearning: (String) -> Unit = {}
     private val dao = db.voiceprint()
     private val gate = Mutex()
     private val actions = Mutex()
@@ -263,6 +264,51 @@ class LocalVoiceprintRepository(
             }
         }
 
+    internal data class Check(val id: Long, val score: Float?, val source: String, val count: Int) {
+        val paused get() = source.startsWith("paused:")
+        val suspect get() = !paused && source in setOf("line", "enroll") && count >= 3 &&
+            score != null && score < WindowedVoiceprint.OUTLIER
+    }
+
+    internal fun checks(person: Long) = dao.observePersonSamples(person).map { rows ->
+        val all = rows.map { it.sample }
+        val trusted = WindowedVoiceprint.trusted(all)
+        val vectors = trusted.associate { it.id to VoiceprintMath.unit(VoiceprintMath.decode(it.vector)) }
+        val sum = FloatArray(192)
+        vectors.values.forEach { v -> for (i in v.indices) sum[i] += v[i] }
+        val bySegment = trusted.filter { it.segmentId != null }.groupBy { it.segmentId }
+        all.associate { sample ->
+            val excluded = if (sample.segmentId == null) listOfNotNull(sample.takeIf { it.id in vectors })
+                else bySegment[sample.segmentId].orEmpty()
+            val count = trusted.size - excluded.size
+            val score = if (count == 0) null else runCatching {
+                val center = sum.copyOf()
+                excluded.forEach { other ->
+                    val v = vectors.getValue(other.id)
+                    for (i in v.indices) center[i] -= v[i]
+                }
+                VoiceprintMath.cosine(VoiceprintMath.unit(VoiceprintMath.decode(sample.vector)), VoiceprintMath.unit(center))
+            }.getOrNull()
+            "local:${sample.id}" to Check(sample.id, score, sample.source, count)
+        }
+    }.flowOn(Dispatchers.Default)
+
+    internal fun pauseSamples(person: Long, selected: List<Check>, pause: Boolean) = launchAction {
+        val retained = retainedIds()
+        gate.withLock {
+            db.writeTransaction {
+                for (check in selected) {
+                    val item = dao.sample(check.id) ?: continue
+                    if (item.personId != person || item.source != check.source || check.paused == pause) continue
+                    if (item.source.removePrefix("paused:") !in setOf("line", "enroll")) continue
+                    dao.saveSample(item.copy(source = if (pause) "paused:" + item.source else item.source.removePrefix("paused:")))
+                }
+                invalidateRetained(retained)
+            }
+            revision++
+        }
+    }
+
     override fun deleteSample(key: String) = launchAudioAction {
         val id = requireNotNull(key.removePrefix("local:").toLongOrNull())
         val retained = retainedIds()
@@ -285,11 +331,14 @@ class LocalVoiceprintRepository(
         val key = item.groupKey ?: return
         dao.exclude(VoiceprintExclusionEntity(segment, key, now()))
     }
-    override fun clearIdentity(lineId: Long) = launchAudioAction {
+    override fun clearIdentity(lineId: Long, onlyThis: Boolean) = launchAudioAction {
         val retained = retainedIds()
         gate.withLock {
             db.writeTransaction {
-                val group = group(lineId)
+                val whole = group(lineId)
+                val alone = onlyThis && whole.lines.size > 1
+                if (alone) saveDetached(whole, lineId)
+                val group = if (alone) whole.only(lineId) else whole
                 dropFile(group.segment.id, group.key)
                 dao.removeSample(group.segment.id, group.key)
                 dao.removeOther(group.segment.id, group.key)
@@ -332,7 +381,15 @@ class LocalVoiceprintRepository(
      */
     private suspend fun retainedIds(): List<Long> {
         app.resound.transcribe.checkOriginalFiles(db.transcribe())
-        return dao.doneSegments().filter { File(it.path).isFile }.map { it.id }
+        return buildList {
+            var after = Long.MIN_VALUE
+            while (true) {
+                val page = dao.doneAudio(after, RETAINED_PAGE)
+                page.forEach { if (File(it.path).isFile) add(it.id) }
+                if (page.size < RETAINED_PAGE) break
+                after = page.last().id
+            }
+        }
     }
     private suspend fun invalidateRetained(ids: List<Long>) {
         ids.chunked(500).forEach { dao.invalidateSegments(it) }
@@ -354,6 +411,26 @@ class LocalVoiceprintRepository(
         val segment: SegmentEntity, val key: String, val all: List<TranscriptLineEntity>,
     ) {
         val lines = all.filter { VoiceprintAudio.groupKey(it) == key }
+    }
+    /** 单独改一句时，把它当成没有编号的句子；[saveDetached] 在同一事务里落库。 */
+    private fun Group.only(lineId: Long): Group =
+        all.map { if (it.id == lineId) it.copy(speakerTag = null) else it }.let { Group(segment, "line:$lineId", it) }
+    /**
+     * 原来那组混了别人的声音：自动取的样本和参照不可信，取自这一句的也不能再代表原来的人，一并去掉；
+     * 取自其他句子的人工样本留着。剩下的句子会按各自的声音重新比对。
+     */
+    private suspend fun saveDetached(old: Group, lineId: Long) {
+        val id = old.segment.id
+        if (dao.segmentSample(id, old.key)?.let { it.source == "auto" || it.sourceLineId == lineId } == true) {
+            dropFile(id, old.key)
+            dao.removeSample(id, old.key)
+        }
+        dao.removeOther(id, old.key)
+        dao.detach(lineId)
+    }
+    override suspend fun groupSize(lineId: Long): Int = withContext(Dispatchers.IO) {
+        val line = dao.line(lineId) ?: return@withContext 1
+        dao.lines(line.segmentId).count { VoiceprintAudio.groupKey(it) == VoiceprintAudio.groupKey(line) }
     }
     private suspend fun group(lineId: Long): Group {
         val line = requireNotNull(dao.line(lineId))
@@ -388,7 +465,7 @@ class LocalVoiceprintRepository(
     }
     override fun markMe(lineId: Long) = assignPerson(lineId, 0)
     override fun assignPerson(lineId: Long, personId: Long) = launchAction { assign(lineId, personId) }
-    override suspend fun nameAndAssign(lineId: Long, name: String): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun nameAndAssign(lineId: Long, name: String, onlyThis: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             actions.withLock {
                 require(requireNotNull(dao.line(lineId)).voiceInputJson == null) { "语音输入不参与声纹" }
@@ -400,7 +477,7 @@ class LocalVoiceprintRepository(
                             ?: dao.insertPerson(VoiceprintPersonEntity(name = value, createdAt = now())).also { revision++ }
                     }
                 }
-                assign(lineId, id)
+                assign(lineId, id, onlyThis)
             }
             schedule()
             Result.success(Unit)
@@ -409,12 +486,16 @@ class LocalVoiceprintRepository(
             FailureNotes.record("voiceprint/LocalVoiceprintRepository.kt:221", caught)
             Result.failure(IllegalArgumentException("保存未完成，请检查名字和原话后重试")) }
     }
-    private suspend fun assign(lineId: Long, personId: Long) {
+    private suspend fun assign(lineId: Long, personId: Long, onlyThis: Boolean = false) {
         val personName = if (personId == 0L) "我" else requireNotNull(dao.people().find { it.id == personId }).name
-        val group = gate.withLock { group(lineId).also { pin(it.segment.id) } }
+        val whole = gate.withLock { group(lineId).also { pin(it.segment.id) } }
+        val alone = onlyThis && whole.lines.size > 1
+        val group = if (alone) whole.only(lineId) else whole
         var clip: ShortArray? = null
         try {
+            var result = "原录音已清理，没学到新声音"
             val feature = if (!File(group.segment.path).isFile) cachedSample(group, lineId) else {
+                result = "没找到连续 1.5 秒的清晰人声"
                 // 用户确认仍按约定锁定整组；补样本只使用所点句子的连续窗口。
                 val clicked = group.lines.first { it.id == lineId }
                 val pcm = readPcm(File(group.segment.path))
@@ -430,7 +511,7 @@ class LocalVoiceprintRepository(
                     val coherent = vectors.indices.all { i -> (0 until i).all { j ->
                         VoiceprintMath.cosine(vectors[i], vectors[j]) >= 0.65f
                     } }
-                    if (!coherent) null
+                    if (!coherent) { result = "声音变化大，请选只有一个人说话的句子"; null }
                     else VoiceprintFeatureCache.Feature(vectors.first(), slices.first().size / 16L)
                 }
             }
@@ -439,9 +520,14 @@ class LocalVoiceprintRepository(
             gate.withLock {
                 // 转写若被替换，不能将旧向量写给新句子。只核对本段，别处的删除不影响这次标注。
                 db.writeTransaction {
-                    require(current(group.segment, group.all))
+                    require(current(whole.segment, whole.all))
+                    if (alone) saveDetached(whole, lineId)
                     dao.removeOther(group.segment.id, group.key)
                     val existing = dao.segmentSample(group.segment.id, group.key)
+                    if (vector != null) {
+                        val action = if (existing == null) "新增声纹" else "更新同组声纹"
+                        result = "$action %.1f 秒".format(feature.durationMillis / 1000f)
+                    } else if (existing != null && existing.source != "auto") result += "，旧样本已停用"
                     require(personId == 0L || dao.people().any { it.id == personId })
                     // 自动样本经用户确认后晋升为手动样本，保留 id，永不自动淘汰。
                     if (vector != null) dao.saveSample(existing?.copy(source = "line", sourceLineId = lineId, personId = personId,
@@ -459,6 +545,7 @@ class LocalVoiceprintRepository(
                 }
                 revision++
             }
+            onLearning("已标记为$personName · $result")
         } finally { unpin(group.segment.id) }
     }
     // 识别恰好正在处理同段时，立即提交排除。只借用这次推理的纯向量，按纠正后的新快照另行核对。
@@ -583,7 +670,7 @@ class LocalVoiceprintRepository(
     suspend fun hasPending(): Boolean = dao.hasPending()
 
     suspend fun runSegment(segmentId: Long): Boolean = withContext(Dispatchers.IO) {
-        measureAsr(AsrPart.Voiceprint) { rounds.withLock { process(db.transcribe().exportSegments(listOf(segmentId)).map { it.segment }) } }
+        measureAsr(AsrPart.Voiceprint) { rounds.withLock { processLoaded(db.transcribe().exportSegments(listOf(segmentId)).map { it.segment }) } }
     }
     data class SampleHealth(val sampleId: Long, val automatic: Boolean, val outlier: Boolean)
 
@@ -606,13 +693,14 @@ class LocalVoiceprintRepository(
         require(days in 1..30)
         rounds.withLock {
             val since = now() - days * 86_400_000L
-            val retained = db.transcribe().recentDone(since).filter { File(it.path).isFile }
-            process(retained)
+            val retained = db.transcribe().recentRecognizable(since).filter { File(it.path).isFile }
+                .map { VoiceprintPending(it.id, it.imported) }
+            process(retained, { id -> db.transcribe().findSegment(id)?.takeIf { it.status == "Done" } })
         }
     }
 
     internal suspend fun recognizeRedo(ids: List<Long>): Boolean = withContext(Dispatchers.IO) {
-        rounds.withLock { process(db.transcribe().exportSegments(ids).map { it.segment }, train = false) }
+        rounds.withLock { processLoaded(db.transcribe().exportSegments(ids).map { it.segment }, train = false) }
     }
     private fun Round.candidates(segment: SegmentEntity): List<SpeakerIdentity.Candidate> =
         samples.filter { it.segmentId != segment.id }.groupBy { it.personId }
@@ -703,18 +791,28 @@ class LocalVoiceprintRepository(
         return true
     }
 
-    private suspend fun process(selected: List<SegmentEntity>? = null, train: Boolean = true, onProgress: (Int, Int) -> Unit = { _, _ -> }): Boolean {
-        val candidates = (selected ?: dao.pending()).filter { it.separateSpeakers != false || (it.importChannel != null && it.speakerCount != 0) }
+    private suspend fun processLoaded(segments: List<SegmentEntity>, train: Boolean = true): Boolean {
+        val byId = segments.filter { it.separateSpeakers != false || (it.importChannel != null && it.speakerCount != 0) }.associateBy { it.id }
+        return process(byId.values.map { VoiceprintPending(it.id, it.sourceId == "import") }, byId::get, train)
+    }
+
+    /** 可能一次排着全部历史录音：只拿编号排队，轮到哪段再用 [load] 读哪段。 */
+    private suspend fun process(selected: List<VoiceprintPending>? = null, load: suspend (Long) -> SegmentEntity? = dao::pendingSegment,
+                                train: Boolean = true, onProgress: (Int, Int) -> Unit = { _, _ -> }): Boolean {
+        val candidates = selected ?: dao.pending()
         if (candidates.isEmpty()) return false
         val round = gate.withLock { Round(dao.allSamples(), revision, dao.people(), dao.sampleInputs().associate { it.sampleId to it.sourceId }) }
         val canIdentify = round.samples.groupBy { it.personId }.values.any(::ready)
-        val pending = candidates.filter { canIdentify || it.sourceId == "import" }
+        val pending = candidates.filter { canIdentify || it.imported }
         var retry = false
         var lastError: String? = null
         VoiceWindows(cache, readPcm, createEngine).use { extractor ->
-            for ((index, segment) in pending.withIndex()) {
+            for ((index, item) in pending.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 onProgress(index, pending.size)
+                // 排队期间被删除或重新转写的段，留给下一轮按最新状态处理。
+                val segment = load(item.id)
+                if (segment == null) { retry = true; continue }
                 val input = gate.withLock {
                     if (revision != round.revision) return true
                     val input = InFlight(segment, dao.lines(segment.id))
@@ -817,15 +915,16 @@ class LocalVoiceprintRepository(
 
 }
 
+private const val RETAINED_PAGE = 500
 private fun sampleClipName(id: Long) = "local-$id"
 
 internal fun sampleView(row: VoiceprintSampleRow, playable: Boolean = false): VoiceprintSample = row.sample.run {
-    val sampleOrigin = when (source) {
+    val sampleOrigin = when (source.removePrefix("paused:")) {
         "enroll" -> SampleOrigin.Recorded
         "auto" -> SampleOrigin.Auto
         else -> SampleOrigin.Line
     }
-    val excluded = source == "line-review"
+    val excluded = source == "line-review" || source.startsWith("paused:")
     VoiceprintSample(
         key = "local:$id",
         origin = sampleOrigin,
@@ -834,7 +933,7 @@ internal fun sampleView(row: VoiceprintSampleRow, playable: Boolean = false): Vo
         at = row.lineStart ?: createdAt,
         millis = durationMillis,
         state = if (excluded) SampleState.Failed else SampleState.Active,
-        note = if (excluded) "这段声音不够清晰一致，暂不参与认人" else null,
+        note = if (source.startsWith("paused:")) "已停用，可恢复" else if (excluded) "这段声音不够清晰一致，暂不参与认人" else null,
         playable = playable,
     )
 }

@@ -1,8 +1,6 @@
 package app.resound
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
@@ -24,7 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
-import app.resound.capture.CaptureState
+import app.resound.capture.CaptureNotifications
 import app.resound.ui.AppShell
 import app.resound.ui.settings.BackupPage
 import app.resound.ui.items.MemoryScreen
@@ -71,7 +69,13 @@ class MainActivity : ComponentActivity() {
     val privacyRequest: kotlinx.coroutines.flow.StateFlow<String?> = _privacyRequest
     fun consumePrivacyRequest() { _privacyRequest.value = null }
 
+    private var recoveryNotice = false
     private fun handleIntent(intent: Intent?) {
+        if (intent?.action == CaptureNotifications.OPEN_RECOVERY) {
+            recoveryNotice = true
+            app.resound.ui.ShellNav.openSettings(SettingsPage.Capture)
+            return
+        }
         // 点“录音已导出”通知：打开那次导出的结果面板（试听、保存、分享）
         intent?.getStringExtra(app.resound.transcribe.EXTRA_EXPORT_JOB)?.let { app.resound.ui.transcript.ExportUi.openJob = it }
         // 点“重做完成”通知：打开结果面板（可撤销）
@@ -118,6 +122,10 @@ class MainActivity : ComponentActivity() {
             app.resound.ui.ShellNav.openSettings(SettingsPage.Update)
             return
         }
+        intent?.getStringExtra(app.resound.feedback.EXTRA_FEEDBACK)?.let {
+            app.resound.ui.settings.FeedbackNav.openTicket(it)
+            return
+        }
         val open = intent?.getStringExtra("open")
         // 寻物“已记”通知：回到今天，确认卡就在待确认里
         if (open == "things_pending") { tabRequest = 0 to System.nanoTime(); return }
@@ -130,6 +138,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
+        if (recoveryNotice && hasWindowFocus()) recoverCapture()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,6 +181,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // 0.2.21：新用户先走开箱向导，走完再进主界面
                 var onboarding by remember { mutableStateOf(app.resound.ui.onboarding.shouldShowOnboarding(this@MainActivity)) }
+                if (!onboarding) app.resound.ui.settings.UpgradeNotice()
                 if (onboarding) app.resound.ui.onboarding.OnboardingWizard(capture, transcripts, memory) { onboarding = false }
                 else AppShell(
                     listOf(
@@ -234,7 +244,9 @@ class MainActivity : ComponentActivity() {
                                     SettingsPage.Review -> if (AppGraph.isReviewReady) ReviewSettingsPage(AppGraph.review, bottom)
                                     SettingsPage.Backup -> if (AppGraph.isBackupReady) BackupPage(AppGraph.backup, bottom)
                                         else ComingSoon("坚果云备份", "每晚充电且连 WiFi 时，自动把数据备份到你的坚果云")
+                                    SettingsPage.Storage -> app.resound.ui.settings.StoragePage(bottom)
                                     SettingsPage.Update -> if (AppGraph.isUpdaterReady && AppGraph.channel.selfUpdateEnabled) app.resound.ui.settings.UpdatePage(AppGraph.updater, bottom)
+                                    SettingsPage.Feedback -> AppGraph.feedback?.let { app.resound.ui.settings.FeedbackPage(it, bottom) }
                                     SettingsPage.About -> app.resound.ui.settings.AboutPage(if (AppGraph.isUpdaterReady) AppGraph.updater.currentVersion else null, bottom)
                                 }
                             }
@@ -260,10 +272,13 @@ class MainActivity : ComponentActivity() {
      */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || !AppGraph.isReady) return
-        val prefs = getSharedPreferences("capture", MODE_PRIVATE)
-        val wasOn = prefs.getBoolean("enabled", false) && prefs.getLong("pausedUntil", 0) <= System.currentTimeMillis()
-        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (wasOn && micGranted && AppGraph.capture.status.value.state == CaptureState.Stopped) AppGraph.capture.start()
+        if (hasFocus) recoverCapture()
+    }
+
+    private fun recoverCapture() {
+        if (!AppGraph.isReady) return
+        val app = application as? ResoundApp ?: return
+        app.controller.recoverInForeground(app.quietSchedule, recoveryNotice)
+        recoveryNotice = false
     }
 }

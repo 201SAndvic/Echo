@@ -57,11 +57,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import app.resound.ui.verify.StableBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.withFrameMillis
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.layout.layout
@@ -174,8 +173,7 @@ fun TodayScreen(
     val deleteNow = rememberDeleteEvent(memory)
     val segments by remember(date) { transcripts.day(date.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = emptyList())
     val dayLines = remember(segments) { segments.flatMap { it.lines }.sortedBy { it.startAt } }
-    val importing = if (app.resound.AppGraph.isImporterReady)
-        app.resound.AppGraph.importer.progress.collectAsStateWithLifecycle().value.let { it.running || it.error != null } else false
+    val importing = app.resound.ui.importer.importBannerShown()
 
     val list = events.orEmpty()
     // 筛选：全部 / 重点 / 有待办 / 会议 / 媒体 / 提到的人；换一天回到全部。筛选时技能卡不显示
@@ -314,12 +312,12 @@ fun TodayScreen(
                 Header(date, themeMode, onThemeMode, onSearch = recordSearch?.let { { searching = true } })
                 if (dayOffset == 0) {
                     app.resound.ui.settings.CrashNotice(topGap = 20.dp)
+                    RestoreSuccessNotice(topGap = 16.dp)
                     UpdatePrompt(topGap = 16.dp)
                     BackgroundLimitNotice(topGap = 12.dp)
                     HeldRecordingsNotice(topGap = 12.dp)
                     val captureStatus by capture.status.collectAsStateWithLifecycle()
                     WakeWordNotice(captureStatus.state == CaptureState.Listening || captureStatus.state == CaptureState.Recording, topGap = 12.dp)
-                    WhatsNewNotice(topGap = 12.dp)
                     DeepThinkingNotice(topGap = 12.dp)
                     DefaultBackupNotice(topGap = 12.dp)
                     // 卡 219：最近一次重做/合并，关掉任务后也能撤销
@@ -410,7 +408,7 @@ fun TodayScreen(
         if (rawMode) items(rawList, key = { it.key }, contentType = { if (it is RawItem.Header) "rawHeader" else "rawSpan" }) { item ->
             when (item) {
                 is RawItem.Header -> RawHeader(item)
-                is RawItem.Span -> RawSpanCard(item, waitingLines, list, date, transcripts,
+                is RawItem.Span -> RawSpanCard(item, waitingLines, list, date, transcripts, memory,
                     onExport = { ids, seg -> homeExport = ids to app.resound.ui.transcript.exportTitle(list, seg.startAt, seg.endAt) }) { opened = it }
             }
         }
@@ -555,32 +553,35 @@ internal fun stageLine(p: app.resound.PipelineProgress.State, runDone: Int, runT
     }
 }
 
-/** 当前小步已用多久（换段或换细节步骤即重新计时，精确到 0.01 秒，跟随屏幕帧刷新），外加步骤里的细节（如本地转写正在“区分说话人 45%”）；离开前台停止 */
+private const val ELAPSED_REFRESH_MILLIS = 100L
+
+/** 用时显示的当前时刻：前台每秒刷新 10 次，不逐帧重绘。 */
 @Composable
-internal fun StageElapsedText(p: app.resound.PipelineProgress.State, color: Color) {
-    var elapsed by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+private fun rememberElapsedNow(): androidx.compose.runtime.LongState {
+    val now = remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(owner) {
         owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            while (true) withFrameMillis { elapsed = android.os.SystemClock.elapsedRealtime() }
+            while (true) { now.longValue = android.os.SystemClock.elapsedRealtime(); kotlinx.coroutines.delay(ELAPSED_REFRESH_MILLIS) }
         }
     }
+    return now
+}
+
+/** 当前小步已用多久（换段或换细节步骤即重新计时，显示到 0.01 秒，每秒刷新 10 次），外加步骤里的细节（如本地转写正在“区分说话人 45%”）；离开前台停止 */
+@Composable
+internal fun StageElapsedText(p: app.resound.PipelineProgress.State, color: Color) {
+    val elapsed by rememberElapsedNow()
     val used = app.resound.formatElapsed(elapsed - p.stepSince)
     val detail = p.detail?.takeIf { p.stage != Stage.Queued }
     Text((detail?.let { "$it · " } ?: "") + "这一步已用 $used",
         style = RsType.caption.copy(fontFeatureSettings = "tnum"), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
-/** 仅让这一行跟随屏幕帧刷新；离开前台立即停止，后台任务不需要高频计时。 */
+/** 仅让这一行每秒刷新 10 次；离开前台立即停止，后台任务不需要高频计时。 */
 @Composable
 internal fun DigestElapsedText(progress: app.resound.digest.DigestProgress, color: Color) {
-    var elapsed by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
-    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    LaunchedEffect(owner) {
-        owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            while (true) withFrameMillis { elapsed = android.os.SystemClock.elapsedRealtime() }
-        }
-    }
+    val elapsed by rememberElapsedNow()
     Text(progress.detail(elapsed), style = RsType.caption.copy(fontFeatureSettings = "tnum"), color = color)
 }
 
@@ -1094,7 +1095,7 @@ internal fun EventSheet(event: MemoryEvent, memory: MemoryRepository, onClose: (
     }) { editing = false }
     if (exportingEvent) app.resound.ui.transcript.ExportSheet(lines.map { it.segmentId }.filter { it > 0 }.distinct(),
         app.resound.ui.transcript.exportTitle(listOf(shown), shown.startAt, shown.endAt)) { exportingEvent = false }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = c.background, dragHandle = {
+    StableBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = c.background, dragHandle = {
         Box(Modifier.padding(vertical = 10.dp).size(width = 36.dp, height = 5.dp).clip(CircleShape).background(c.separator))
     }) {
         var copied by remember { mutableStateOf(false) }
@@ -1345,7 +1346,7 @@ internal fun ItemSheet(opened: MemoryItem, memory: MemoryRepository, onOpenEvent
     var deleteArmed by remember(item.id) { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(deleteArmed) { if (deleteArmed) { kotlinx.coroutines.delay(3000); deleteArmed = false } }
     if (editing || editingStrong) app.resound.ui.items.EditItemSheet(item, memory, strongOn = editingStrong) { editing = false; editingStrong = false }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.background, dragHandle = {
+    StableBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.background, dragHandle = {
         Box(Modifier.padding(vertical = 10.dp).size(width = 36.dp, height = 5.dp).clip(CircleShape).background(c.separator))
     }) {
         SelectionContainer {
@@ -1474,7 +1475,7 @@ internal fun ItemSheet(opened: MemoryItem, memory: MemoryRepository, onOpenEvent
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            // 加到手机日历（卡 296）：已经由涛声加过的，改成“在日历中查看”，不会重复加；
+            // 加到手机日历（卡 296）：已经由Echo加过的，改成“在日历中查看”，不会重复加；
             // 有日历权限时直接写进日历，没有时打开系统日历的新建页；没定日子的先选日子
             if (task && item.status != ItemStatus.Ignored) {
                 val ctx = androidx.compose.ui.platform.LocalContext.current

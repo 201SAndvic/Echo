@@ -95,13 +95,57 @@ internal fun ChangelogCard(current: String) {
     }
 }
 
-/** 某一版的完整说明（首页“看看更新了什么”点开） */
+internal fun legacyEchoVersion(code: Long): String? = when (code) {
+    143L -> "2026.12.19"
+    144L -> "2026.12.19-r2"
+    145L -> "2026.12.26"
+    in 146L..154L -> "2026.12.26-r${code-144}"
+    155L -> "2026.12.30"
+    in 156L..157L -> "2026.12.30-r${code-154}"
+    else -> null
+}
+
+/** 日期版的 r10 必须排在 r9 之后。允许从没有单独发布说明的中间版本升级。 */
+internal fun echoVersion(value: String): Long? {
+    val m = Regex("""(\d{4})\.(\d{2})\.(\d{2})(?:-r(\d{1,5}))?""").matchEntire(value) ?: return null
+    return m.groupValues.slice(1..3).joinToString("").toLong() * 100000 + (m.groupValues[4].toLongOrNull() ?: 1)
+}
+
+internal fun changesSince(entries: List<ChangelogRules.Entry>, previous: String?, current: String): List<ChangelogRules.Entry> {
+    val end = echoVersion(current) ?: return emptyList()
+    val start = previous?.let(::echoVersion) ?: return entries.filter { it.version == current }
+    return entries.filter { (echoVersion(it.version) ?: return@filter false) in (start+1)..end }
+        .sortedByDescending { echoVersion(it.version) }
+}
+
 @Composable
-internal fun ChangelogSheet(entry: ChangelogRules.Entry, onDismiss: () -> Unit) {
-    val c = Rs.colors
-    RsSheet("Echo ${displayVersion(entry.version)} 更新了什么", entry.date, onDismiss = onDismiss) {
-        app.resound.ui.ask.AnswerText(entry.body)
-        Spacer(Modifier.height(4.dp))
-        Text("以后可在“设置 → 版本更新 → 更新日志”回看。", style = RsType.caption, color = c.textTertiary)
+internal fun UpgradeNotice(replay: Boolean = false) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("home-notices", Context.MODE_PRIVATE) }
+    val current = remember { Changelog.currentVersion(context) }
+    val last = remember { prefs.getString("echoOpened", null) ?: prefs.getString("whatsNewSeen", null) }
+    val fresh = remember {
+        last == null && context.packageManager.getPackageInfo(context.packageName, 0).let { it.firstInstallTime == it.lastUpdateTime }
+    }
+    val from = remember {
+        if (last == current) prefs.getString("echoUpgradeFrom", null)
+        else last?.takeIf { echoVersion(it) != null }
+    }
+    val entries = remember { changesSince(Changelog.entries(context), from, current) }
+    var open by remember { mutableStateOf(!replay && !fresh && last != current && entries.isNotEmpty()) }
+    if (!replay) androidx.compose.runtime.LaunchedEffect(current) {
+        if (last != current) prefs.edit().putString("echoOpened",current).putString("echoUpgradeFrom",from)
+            .putString("whatsNewSeen",current).apply()
+    }
+    if (entries.isEmpty()) return
+    if (replay) Pill("查看本次更新", filled = false) { open = true }
+    if (open) RsSheet("本次更新", from?.let { "$it → $current" } ?: "Echo $current · 仅显示当前版本", onDismiss = { open = false }) {
+        entries.forEach { item ->
+            Text(item.version, style = RsType.headline, color = Rs.colors.accent)
+            app.resound.ui.ask.AnswerText(item.body)
+            Spacer(Modifier.height(12.dp))
+        }
+        Text("可在「设置 → 版本更新」回看。", style = RsType.caption, color = Rs.colors.textSecondary)
+        Pill("知道了", filled = true) { open = false }
     }
 }

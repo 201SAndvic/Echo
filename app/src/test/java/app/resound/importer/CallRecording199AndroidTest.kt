@@ -30,6 +30,7 @@ class CallRecording199AndroidTest {
     private lateinit var importer: AndroidAudioImporter
     private lateinit var docs: Documents
     private lateinit var folders: AndroidFolderImports
+    @Volatile private var cachePressure = false
     private val tree=Uri.parse("content://calls/tree/root")
     private val now=1794902400000L
     private inner class Documents: FolderDocuments {
@@ -37,7 +38,7 @@ class CallRecording199AndroidTest {
         override fun acquire(tree: Uri) { check(granted) }
         override fun granted(tree: Uri)=granted
         override fun root(tree: Uri)=FolderDocument(tree,"通话录音",0,0,"vnd.android.document/directory")
-        override fun files(tree: Uri)=files.toList()
+        override fun visit(tree: Uri, emit: (FolderDocument) -> Unit) = files.forEach(emit)
         override fun stat(uri: Uri)=files.first { it.uri==uri }
         override fun fingerprint(document: FolderDocument)=audioFingerprint(ByteArrayInputStream(bytes(document)))
         var date: String? = null
@@ -50,14 +51,14 @@ class CallRecording199AndroidTest {
     }
     @Before fun setup() {
         listOf("folder-imports","imports").forEach { context.getSharedPreferences(it,0).edit().clear().commit() }
-        File(context.cacheDir,"import").deleteRecursively()
+        AndroidAudioImporter.directory(context).deleteRecursively()
         db=Room.inMemoryDatabaseBuilder(context,CaptureDatabase::class.java).setDriver(androidx.sqlite.driver.AndroidSQLiteDriver()).addCallback(ImportRecordSchema.callback).build()
         scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
         docs=Documents()
         importer=AndroidAudioImporter(context,scope,inspect={ AudioMetadata(60_000,null) },enqueue={},fingerprints=db.folderImports())
-        folders=AndroidFolderImports(context,db,scope,importer,docs,{now},{_,_,_->},{})
+        folders=AndroidFolderImports(context,db,scope,importer,docs,{now},{_,_,_->},{}, deferScan = { false }, cacheConstrained = { cachePressure })
     }
-    @After fun close()=runBlocking { scope.coroutineContext[Job]!!.cancelAndJoin();db.close();File(context.cacheDir,"import").deleteRecursively();Unit }
+    @After fun close()=runBlocking { scope.coroutineContext[Job]!!.cancelAndJoin();db.close();AndroidAudioImporter.directory(context).deleteRecursively();Unit }
     @Test fun sameInstantForFilesCallsAndFolderPreview() = runBlocking {
         val cases = mapOf(
             "20261217_150010.123+0800_in_13800138000.oga" to "2026-12-17T07:00:10.123Z",
@@ -167,6 +168,19 @@ class CallRecording199AndroidTest {
         folders.addHistory(tree, ImportKind.Call, FolderHistory.ListAll)
         assertEquals(preview.oldestAt, db.folderRecordings().all().single().startAt)
     }
+    @Test fun memoryPressureDiscardsMetadataAndCacheResumesAfterward() = runBlocking {
+        docs.add("录音.wav", 1)
+        assertEquals(1, folders.preview(tree).total)
+        val initial = docs.reads
+        cachePressure = true
+        assertEquals(1, folders.preview(tree).total)
+        assertEquals(initial + 1, docs.reads)
+        cachePressure = false
+        assertEquals(1, folders.preview(tree).total)
+        assertEquals(initial + 2, docs.reads)
+        folders.preview(tree)
+        assertEquals(initial + 2, docs.reads)
+    }
     @Test fun previewThreeHundredFilesCachedAndAddReusesMetadata()=runBlocking {
         repeat(300) { docs.add("录音$it.wav",1+it%40) }
         val begin=System.nanoTime();val preview=folders.preview(tree)
@@ -228,6 +242,16 @@ class CallRecording199AndroidTest {
         db.folderRecordings().attached(entry.pending.id,id);importer.finish(entry.pending.id,null);db.imports().delete(id)
         assertEquals("Listed",db.folderRecordings().all().single().state);assertNull(db.folderRecordings().all().single().importRecordId)
         folders.scan();assertNull(importer.next())
+    }
+    @Test fun boundedSearchPreservesUnicodeCaseAndLatestFirst() = runBlocking {
+        repeat(240) { i ->
+            db.folderRecordings().insert(FolderRecordingRow(folderId=tree.toString(), documentUri="test/$i", fileName="test",
+                size=10, modified=0, startAt=i.toLong(), durationMillis=1, createdAt=0, kind="Call",partyName="Émilie"))
+        }
+        val results = folders.recordings.search("émilie").first()
+        assertEquals(200,results.size)
+        assertEquals(239L,results.first().startAt)
+        assertEquals(40L,results.last().startAt)
     }
     @Test fun searchSuffixAndPermissionRestore()=runBlocking {
         docs.add("张三(13800138000).wav",1);folders.addHistory(tree,ImportKind.Call,FolderHistory.ListAll)

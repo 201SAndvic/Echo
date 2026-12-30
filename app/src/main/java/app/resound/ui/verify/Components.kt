@@ -118,32 +118,30 @@ fun BreathingWave(level: Float, active: Boolean, recording: Boolean, modifier: M
     val c = Rs.colors
     val bars = 44
     val stepMs = 60L
-    val currentLevel by rememberUpdatedState(level)
-    val history = remember { FloatArray(bars) }
+    val currentLevel by rememberUpdatedState(waveHeight(level, active))
+    val history = remember(active) { FloatArray(bars) }
     var head by remember { mutableIntStateOf(0) }
     var lastPush by remember { mutableLongStateOf(0L) }
     var frameTime by remember { mutableLongStateOf(0L) }
-    val currentRecording by rememberUpdatedState(recording)
-    // 只在检测到人声（正在录音）时滚动；说完再滚约 2 秒让柱子退出画面，然后静止、不再刷新。
-    // 风扇、空调、键盘等非人声不会让波形动，省电；波形动 = 回响正在录你的话。
-    LaunchedEffect(Unit) {
+    // 聆听时也展示实际输入，是否保存仍由人声检测决定。最后一个峰值移出后停止刷新。
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
         while (true) {
-            snapshotFlow { currentRecording }.first { it }
+            var peak = snapshotFlow { currentLevel }.first { it > 0f }
             lastPush = 0L
-            var tailUntil = Long.MAX_VALUE
-            while (true) {
-                val keepGoing = withFrameMillis { now ->
+            var remaining = bars
+            while (remaining > 0) {
+                withFrameMillis { now ->
                     frameTime = now
-                    if (currentRecording) tailUntil = Long.MAX_VALUE
-                    else if (tailUntil == Long.MAX_VALUE) tailUntil = now + 2_000
+                    peak = maxOf(peak, currentLevel)
                     if (now - lastPush >= stepMs) {
-                        history[head] = if (currentRecording) loudness(currentLevel) else 0f
+                        history[head] = peak
+                        remaining = if (peak > 0f) bars else remaining - 1
+                        peak = 0f
                         head = (head + 1) % bars
                         lastPush = now
                     }
-                    now < tailUntil
                 }
-                if (!keepGoing) break
             }
         }
     }
@@ -177,8 +175,9 @@ fun BreathingWave(level: Float, active: Boolean, recording: Boolean, modifier: M
 }
 
 /** 原始音量换成柱高 0..1：-60 dB 以下当安静，0 dB 满格，再压一下曲线，正常说话（约 -25 dB）不到一半 */
-private fun loudness(level: Float): Float =
-    if (level <= 0f) 0f else ((20 * log10(level) + 60f) / 60f).coerceIn(0f, 1f).pow(1.4f)
+internal fun waveHeight(level: Float, active: Boolean): Float =
+    if (!active || level <= 0.001f || !level.isFinite()) 0f
+    else ((20 * log10(level) + 60f) / 60f).coerceIn(0f, 1f).pow(1.4f)
 
 /** 一组带标题的分节。 */
 @Composable

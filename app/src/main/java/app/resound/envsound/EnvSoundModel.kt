@@ -53,6 +53,18 @@ class EnvSoundModel(private val context: Context) {
             FailureNotes.record("envsound/EnvSoundModel.kt:62", caught)
             state.value = EnvModelState.Failed("模型下载或校验失败，请重试") }
     }
+    /** 加载模型时取一次。没有人在等结果时用单线程：手机后台核实测 CPU 少用一到两成，耗时多约六成。 */
+    var threads: () -> Int = { 2 }
+    private var htp: EnvHtpClient? = null
+    private var htpFailed = false
+    private val labelNames by lazy {
+        EnvHtpPolicy.labels(File(dir, "class_labels_indices.csv").readLines())
+    }
+    private fun closeHtp() {
+        val client = htp
+        htp = null
+        client?.close()
+    }
     private var batch = 0
     private var retained: AudioTagging? = null
     @Synchronized fun beginBatch() { batch += 1 }
@@ -60,6 +72,7 @@ class EnvSoundModel(private val context: Context) {
         if (batch == 0) return
         batch--
         if (batch > 0) return
+        closeHtp()
         val tagger = retained
         retained = null
         tagger?.release()
@@ -74,7 +87,7 @@ class EnvSoundModel(private val context: Context) {
         return AudioTagging(config = AudioTaggingConfig(
             model = AudioTaggingModelConfig(
                 zipformer = OfflineZipformerAudioTaggingModelConfig(File(dir, "model.int8.onnx").path),
-                numThreads = 2,
+                numThreads = threads(),
                 provider = "cpu:${options.absolutePath}",
             ),
             labels = File(dir, "class_labels_indices.csv").path,
@@ -85,13 +98,40 @@ class EnvSoundModel(private val context: Context) {
     @Synchronized fun infer(pcm: ShortArray, timing: (String) -> Unit = {}, metrics: (Long, Long, Long) -> Unit = { _, _, _ -> }): Map<String, Float> {
         check(verified)
         val started = android.os.SystemClock.elapsedRealtime()
+        val windows = EnvSoundRules.windows(pcm.size)
+        if (app.resound.BuildConfig.ENV_HTP && !htpFailed &&
+            EnvHtpPolicy.eligible(NpuModels.normalize(LocalModels.soc()), windows, threads())) {
+            try {
+                val client = htp ?: EnvHtpClient(context.applicationContext).also { htp = it }
+                val result = EnvSoundRules.merge(pcm.size, windows.map { window ->
+                    val samples = if (windows.size == 1) pcm else pcm.copyOfRange(window.first, window.last + 1)
+                    EnvHtpPolicy.scores(labelNames, client.run(samples))
+                })
+                if (!EnvHtpPolicy.needsReview(result)) {
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    metrics(0, 0, elapsed)
+                    timing("环境音 HTP 窗口=${windows.size} 总耗时=${elapsed}ms")
+                    return result
+                }
+                timing("环境音 HTP 过滤前复核")
+            } catch (failure: InterruptedException) {
+                Thread.currentThread().interrupt()
+                closeHtp()
+                throw failure
+            } catch (failure: Exception) {
+                htpFailed = true
+                closeHtp()
+                timing("环境音 HTP 不可用，回退 CPU " + failure.javaClass.simpleName)
+            } finally {
+                if (batch == 0) closeHtp()
+            }
+        }
         val tagger = retained ?: createTagger().also { if (batch > 0) retained = it }
         val loaded = android.os.SystemClock.elapsedRealtime()
         var prepareMs = 0L
         var inferenceMs = 0L
         try {
-            val scores = mutableMapOf<String,Float>()
-            for(window in EnvSoundRules.windows(pcm.size)) {
+            val scores = windows.map { window ->
                 val stream = tagger.createStream()
                 try {
                     val prepareAt = android.os.SystemClock.elapsedRealtime()
@@ -102,10 +142,10 @@ class EnvSoundModel(private val context: Context) {
                     val events = tagger.compute(stream, 527)
                     inferenceMs += android.os.SystemClock.elapsedRealtime() - inferAt
                     check(events.size == 527 && events.all { it.prob.isFinite() && it.prob in 0f..1f })
-                    events.forEach { scores[it.name] = maxOf(scores[it.name] ?: 0f, it.prob) }
+                    events.associate { it.name to it.prob }
                 } finally { stream.release() }
             }
-            return scores
+            return EnvSoundRules.merge(pcm.size, scores)
         } finally {
             if (batch == 0) tagger.release()
             metrics(loaded-started, prepareMs, inferenceMs)

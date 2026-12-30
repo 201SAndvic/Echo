@@ -19,7 +19,7 @@ internal fun localRecognizerConfig(backend: LocalBackend, language: LocalAsrLang
         tokens = File(dir, "tokens.txt").path,
         senseVoice = OfflineSenseVoiceModelConfig(model = File(dir, spec.modelName).path, language = language.code,
             useInverseTextNormalization = true, qnnConfig = if (backend == LocalBackend.Npu)
-                QnnConfig(backendLib = "$libs/libQnnHtp.so", systemLib = "$libs/libQnnSystem.so", contextBinary = File(dir, "model.bin").path)
+                QnnConfig(backendLib = "$libs/libQnnHtp.so", systemLib = "$libs/libQnnSystem.so", contextBinary = File(dir, spec.modelName).path)
             else QnnConfig())))
 
 /** Zipformer 的分词可能在每个汉字前带空格。按最终文本对齐，保留中英混排与逐词时间。 */

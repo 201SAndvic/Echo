@@ -202,4 +202,89 @@ class BackupArchiveTest {
         } finally { restored.close(); dir.deleteRecursively() }
     }
 
+    @Test fun encryptedMoveRestoresOnlyPresentRecordingsAndChecksPassphrase() = runBlocking {
+        val dir = File(context.filesDir,"segments").apply { mkdirs() }
+        val source = File(dir,"before.ogg").apply { writeText("synthetic-voice") }
+        for (i in 1L..2L) db.capture().segment(app.resound.data.SegmentEntity(id=i,startAt=i*1000,
+            endAt=i*1000+500,sourceId="mic",path=if(i==1L)source.path else File(dir,"missing.ogg").path,
+            sizeBytes=source.length(),status="Done",localAudio=1))
+        val prefs = context.getSharedPreferences("echo-asr-extra",0)
+        prefs.edit().putBoolean("parallel",true).commit()
+        val clips=app.resound.voiceprint.SampleAudioStore(app.resound.voiceprint.SampleAudioStore.directory(context))
+        val sid=db.voiceprint().saveSample(app.resound.data.VoiceprintSampleEntity(
+            source="enroll",sourceLineId=null,segmentId=null,groupKey=null,vector=ByteArray(768),durationMillis=2000,createdAt=1000))
+        clips.save("local-$sid",ShortArray(32000) { 1200 })
+        val pass="local-test-passphrase"
+        val (zip,info) = EchoTransfer.export(context,db,root,pass,true,{},{})
+        assertEquals(1,info.recordings)
+        assertEquals(1,info.missing)
+        assertFalse(zip.readBytes().toString(Charsets.ISO_8859_1).contains("synthetic-voice"))
+        fun read(password:String, expected:TransferInfo?=null):TransferInfo {
+            val work = File(root,java.util.UUID.randomUUID().toString()).apply { mkdirs() }
+            return EchoTransfer.read(context,db,work,zip.inputStream(),password,expected,{},{}) { core,prepare ->
+                check(expected!=null)
+                BackupRestore.restoreFile(context,core,db,closeDatabase=db::close,restartProcess={},prepareTransfer=prepare)
+            }
+        }
+        assertTrue(runCatching { read("bad-password") }.exceptionOrNull() is BackupFailure)
+        assertEquals(info,read(pass))
+        assertTrue(runCatching { read(pass,info.copy(digest="changed")) }.isFailure)
+        assertFalse(File(context.noBackupFilesDir,"backup-restore").exists())
+        prefs.edit().clear().commit()
+        source.delete()
+        clips.clear()
+        read(pass,info)
+        BackupRestore.applyPending(context)
+        val restored=CaptureDatabase.open(context)
+        try {
+            val segment=requireNotNull(restored.transcribe().segment(1))
+            assertNotNull(clips.file("local-$sid"))
+            assertEquals(1,segment.localAudio)
+            assertEquals("synthetic-voice",File(segment.path).readText())
+            assertEquals(-1,restored.transcribe().segment(2)?.localAudio)
+            assertTrue(prefs.getBoolean("parallel",false))
+        } finally { restored.close() }
+    }
+
+    @Test fun transferCanExcludeAudioAndRejectDamagedFiles() {
+        val source=File(context.filesDir,"segments/test.ogg").apply { parentFile!!.mkdirs(); writeText("audio") }
+        runBlocking { db.capture().segment(app.resound.data.SegmentEntity(id=3,startAt=3,endAt=4,
+            sourceId="mic",path=source.path,sizeBytes=source.length(),status="Done")) }
+        val (file,info)=EchoTransfer.export(context,db,root,"abcdefgh",false,{},{})
+        assertEquals(0,info.recordings)
+        assertFalse(info.included)
+        java.io.RandomAccessFile(file,"rw").use { it.setLength(it.length()-8) }
+        val failed=runCatching { EchoTransfer.read(context,db,root,file.inputStream(),"abcdefgh",null,{},{}) { _,_-> fail() } }
+        assertTrue(failed.exceptionOrNull() is BackupFailure)
+    }
+
+    @Test fun interruptedMediaSwapRollsBack() {
+        val dir=File(context.filesDir,"segments").apply { mkdirs() }
+        val old=File(dir,"old.ogg").apply { writeText("old") }
+        val incoming=File(root,"move/segments/new.ogg").apply { parentFile!!.mkdirs(); writeText("new") }
+        val journal=RestoreJournal(context)
+        db.close()
+        journal.prepare(true)
+        journal.installMedia(File(root,"move"))
+        assertFalse(old.exists())
+        assertTrue(File(dir,incoming.name).exists())
+        journal.rollback()
+        assertEquals("old",old.readText())
+        assertFalse(File(dir,incoming.name).exists())
+        journal.clear()
+    }
+
+    @Test fun upgradeRangeIncludesSkippedRevisionsOnly() {
+        assertEquals("2026.12.30-r3",app.resound.ui.settings.legacyEchoVersion(157))
+        assertEquals("2026.12.26-r10",app.resound.ui.settings.legacyEchoVersion(154))
+        assertNull(app.resound.ui.settings.legacyEchoVersion(158))
+        fun range(from:String?,to:String)=app.resound.ui.settings.changesSince(
+            listOf("2026.12.30-r11","2026.12.30-r10","2026.12.30-r9","2026.12.30","2026.12.19-r2")
+                .map { app.resound.update.ChangelogRules.Entry(it,null,"","") },from,to).map { it.version }
+        assertEquals(listOf("2026.12.30-r10","2026.12.30-r9"),range("2026.12.30-r2","2026.12.30-r10"))
+        assertEquals(listOf("2026.12.30"),range("2026.12.19-r2","2026.12.30"))
+        assertTrue(range("2026.12.30-r10","2026.12.30-r10").isEmpty())
+        assertTrue(range("2026.12.30-r10","2026.12.30-r9").isEmpty())
+        assertEquals(listOf("2026.12.30-r10"),range(null,"2026.12.30-r10"))
+    }
 }

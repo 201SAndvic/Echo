@@ -110,6 +110,7 @@ internal class PushTransport(private val client: OkHttpClient = OkHttpClient(), 
     private val folder = MarkdownFolderPush(http)
     override fun syncFolder(values: Map<String, String>, state: PushSyncState, files: Map<String, String>, category: Boolean,
                             now: Long, limit: Int, deleteWithin: Set<String>?): SyncBatch {
+        app.resound.location.PrivacyFence.guard()
         return classified(values) {
             val local = values["treeUri"] != null
             PushFields.validate(if (local) PushKind.LocalFolder else PushKind.MarkdownFolder, values)
@@ -234,6 +235,7 @@ internal class PushTransport(private val client: OkHttpClient = OkHttpClient(), 
 
     private suspend fun send(kind: PushKind, format: PushFormat, values: Map<String, String>, message: PushMessage, channelId: Long?): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            app.resound.location.PrivacyFence.guard()
             PushFields.validate(kind, values)
             when (kind) {
                 PushKind.Email -> { PushTrace.current()?.stage = "发送"; smtp.send(values, format, message) }

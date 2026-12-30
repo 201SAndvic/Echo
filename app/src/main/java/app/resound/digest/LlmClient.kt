@@ -42,20 +42,25 @@ enum class LlmError(val human: String, val retryable: Boolean) {
 /** 只用固定文案，不带服务端原文或请求内容，避免密钥、原话进日志。status 是 HTTP 状态码（0 = 没拿到），供模型检测分辨原因。 */
 /** [silent] 见 NetLlmException：超时前一个字都没输出。 */
 class LlmException(val type: LlmError, val status: Int = 0, val detail: String = type.human, val usage: LlmReply? = null, val truncated: Boolean = false,
-    val silent: Boolean = false, val officialError: OfficialError? = null, val diagnosis: ServiceErrorKind? = null) : Exception(detail) {
+    val silent: Boolean = false, val officialError: OfficialError? = null, val diagnosis: ServiceErrorKind? = null,
+    /** 见 NetLlmException：只给界面说明原因用 */ val received: String? = null) : Exception(detail) {
     companion object {
         const val TRUNCATED = "回答没写完就被截断了：模型思考太久，可在设置里关掉深度思考或换个模型"
     }
 }
 
+/** 界面靠它认出“点数用完”，换成带入口的说明；存在旧问答里的也认得 */
+internal const val OUT_OF_CREDITS = "官方整理服务点数不足"
+
 internal fun OfficialError.toLlmException(): LlmException {
     val type = if (needsUser || !retryable) LlmError.OfficialNeedsUser else LlmError.OfficialTemporary
     val detail = when (this) {
-        OfficialError.InsufficientCredits -> "官方整理服务点数不足"
+        OfficialError.InsufficientCredits -> OUT_OF_CREDITS
         OfficialError.DailyLimit -> "已达到官方整理服务每日用量上限"
         OfficialError.IdentityLost -> "找不到本机的官方服务密钥，请用恢复码找回或重新开通"
         OfficialError.IdentityUnavailable -> "暂时无法读取或保存本机官方服务身份，请稍后再试"
         OfficialError.WalletMoved -> "官方整理服务钱包已转移到其他设备"
+        OfficialError.DeviceRemoved -> "这台手机已从微信钱包移除"
         OfficialError.ProcessorsChanged -> "请确认官方整理服务的处理方名单"
         OfficialError.UpdateRequired -> "请更新Echo后再使用官方服务"
         OfficialError.WalletFrozen -> "官方整理服务钱包暂时暂停使用，请稍后再试"
@@ -65,6 +70,13 @@ internal fun OfficialError.toLlmException(): LlmException {
         else -> type.human
     }
     return LlmException(type, detail = detail, officialError = this)
+}
+
+/** 整理、重做没成时给界面看的原因：官方服务用固定说明；自己的模型第一行结论，第二行是服务的原话。只留在本机 */
+internal fun explain(e: LlmException, official: Boolean = false): String = when {
+    official || e.officialError != null -> e.detail
+    e.type == LlmError.Format && !e.truncated && e.received != null -> ServiceReply.notDigest(e.received)
+    else -> ServiceReply.withReason(e.detail, e.received)
 }
 
 data class LlmReply(val content: String, val promptTokens: Long, val completionTokens: Long, val actualModel: String? = null, val diagnostics: LlmResponseTrace? = null, val reasoningChars: Int = 0, val cachedTokens: Long = 0)
@@ -82,6 +94,7 @@ class LlmClient(
     internal val officialLlm: OfficialLlm? = null,
 ) {
     private suspend fun network(preset: LlmPreset, json: Boolean = false): io.ktor.client.HttpClient {
+        app.resound.location.PrivacyFence.guard()
         if (preset.baseUrl.isBlank() || preset.model.isBlank()) throw LlmException(LlmError.Format)
         return androidNetwork(http.newBuilder().followRedirects(false).followSslRedirects(false)
             .connectTimeout(if (json) 15 else 10, TimeUnit.SECONDS).apply {
@@ -103,7 +116,7 @@ class LlmClient(
     private fun error(e: NetLlmException, official: Boolean = false): LlmException {
         val type = LlmError.valueOf(e.type.name)
         return LlmException(type, e.status, e.detail ?: type.human, e.usage?.let { if (official) LlmReply(it.content, 0, 0) else LlmReply(it.content, it.promptTokens, it.completionTokens, cachedTokens = it.cachedTokens) },
-            e.truncated, e.silent, e.officialError, e.diagnosis)
+            e.truncated, e.silent, e.officialError, e.diagnosis, e.received)
     }
     private fun safeError(e: Throwable, official: Boolean = false) = when (e) {
         is OfficialException -> e.error.toLlmException()
@@ -140,6 +153,7 @@ class LlmClient(
         jsonRequest(preset, key, system, user, thinking = false, probe = true)
     private suspend fun jsonRequest(preset: LlmPreset, key: String, system: String, user: String, thinking: Boolean, probe: Boolean,
                                     onReply: suspend (LlmReply) -> Unit = {}): LlmReply = withContext(Dispatchers.IO) {
+        app.resound.location.PrivacyFence.guard()
         val t = kotlin.coroutines.coroutineContext[LlmResponseTrace]
             ?: runCatching { diagnostics?.start("其他/模型检测", preset) }.onFailure {
                 FailureNotes.record("digest/LlmClient.kt:72", it)
@@ -176,6 +190,7 @@ class LlmClient(
     }
     suspend fun streamChat(preset: LlmPreset, key: String, messages: JSONArray, tools: JSONArray,
         onText: (String) -> Unit, onUsage: (Long, Long) -> Unit, allowTools: Boolean = true, onCached: (Long) -> Unit = {}): LlmStreamReply {
+        app.resound.location.PrivacyFence.guard()
         val t = kotlin.coroutines.coroutineContext[LlmResponseTrace]
             ?: runCatching { diagnostics?.start("其他/模型检测", preset) }.onFailure {
                 FailureNotes.record("digest/LlmClient.kt:87", it)

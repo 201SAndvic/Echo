@@ -9,6 +9,13 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class DriverCatalog143Test {
+    @Test fun recorderKeepsFileControlsAndOffersLiveInput() {
+        val recorder = DriverCatalog.registered().single { it.driver.meta.id == "sonicloud" }
+        assertTrue(recorder.liveInput && recorder.autoSync && recorder.pickFiles)
+        assertTrue(recorder.separateLiveAndFiles)
+        assertFalse(recorder.archive)
+    }
+
     @Test fun packetFileBecomesValidStereoOggWithOriginalBytes() {
         val raw=File.createTempFile("driver-opus",".part"); val ogg=File.createTempFile("driver-opus",".ogg")
         try {
@@ -32,6 +39,20 @@ class DriverCatalog143Test {
                 pages++; at+=page.size
             }
             assertEquals(3,pages)
+        } finally { raw.delete(); ogg.delete() }
+    }
+
+    /** 录音卡每包 40 字节、单声道；结尾不满一包的零头不要，已经是 WAV 的不动 */
+    @Test fun cardPacketsBecomeMonoOgg() {
+        val raw=File.createTempFile("card-opus",".part"); val ogg=File.createTempFile("card-opus",".ogg")
+        try {
+            raw.writeBytes(ByteArray(40*60+13) { if (it % 40 == 0) 0x48 else 1 })
+            assertTrue(DriverCatalog.encode("sonicloud",raw,ogg))
+            val bytes=ogg.readBytes(); assertEquals(1,bytes[28+9].toInt())
+            val last=String(bytes,Charsets.ISO_8859_1).lastIndexOf("OggS")
+            assertEquals(4,bytes[last+5].toInt()); assertEquals(60*960L,ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getLong(last+6))
+            raw.writeBytes("RIFF1234WAVE".toByteArray()); assertFalse(DriverCatalog.encode("sonicloud",raw,ogg))
+            System.getenv("CARD_OPUS")?.let { assertTrue(DriverCatalog.encode("sonicloud",File(it),File("$it.ogg"))) }
         } finally { raw.delete(); ogg.delete() }
     }
 }

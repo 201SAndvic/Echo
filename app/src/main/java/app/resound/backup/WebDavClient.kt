@@ -35,7 +35,7 @@ internal fun backupError(e: Exception): BackupFailure {
         noSpace -> 1 to "手机存储空间不够，清理出一些空间后再备份"
         causes.any { it is android.database.sqlite.SQLiteException } -> 2 to "读取本机资料时出错，请稍后再试"
         causes.any { it is java.security.GeneralSecurityException } -> 3 to "加密或解密备份时出错，请确认备份口令没有改过"
-        causes.any { it is org.json.JSONException } -> 4 to "网盘上的备份文件读不懂，可能已损坏或来自更新版本的涛声"
+        causes.any { it is org.json.JSONException } -> 4 to "网盘上的备份文件读不懂，可能已损坏或来自更新版本的Echo"
         else -> 9 to "备份时遇到意外错误，请再试一次；仍不行就在设置里导出问题记录发给我们"
     }
     val frame = e.stackTrace.firstOrNull { it.className.startsWith("app.resound") }
@@ -82,7 +82,7 @@ internal class WebDavClient(
         val request = Request.Builder().url(target).header("Authorization", auth).method(method, body)
         headers.forEach { (key, value) -> request.header(key, value) }
         val call = request.build()
-        fun send(): Response { budget?.request(); return client.newCall(call).execute() }
+        fun send(): Response { app.resound.location.PrivacyFence.guard(); budget?.request(); return client.newCall(call).execute() }
         var response = send()
         if (response.code == 503) {
             response.close()

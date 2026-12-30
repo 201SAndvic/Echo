@@ -46,8 +46,11 @@ object PreferenceBackupPolicy {
     )
     val excluded = mapOf(
         "calendar-links" to "待办与手机日历日程的对应关系，日程编号只在本机日历有效，不备份；恢复备份时清空",
+        "official-snapshots" to "官方服务页上次看到的余额等显示缓存，打开页面会重新查询，不备份",
         "official-run-names" to "额度明细里的自定义技能名只留在本机，不备份",
         "official-device" to "官方设备的正式、待确认及归档记录绑定本机密钥，均不备份",
+        "claw-secure" to "微信配对凭据和消息接收进度仅在本机有效，换机需重新配对",
+        "official-credit-gate" to "本机点数停用状态与本机句子编号，换手机后不适用",
         "official-strategy" to "官方签名策略、本机版本历史与待发匿名回报，不备份",
         "official-config" to "官方服务发现的签名缓存，启动时重新拉取，不备份",
         "official-settings" to "官方服务的处理方同意、点数兜底与官方转写开关，换机后需重新确认，不备份",
@@ -66,22 +69,26 @@ object PreferenceBackupPolicy {
         "backup-diagnostics" to "本机备份诊断",
         "nutstore-requests" to "坚果云请求额度和冷却时间，属于本机运行状态",
         "folder-import-problems" to "卡 210：文件夹录音转写失败的诊断行（不含文件名），只进问题记录，不备份",
+        "harmony-import" to "卡 342：在卓易通里是否成功选过录音，只决定要不要再提示入口，换手机应重新提示，不备份",
         "diary-sync" to "日记上传失败状态",
         "digest-state" to "进行中整理和防重复付费状态，不属于用户设置",
         "export-jobs" to "导出任务队列及进度",
         "export-speeds" to "本机导出测速缓存",
         "home-notices" to "本机后台受限提示的关闭时间，与当前手机诊断绑定",
         "imports" to "导入任务及本机路径队列",
+        "hiai-graphs" to "仅当前设备与系统版本有效的麒麟推理自检结果",
         "local-asr-process" to "本机识别进程连接和诊断",
         "llm-diagnostics" to "模型调用诊断和最近异常",
         "service-diagnostics" to "服务商近期失败结论与本机官方设备身份状态统计，不备份",
         "phone-reminders" to "手机提醒去重和发送状态",
         "pipeline-runs" to "自动转写/整理每轮执行记录（诊断）",
+        "review-schedule" to "每日回顾最近一次调度时间与重试状态（本机诊断）",
         "pipeline-schedule" to "流水线到期/重试状态，属于本机运行状态",
         "pipeline-times" to "流水线和片段诊断记录",
         "platform" to "平台 KeyValueStore 预留；当前没有用户配置键，今后使用需重新审查",
         "privacy-spool" to "待删除录音的本机路径暂存",
         "problem-reports" to "本机闪退提示已读标记",
+        "exit-records" to "本机进程退出记录",
         "push-retries" to "发送失败的发件箱队列，恢复后不能重发旧消息",
         "recording-pack" to "录音打包任务及本机 URI",
         "redo-jobs" to "重做任务和执行进度",
@@ -137,6 +144,7 @@ object PreferenceBackupPolicy {
             "app-update" -> key in setOf("autoOff", "previewChannel", "skipVersion", "laterVersion", "laterUntil")
             "backup" -> !key.startsWith("base-") && key !in setOf(
                 "lastAt", "lastBytes", "count", "error", "localLastAt", "localLastBytes", "localCount", "localError", "localFolderError",
+                "restoreJustCompleted",
             )
             "local-asr" -> key !in setOf("actual", "npuCheck") && !key.startsWith("download-")
             "llm-balance" -> !key.startsWith("cached") && !key.startsWith("alerted")

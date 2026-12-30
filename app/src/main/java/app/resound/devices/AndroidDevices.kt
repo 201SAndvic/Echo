@@ -58,8 +58,9 @@ internal class AndroidDeviceBond(private val context: Context) {
     }
     suspend fun pair(address: String, bond: Boolean) {
         permission(false)
+        if (!bond) return
         val device = requireNotNull(adapter?.takeIf { it.isEnabled }).getRemoteDevice(address)
-        if (!bond || device.bondState == BluetoothDevice.BOND_BONDED) return
+        if (device.bondState == BluetoothDevice.BOND_BONDED) return
         if (device.bondState != BluetoothDevice.BOND_BONDING) check(device.createBond()) { "系统拒绝配对" }
         withTimeout(30_000) {
             do { delay(250) } while (device.bondState == BluetoothDevice.BOND_BONDING)
@@ -91,9 +92,12 @@ internal fun createDevices(app: ResoundApp, cards: DeviceCards): DeviceInputs {
             android.util.Log.i("ResoundDeviceTransfer","phase=${value.phase} received=${value.receivedBytes} total=${value.totalBytes}")
         transferDetails.update { it + (address to value) }
     }
-    return DeviceInputs(cards, AndroidPairedDeviceStore(app.getSharedPreferences("devices", Context.MODE_PRIVATE)),
-        platform.repository, { address, card -> platform.connector { card.link.mtu }.connect(address) },
-        platform.toolbox, platform.clock, platform.extras, { platform.bluetooth.scan() },
+    val paired = AndroidPairedDeviceStore(app.getSharedPreferences("devices", Context.MODE_PRIVATE))
+    val routes = BleRoutes(registered, paired, platform.repository, platform.clock::monotonicMillis, platform.bluetooth::results)
+    return DeviceInputs(cards, paired, platform.repository, { address, card ->
+        val peer = routes.resolve(address, card.id)
+        platform.connector(peer) { card.link.mtu }.connect(address)
+    }, platform.toolbox, platform.clock, platform.extras, routes::scan,
         AndroidDeviceBond(app)::pair, AndroidDevicePlatform::legacyIdentity, app.scope, plugins,
         onLinked = { row, card, link, start, end, offset, progress ->
             val sync = syncs.getOrPut(row.address) { DeviceSync(row.address, File(app.filesDir, "device-sync/downloads"),
@@ -110,24 +114,49 @@ internal fun createDevices(app: ResoundApp, cards: DeviceCards): DeviceInputs {
                 "device_link 设备 $label 收包=${stats.received} 丢包=${stats.lost} 校验失败=${stats.crcFailures} 解码失败=${stats.decodeFailures}")
         }, registered = registered, extrasFor = platform::extrasFor, transferDetails = transferDetails,
         fileNetworkStates = platform.fileNetworkStates,archives = archives,
-        scheduleManual = { address,ids -> DeviceSyncScheduler.enqueue(app,address,ids) },
+        scheduleManual = { address,ids,quiet -> DeviceSyncScheduler.enqueue(app,address,ids,quiet) },
         cancelManual = { address -> DeviceSyncScheduler.cancel(app,address) },
+        synced = { address,files -> syncedFiles(app.database.deviceSync().rows(address),files) },
         onDriverLinked = { row, connection, link, manual, selectedIds, progress ->
             val auto = connection.settings?.schema()?.firstOrNull { it.key == "autoSync" }?.value as? SettingValue.Bool
             if (manual || auto?.value != false) {
                 val files = connection.files
-                if (files != null) {
+                val registration = registered.first { it.driver.meta.id == row.cardId }
+                if (files != null && files.caps.sequential) {
+                    app.segmentFiles.awaitReady()
+                    var at = 0; var expected: Int? = null
+                    val failed = DeviceOneByOneSync(row.address,row.cardId,files,app.database,archives::allowsSource,
+                        position = { position,total -> at = position; expected = total }) { adapter,file ->
+                        DeviceSync(row.address,File(app.filesDir,"device-sync/downloads"),app.database,listOf(adapter),ingest,
+                            elapsedMillis = platform.clock::monotonicMillis,
+                            onDetail = { if (it.phase !in setOf(DeviceSyncPhase.Waiting,DeviceSyncPhase.Listing,DeviceSyncPhase.Completed))
+                                detail(row.address,it.copy(position = at,expected = expected)) },
+                            mayImportSource = archives::allowsSource)
+                            .importSelected(registration.transport.copy(filePlugin = adapter.id),link,row.clockOffset,setOf(file.id))
+                    }.also { detail(row.address,DeviceSyncDetail(DeviceSyncPhase.Listing)) }.run()
+                    detail(row.address,DeviceSyncDetail(if (failed == 0) DeviceSyncPhase.Completed else DeviceSyncPhase.Failed,doneTasks = at-failed))
+                    check(failed == 0) { "有录音没能导入，设备里还留着" }
+                } else if (files != null) {
                     val adapter = DriverFileAdapter(row.cardId, files)
-                    val listed = adapter.list(link).filter { selectedIds == null || it.id in selectedIds }
+                    // 有起点的设备（卡里可能存着几百小时旧录音）只自动取起点以后的，加上用户挑过、还没传完的
+                    val from = files.autoFrom()
+                    val unfinished = if (from == null) emptySet() else app.database.deviceSync().rows(row.address).filter { !it.imported }.map { it.fileId }.toSet()
+                    val listed = filesToSync(adapter.list(link),selectedIds,from,unfinished)
+                    val wanted = selectedIds ?: if (from == null) null else listed.map { it.id }.toSet()
+                    if (wanted != null && listed.isEmpty() && registration.autoSync) {
+                        detail(row.address,DeviceSyncDetail(DeviceSyncPhase.Completed)); return@DeviceInputs
+                    }
                     val selection = platform.repository.selections().first { it.platformHandle == row.address }
                     val storeKey = selection.deviceId?.let { "id:${it.value}" } ?: "handle:${row.address}"
                     val driverStore = platform.repository.store(selection.driverId,storeKey)
                     app.segmentFiles.awaitReady()
-                    for (file in listed) {
+                    if (registration.liveInput) for (file in listed) {
+                        // 卡内转码的 WAV 时间轴未校准，无法确认和实时裸帧一一对应时，保留整份。
+                        if (registration.separateLiveAndFiles && file.format != FileFormat.Opus) continue
                         val covered = adapter.original(file).liveCovered + recoverDriverCoverage(app.database,File(app.filesDir,"segment-spool"),file,driverStore)
                         seedLiveCoverage(app.database,row.address,file,covered)
                     }
-                    val card = registered.first { it.driver.meta.id == row.cardId }.transport.copy(filePlugin = adapter.id)
+                    val card = registration.transport.copy(filePlugin = adapter.id)
                     val sync = DeviceSync(row.address,File(app.filesDir,"device-sync/downloads"),app.database,listOf(adapter),
                         ingest = { source,file,slice,key ->
                             val converted = File(app.cacheDir,"device-import-$key.ogg")
@@ -139,19 +168,20 @@ internal fun createDevices(app: ResoundApp, cards: DeviceCards): DeviceInputs {
                                 } else ingest(source,file,slice,key)
                             } finally { converted.delete() }
                         },newestFirst=connection.policy.newestFirst,elapsedMillis=platform.clock::monotonicMillis,
-                        onDetail = { detail(row.address,it) },
-                        onVerifiedSource = { file,source,hash -> archives.archive(row.cardId,connection.identity.id.value,row.address,file,source,hash) },
+                        onDetail = { detail(row.address,if (!registration.autoSync || it.tasks == 0) it
+                            else it.copy(position = (it.doneTasks+1).coerceAtMost(it.tasks),expected = it.tasks)) },
+                        onVerifiedSource = { file,source,hash -> if (registration.archive) archives.archive(row.cardId,connection.identity.id.value,row.address,file,source,hash) },
                         onImportedSource = { file -> archives.refreshImports(connection.identity.id.value,file.id) },
-                        needsArchive = { file -> archives.needsArchive(connection.identity.id.value,file) },
+                        needsArchive = { file -> registration.archive && archives.needsArchive(connection.identity.id.value,file) },
                         mayImportSource = archives::allowsSource)
                     coroutineScope {
                         val observer = launch { sync.progress.collect(progress) }
                         try {
-                            if (selectedIds == null) sync.importAll(card,link,row.clockOffset)
-                            else sync.importSelected(card,link,row.clockOffset,selectedIds)
+                            if (wanted == null) sync.importAll(card,link,row.clockOffset)
+                            else sync.importSelected(card,link,row.clockOffset,wanted)
                             check(app.database.deviceSync().rows(row.address).none { !it.imported &&
-                                (selectedIds == null || it.fileId in selectedIds) }) { "设备文件尚未完成导入" }
-                            if (platform.fileNetworkStates.value[row.address]?.phase != LocalFileNetworkPhase.Transferring)
+                                (wanted == null || it.fileId in wanted) }) { "设备文件尚未完成导入" }
+                            if (registration.archive && platform.fileNetworkStates.value[row.address]?.phase != LocalFileNetworkPhase.Transferring)
                                 archives.cleanup(connection,selectedIds = selectedIds?.let { ids -> archives.records.value.filter {
                                     it.deviceIdentity == connection.identity.id.value && it.fileId in ids }.map { it.id }.toSet() })
                         }

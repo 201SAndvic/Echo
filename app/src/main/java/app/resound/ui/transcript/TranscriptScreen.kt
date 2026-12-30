@@ -63,6 +63,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -156,7 +157,10 @@ fun TranscriptScreen(
     val hasKey by settings.ready.collectAsStateWithLifecycle()
     val realtime = (settings as? AndroidTranscribeSettings)?.realtime?.collectAsStateWithLifecycle()?.value == true
     val local = (settings as? AndroidTranscribeSettings)?.source?.collectAsStateWithLifecycle()?.value == TranscribeSource.Local
-    var settingsOpen by remember { mutableStateOf(false) }
+    val officialOn = AppGraph.officialSettings?.cloudAsrEnabled?.collectAsStateWithLifecycle()?.value == true
+    val activeSource = (settings as? AndroidTranscribeSettings)?.source?.collectAsStateWithLifecycle()?.value
+    var showPolicy by remember(activeSource, officialOn) { mutableStateOf(false) }
+    val navigation = rememberCoroutineScope()
     // 多选（和首页同一套：长按进入、点选、选到这儿）；换一天就重置
     val selection = remember(date) { app.resound.ui.today.TimelineSelection() }
     val order = remember(segments) { segments.orEmpty().map { it.segmentId } }
@@ -214,6 +218,16 @@ fun TranscriptScreen(
     var deleting by remember { mutableStateOf<List<Long>?>(null) }
     var retranscribing by remember { mutableStateOf<List<Long>?>(null) }
     retranscribing?.let { ids -> app.resound.ui.redo.RedoSheet(segmentIds = ids) { retranscribing = null } }
+    val dayMarks = if (AppGraph.isMarksReady) {
+        val zone = java.time.ZoneId.systemDefault()
+        val start = date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val until = remember(end, segments) {
+            maxOf(end, segments.orEmpty().maxOfOrNull { it.endAt } ?: end) + app.resound.marks.MARK_GRACE_MS + 1
+        }
+        key(start) { observeLineMarks(start, until) }
+    } else emptyList()
+    val marksByLine = remember(dayMarks) { dayMarks.filter { it.lineId != null }.groupBy { it.lineId } }
     val chosen = segments.orEmpty().filter { it.segmentId in selection.ids }.sortedBy { it.startAt }
     Box(Modifier.fillMaxSize().background(c.background).onGloballyPositioned { boxTop = it.boundsInRoot().top }) {
     LazyColumn(
@@ -224,10 +238,13 @@ fun TranscriptScreen(
         verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
         item {
-            QueueCard(repo, hasKey, realtime, local, settingsShown = true, footer = {
+            QueueCard(repo, hasKey, realtime, local, activeSource?.takeUnless { it.canRunOffline || officialOn }, footer = {
                 if (app.resound.AppGraph.isUsageReady) app.resound.ui.settings.AsrUsageRow(app.resound.AppGraph.usage)
                 // 卡 210：原声保留、录音包挪到“录音管理 → 录音存放”
-            }) { settingsOpen = !settingsOpen }
+            }) {
+                showPolicy = true
+                navigation.launch { listState.scrollToItem(1) }
+            }
         }
         item(key = "settings") { Box(Modifier.settingsAnchor("asr", "local-model", "asr-interval", "retry", "speakers")) { SettingsCard(settings) } }
         // 热词并进本页（原来是设置首页单独一行）
@@ -241,6 +258,9 @@ fun TranscriptScreen(
                     Text("${list.size} 段 · 已转 $done", style = RsType.caption, color = c.textTertiary)
                 }
             }) { DaySwitcher(dayOffset) { dayOffset = it } }
+            if (!selection.active) DayMarkList(date, dayMarks, list) { index ->
+                navigation.launch { listState.scrollToItem(segmentItemIndex(index)) }
+            }
             // 卡 219：最近一次重新转写，关掉任务后也能撤销
             app.resound.ui.redo.RedoUndoCard(transcribe = true, topGap = 12.dp)
             }
@@ -262,7 +282,7 @@ fun TranscriptScreen(
             }
         }
         items(list.orEmpty(), key = { it.segmentId }) { seg ->
-          androidx.compose.runtime.CompositionLocalProvider(LocalPlaySource provides PlaySource.Transcript(date)) {
+          androidx.compose.runtime.CompositionLocalProvider(LocalPlaySource provides PlaySource.Transcript(date), LocalLineMarks provides marksByLine) {
             val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
             val id = seg.segmentId
             SegmentCard(seg, Modifier.animateItem().then(if (selection.active) Modifier.trackRow(selection, id) else Modifier),
@@ -326,7 +346,7 @@ fun TranscriptScreen(
 // ---------- 队列状态 ----------
 
 @Composable
-private fun QueueCard(repo: TranscriptRepository, hasKey: Boolean, realtime: Boolean, local: Boolean, settingsShown: Boolean,
+private fun QueueCard(repo: TranscriptRepository, hasKey: Boolean, realtime: Boolean, local: Boolean, policySource: TranscribeSource?,
                       footer: @Composable () -> Unit = {}, onToggleSettings: () -> Unit) {
     val c = Rs.colors
     val q by repo.queue.collectAsStateWithLifecycle()
@@ -355,24 +375,23 @@ private fun QueueCard(repo: TranscriptRepository, hasKey: Boolean, realtime: Boo
                 Text(it, style = RsType.headline, color = c.text)
             }
             Spacer(Modifier.weight(1f))
-            // 11-12：转写设置在本页直接平铺，不再要点开
-            if (!settingsShown) Text(
-                "模型和转写设置",
-                style = RsType.subhead,
-                color = c.accent,
-                modifier = Modifier.springClick(onToggleSettings).padding(4.dp),
-            )
+
         }
         Spacer(Modifier.height(4.dp))
         Text(
             queueDetail(q, hasKey, realtime, now),
             style = RsType.subhead,
-            color = if (hasKey && q.lastError != null && !q.running) c.critical else c.textSecondary,
+            color = if (hasKey && q.lastError != null && q.lastError != app.resound.data.WAITING_FOR_ASR_SERVICE && !q.running) c.critical else c.textSecondary,
             modifier = Modifier.padding(start = 17.dp),
         )
         val fallback by app.resound.transcribe.LocalFallbackNotice.last.collectAsStateWithLifecycle()
         app.resound.transcribe.LocalFallbackNotice.text(fallback, now)?.let {
             Text(it, style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(start = 17.dp, top = 4.dp))
+        }
+        if (policySource != null && (q.lastError == app.resound.data.WAITING_FOR_ASR_SERVICE ||
+                (fallback?.source == policySource && app.resound.transcribe.LocalFallbackNotice.text(fallback, now) != null))) {
+            Text("调整转写策略 ›", style = RsType.subhead, color = c.accent,
+                modifier = Modifier.springClick(onToggleSettings).padding(start = 17.dp, top = 8.dp))
         }
         AnimatedVisibility(q.running) {
             ProgressSweep(Modifier.fillMaxWidth().padding(top = 14.dp).height(4.dp))
@@ -481,31 +500,63 @@ private fun SettingsCard(settings: TranscribeSettings) {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    // ① 转写服务
-    RsCard(Modifier.animateContentSize(), padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
-        CardTitle("转写服务")
-        if (advanced != null) {
-            val sources = TranscribeSource.displayOrder
-            Choice(sources, source, { it.title }, fill = true) { advanced.setSource(it) }
-            Divider()
-            if (local) {
-                LocalModelOptions(advanced)
-                if (ready) {
-                    Spacer(Modifier.height(14.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("测试本机模型", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
-                        Pill(if (testing) "测试中…" else "测试", filled = false) { runTest() }
-                    }
-                    Spacer(Modifier.height(6.dp)); status()
-                }
+    val parallel = advanced?.extra?.parallel?.collectAsStateWithLifecycle()?.value == true
+    if (advanced != null) {
+        RsCard(padding = PaddingValues(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("多服务同时转写", style = RsType.headline, color = c.text,
+                    modifier = Modifier.weight(1f))
+                Toggle(parallel, advanced.extra::setParallel)
             }
-            if (source == TranscribeSource.Custom) CustomTranscribeForm(advanced, hasKey, runTest, testing, status)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (parallel) "主服务和选中的服务会一起处理录音，包括积压录音。关闭后保留设置，已发出的请求会继续完成。"
+                else "选择本地或自定义。开启后，可以让手机、NAS 和电脑一起转写同一段录音。",
+                style = RsType.caption, color = c.textSecondary
+            )
         }
-        if (advanced != null && source == TranscribeSource.Custom) app.resound.ui.settings.TranscribeHeaders(source)
+    }
+    val primaryForm: @Composable () -> Unit = {
+        RsCard(Modifier.animateContentSize(), padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
+            CardTitle(if (parallel) "选择主服务" else "转写服务")
+            if (advanced != null) {
+                Choice(TranscribeSource.displayOrder, source, { it.title }, fill = true) { advanced.setSource(it) }
+                Divider()
+                if (local) {
+                    LocalModelOptions(advanced)
+                    if (ready) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("测试本机模型", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
+                            Pill(if (testing) "测试中…" else "测试", filled = false) { runTest() }
+                        }
+                        Spacer(Modifier.height(6.dp)); status()
+                    }
+                }
+                if (source == TranscribeSource.Custom) CustomTranscribeForm(advanced, hasKey, runTest, testing, status)
+            }
+            if (advanced != null && source == TranscribeSource.Custom) app.resound.ui.settings.TranscribeHeaders(source)
+        }
+        if (advanced != null && !local) CustomRetryCard(advanced)
+    }
+    if (parallel && advanced != null) {
+        ExtraPanel(advanced, local, primaryForm)
+    } else {
+        primaryForm()
     }
 
-    if (advanced != null && source == TranscribeSource.Custom) CustomRetryCard(advanced)
-
+    var showTools by remember { mutableStateOf(false) }
+    RsCard(padding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (local) "转写健康" else "转写健康与格式测试", style = RsType.body,
+                color = c.text, modifier = Modifier.weight(1f))
+            Pill(if (showTools) "收起" else "查看", filled = false) { showTools = !showTools }
+        }
+    }
+    if (showTools) {
+        HealthPanel()
+        if (advanced != null && !local) FormatPanel(advanced)
+    }
     // ② 什么时候转
     RsCard(padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
         CardTitle("什么时候转")
@@ -520,11 +571,11 @@ private fun SettingsCard(settings: TranscribeSettings) {
             else -> "每 $interval 分钟把攒下的录音转写一次。"
         }, style = RsType.caption, color = c.textTertiary)
         app.resound.ui.settings.RelatedSetting("多久整理成事件，另外设置", app.resound.ui.settings.SettingsPage.Model, "digest-timing")
-        if (!local) {
+        if (!local || parallel) {
             Divider()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("只在 WiFi 下转写", style = RsType.body, color = c.text)
+                    Text("仅在 Wi-Fi 下使用云端转写", style = RsType.body, color = c.text)
                     Text("关掉后用流量也会上传，每小时录音约 10 MB", style = RsType.caption, color = c.textSecondary)
                 }
                 Toggle(wifiOnly) { settings.setWifiOnly(it) }
@@ -536,6 +587,85 @@ private fun SettingsCard(settings: TranscribeSettings) {
     if (app.resound.AppGraph.isAsrSpeedReady) RsCard(Modifier.animateContentSize(), padding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)) {
         SpeakerOptions(leadingDivider = false)
     }
+    }
+}
+
+@Composable
+internal fun AdvancedTranscription(advanced: AndroidTranscribeSettings, source: TranscribeSource,
+                                   showPolicy: Boolean = false, shown: () -> Unit = {}) {
+    val c = Rs.colors
+    var open by remember(source) { mutableStateOf(false) }
+    val target = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    LaunchedEffect(showPolicy) {
+        if (showPolicy) {
+            open = true
+            androidx.compose.runtime.withFrameNanos { }
+            target.bringIntoView()
+            shown()
+        }
+    }
+    val policy = remember(source, advanced) { advanced.localPolicy(source) }
+    val useLocal by policy.collectAsStateWithLifecycle()
+    val extra by advanced.doubaoFallback.collectAsStateWithLifecycle()
+    val speaker by advanced.customSpeakerFormat.collectAsStateWithLifecycle()
+    val api by advanced.customApi.collectAsStateWithLifecycle()
+    val showFormat = source == TranscribeSource.Custom && api != app.resound.transcribe.CustomAsrApi.Qwen
+    val adjusted = !useLocal || (source == TranscribeSource.Doubao && extra) ||
+        (showFormat && speaker == app.resound.transcribe.CustomSpeakerFormat.Diarized) ||
+        remember(source, open) { runCatching { advanced.headers(source.name).isNotEmpty() }.getOrDefault(true) }
+    Divider()
+    Row(Modifier.fillMaxWidth().springClick { open = !open }.padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("高级设置", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
+        if (adjusted) Text("已调整  ", style = RsType.caption, color = c.textSecondary)
+        Text(if (open) "收起 ⌃" else "展开 ⌄", style = RsType.subhead, color = c.accent)
+    }
+    if (!open) return
+    Text("云端转写不可用时", style = RsType.body, color = c.text, modifier = Modifier.bringIntoViewRequester(target))
+    for (auto in listOf(true, false)) {
+        Row(Modifier.fillMaxWidth().selectable(useLocal == auto, role = androidx.compose.ui.semantics.Role.RadioButton) {
+            advanced.setLocalPolicy(source, auto)
+        }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.material3.RadioButton(selected = useLocal == auto, onClick = null)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (auto) "自动使用本机转写（推荐）" else "等待云端恢复", style = RsType.body, color = c.text)
+                Text(if (auto) "断网或不允许上传时也能转写，可能增加耗电。恢复后新录音切回云端。"
+                    else "只用指定服务。连接恢复后自动补转仍保留的录音。", style = RsType.caption, color = c.textSecondary)
+            }
+        }
+    }
+    if (useLocal && !advanced.ready(TranscribeSource.Local))
+        Text("本机模型尚未就绪，可在「本地」中准备。准备好前会等待云端恢复。", style = RsType.caption, color = c.textSecondary)
+    if (showFormat) {
+        Divider()
+        val diarized = speaker == app.resound.transcribe.CustomSpeakerFormat.Diarized
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("说话人返回格式", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
+            app.resound.ui.skills.Segments(listOf("自动", "分说话人"), if (diarized) 1 else 0) {
+                advanced.setCustomSpeakerFormat(if (it == 1) app.resound.transcribe.CustomSpeakerFormat.Diarized else app.resound.transcribe.CustomSpeakerFormat.Auto)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(if (diarized) "要 diarized_json 格式，需模型支持（如 OpenAI 的 gpt-4o-transcribe-diarize），不支持时会提示改回自动。热词另放在 definition 字段，服务不认会自动不带。"
+            else "按服务默认格式返回；多数模型只出文字，带逐句时间。", style = RsType.caption, color = c.textTertiary)
+    }
+    app.resound.ui.settings.TranscribeHeaders(source)
+    if (source == TranscribeSource.Doubao) {
+        val enabled = extra
+        val description = when {
+            !enabled -> "远处、小声的话豆包常整段不出字。开着就把这段交给「自定义」里配好的服务（如千问）再转一次，补的那次另算费用"
+            advanced.hasCustomFallbackTarget() -> "已开：豆包没出字的段会再交给自定义服务转一次，补的那次另算费用"
+            else -> "已开，但「自定义」还没填好地址和模型，暂时不会补"
+        }
+        Divider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("豆包没听出字时用自定义服务补", style = RsType.body, color = c.text)
+                Text(description, style = RsType.caption, color = c.textSecondary)
+            }
+            Toggle(enabled, advanced::setDoubaoFallback)
+        }
     }
 }
 
@@ -585,6 +715,7 @@ internal fun LocalModelOptions(settings: AndroidTranscribeSettings) {
         }
         val modes = if (supported && model == LocalModel.SenseVoice) LocalBackend.entries.toList() else listOf(LocalBackend.Cpu)
         modes.forEach { mode -> DownloadModelRow(settings, model, mode) }
+        if (model == LocalModel.SenseVoice && supported && !LocalModels.bundled) ShortModelRow(settings)
     }
     Spacer(Modifier.height(12.dp))
     Text("下载来源 · ${LocalModels.releaseSource}", style = RsType.caption, color = c.textTertiary)
@@ -593,6 +724,40 @@ internal fun LocalModelOptions(settings: AndroidTranscribeSettings) {
         if (supported) Choice(LocalBackend.entries.toList(), backend, { it.title }, onSelect = settings::setBackend)
     }
     Text(actual, style = RsType.caption, color = c.accent)
+}
+
+@Composable
+private fun ShortModelRow(settings: AndroidTranscribeSettings) {
+    val context = LocalContext.current
+    val c = Rs.colors
+    val base = LocalModels.npu
+    val profile = app.resound.transcribe.local.ShortSpeech.forDevice(LocalModels.soc(), base) ?: return
+    val revision by settings.modelRevision.collectAsStateWithLifecycle()
+    val work by remember(context) {
+        LocalModels.downloadActive(context, LocalModels.SHORT_WORK)
+    }.collectAsStateWithLifecycle(null)
+    val installed = remember(revision, work) { profile.ready(LocalModels.directory(context, base), base) }
+    val prerequisites = remember(revision, work) {
+        settings.modelReady(LocalBackend.Cpu) && settings.modelReady(LocalBackend.Npu)
+    }
+    val status = remember(revision, work) {
+        context.getSharedPreferences("local-asr", 0).getString("download-Short", null)
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text("NPU 短句加速", style = RsType.subhead, color = c.text)
+            Text(when {
+                installed -> "已就绪，长录音仍使用原模型"
+                !prerequisites -> "先下载上面的 CPU 和 NPU 模型"
+                work != null -> downloadLine(status.orEmpty(), work)
+                status != null && status.contains("失败") -> status
+                else -> "可选，从 ModelScope 下载约 202 MB，需预留 650 MB"
+            }, style = RsType.caption, color = c.textSecondary)
+        }
+        if (!installed && prerequisites && work == null) {
+            Pill("下载", filled = false) { LocalModels.enqueueShort(context) }
+        }
+    }
 }
 
 @Composable
@@ -625,9 +790,9 @@ private fun DownloadModelRow(settings: AndroidTranscribeSettings, model: LocalMo
 /** 进度文字只在任务真的在跑时才可信；排队时说明在等什么，没任务时把过时的“下载 45%”改成可重试 */
 internal fun downloadLine(status: String, work: androidx.work.WorkInfo.State?): String = when (work) {
     androidx.work.WorkInfo.State.RUNNING -> status
-    androidx.work.WorkInfo.State.ENQUEUED -> if (status.startsWith("下载中断")) status else "排队中：等网络连上后开始，或点重试"
+    androidx.work.WorkInfo.State.ENQUEUED -> if (LocalModels.bundled) "等待准备" else if (status.startsWith("下载中断")) status else "排队中：等网络连上后开始，或点重试"
     androidx.work.WorkInfo.State.BLOCKED -> "排队中"
-    else -> if (status.startsWith("下载 ") || status.startsWith("连接") || status.startsWith("校验") || status.startsWith("解压"))
+    else -> if (LocalModels.bundled) (if (status.contains("失败") || status.contains("不足")) status else "待准备") else if (status.startsWith("下载 ") || status.startsWith("连接") || status.startsWith("校验") || status.startsWith("解压"))
         "下载中断（${status.substringAfter("下载 ").substringBefore(" ·")}），点重试接着下" else status
 }
 
@@ -822,6 +987,7 @@ internal fun SegmentCard(seg: SegmentTranscript, modifier: Modifier, realtime: B
                 TranscriptStatus.Quiet -> FailedActions(seg.error ?: "多次转写失败", retry = if (seg.audioAvailable) onRetry else null, onDelete = onDelete)
             }
         }
+        ComparisonView(seg)
         footer?.let { Spacer(Modifier.height(10.dp)); it() }
     }
     // 多选时整张卡盖一层：点 = 勾选，长按 = 选到这段（原话里的点按播放暂停）
@@ -929,6 +1095,12 @@ private fun FailedActions(reason: String, retry: (() -> Unit)?, onDelete: () -> 
     LaunchedEffect(armed) { if (armed) { delay(3000); armed = false } }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Note(reason, modifier = Modifier.weight(1f))
+        // 转写失败可以直接反馈，错误编号（若有）一并带上
+        if (app.resound.AppGraph.feedback != null) {
+            Text("反馈", style = RsType.subhead, color = c.accent, maxLines = 1, modifier = Modifier.springClick {
+                app.resound.ui.settings.FeedbackNav.open("transcribe", Regex("E-[0-9A-Z]{8}|L-[0-9A-HJKMNP-TV-Z]{6}").find(reason)?.value)
+            }.padding(horizontal = 8.dp, vertical = 8.dp))
+        }
         if (retry != null) { Pill("重试", filled = false, onClick = retry); Spacer(Modifier.width(8.dp)) }
         Text(if (armed) "确认删除" else "删除", style = RsType.subhead.copy(fontWeight = FontWeight.Medium),
             color = if (armed) Color.White else c.critical,
@@ -974,6 +1146,10 @@ fun SpeakerLines(lines: List<TranscriptLine>, playlist: List<TranscriptLine> = l
     }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val multi = lines.mapNotNull { it.speakerKey() }.distinct().size > 1
+    val marks = LocalLineMarks.current ?: if (AppGraph.isMarksReady && lines.isNotEmpty()) {
+        val observed = observeLineMarks(lines.minOf { it.startAt }, lines.maxOf { it.endAt } + app.resound.marks.MARK_GRACE_MS + 1)
+        remember(observed) { observed.groupBy { it.lineId } }
+    } else emptyMap()
     var menuFor by remember { mutableStateOf<Long?>(null) }
     var assignFor by remember { mutableStateOf<Long?>(null) }
     var hotwordFrom by remember { mutableStateOf<String?>(null) }
@@ -1081,6 +1257,11 @@ fun SpeakerLines(lines: List<TranscriptLine>, playlist: List<TranscriptLine> = l
                                         }
                                         append("  ")
                                     }
+                                    if (!marks[line.id].isNullOrEmpty()) {
+                                        withStyle(androidx.compose.ui.text.SpanStyle(color = c.accent, fontWeight = FontWeight.Medium)) {
+                                            append("📍标记  ")
+                                        }
+                                    }
                                     append(line.text)
                                     // 卡 211：人工改过的句子末尾标一下
                                     if (line.edited) withStyle(androidx.compose.ui.text.SpanStyle(color = c.textTertiary, fontSize = RsType.caption.fontSize)) { append("  已修正") }
@@ -1099,6 +1280,25 @@ fun SpeakerLines(lines: List<TranscriptLine>, playlist: List<TranscriptLine> = l
                 run {
                     val selected = group.find { it.id == menuFor } ?: first
                     DropdownMenu(expanded = group.any { it.id == menuFor }, onDismissRequest = { menuFor = null }, containerColor = c.card) {
+                        if (AppGraph.isMarksReady && selected.segmentId > 0 && selected.id > 0) {
+                            val marked = marks[selected.id].orEmpty()
+                            if (marked.isEmpty()) DropdownMenuItem(text = { Text("标记", style = RsType.body, color = c.text) }, onClick = {
+                                menuFor = null
+                                editScope.launch {
+                                    val message = runCatching {
+                                        val mark = AppGraph.marks.atAudio(selected.startAt, selected.segmentId, selected.id)
+                                        app.resound.marks.MarkFeedback.text(mark.at)
+                                    }.getOrDefault("标记失败，请重试")
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                }
+                            })
+                            marked.forEach { mark ->
+                                DropdownMenuItem(text = { Text("取消标记 · ${markClock(mark.at)}", style = RsType.body, color = c.text) }, onClick = {
+                                    menuFor = null
+                                    editScope.launch { removeMark(context, mark.id) }
+                                })
+                            }
+                        }
                         DropdownMenuItem(text = { Text("复制这段", style = RsType.body, color = c.text) }, onClick = {
                             clipboard.setText(androidx.compose.ui.text.AnnotatedString(selected.text))
                             menuFor = null
@@ -1307,7 +1507,6 @@ private fun CustomTranscribeForm(advanced: app.resound.transcribe.AndroidTranscr
     val api by advanced.customApi.collectAsStateWithLifecycle()
     val keyState by advanced.customKeyState.collectAsStateWithLifecycle()
     val capability by advanced.customCapability.collectAsStateWithLifecycle()
-    val speaker by advanced.customSpeakerFormat.collectAsStateWithLifecycle()
     val qwen = api == app.resound.transcribe.CustomAsrApi.Qwen
     val customOnly by advanced.customOnly.collectAsStateWithLifecycle()
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1316,18 +1515,6 @@ private fun CustomTranscribeForm(advanced: app.resound.transcribe.AndroidTranscr
             advanced.setCustomApi(if (it == 1) app.resound.transcribe.CustomAsrApi.Qwen else app.resound.transcribe.CustomAsrApi.OpenAi)
         }
     }
-    val speakerRow: (@Composable () -> Unit)? = if (qwen) null else { {
-        val diarized = speaker == app.resound.transcribe.CustomSpeakerFormat.Diarized
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("说话人", style = RsType.body, color = c.text, modifier = Modifier.weight(1f))
-            app.resound.ui.skills.Segments(listOf("自动", "分说话人"), if (diarized) 1 else 0) {
-                advanced.setCustomSpeakerFormat(if (it == 1) app.resound.transcribe.CustomSpeakerFormat.Diarized else app.resound.transcribe.CustomSpeakerFormat.Auto)
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(if (diarized) "要 diarized_json 格式，需模型支持（如 OpenAI 的 gpt-4o-transcribe-diarize），不支持时会提示改回自动。热词另放在 definition 字段，服务不认会自动不带。"
-            else "按服务默认格式返回；多数模型只出文字，带逐句时间。", style = RsType.caption, color = c.textTertiary)
-    } }
     Spacer(Modifier.height(14.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
@@ -1343,7 +1530,7 @@ private fun CustomTranscribeForm(advanced: app.resound.transcribe.AndroidTranscr
             if (qwen) "阿里云百炼千问录音识别（qwen-audio-3.1-asr-flash 等），每段最长 5 分钟，自带说话人区分。" else "自定义音频转写服务（OpenAI 兼容）",
             advanced::fetchModels, advanced::saveCustomAll,
             app.resound.ui.settings.EndpointModeUi(advanced.customEndpointMode, advanced.customPrompt, advanced::setCustomPrompt,
-                advanced::saveCustomAll, keyState, capability, qwen, beforeButtons = speakerRow, test = test, testing = testing, testStatus = testStatus))
+                advanced::saveCustomAll, keyState, capability, qwen, test = test, testing = testing, testStatus = testStatus))
     }
     Spacer(Modifier.height(4.dp))
 }

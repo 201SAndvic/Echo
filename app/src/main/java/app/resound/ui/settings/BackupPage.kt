@@ -40,8 +40,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.resound.backup.BackupRepository
@@ -96,6 +94,7 @@ fun BackupPage(repo: BackupRepository, bottomPadding: Dp) {
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         app.resound.ui.skills.Segments(listOf("本机", "云端"), tab) { tab = it }
+        if (tab == 0 && repo is app.resound.backup.AndroidBackupRepository) MigrationPanel(repo)
         if (tab == 0) LocalBackupSection(repo, cache, local, { restoringAll = "local" }) { restoring = it }
         else {
         // 状态
@@ -163,27 +162,27 @@ fun BackupPage(repo: BackupRepository, bottomPadding: Dp) {
     restoringAll?.let { from ->
         RestoreSheet(app.resound.backup.RemoteBackup("all", System.currentTimeMillis(), 0, s.encrypted),
             { pass -> if (from == "cloud") repo.restoreAllFromCloud(pass) else repo.restoreAllFromLocal(pass) },
-            title = if (from == "cloud") "从云端恢复全部" else "从本机文件夹恢复全部") { restoringAll = null }
+            title = if (from == "cloud") "从云端恢复全部" else "从本机文件夹恢复全部", progress = repo.restoreProgress) { restoringAll = null }
     }
-    restoring?.let { b -> RestoreSheet(b, { pass -> if (b.name.startsWith(LOCAL_TAG)) repo.restoreLocal(b.name.removePrefix(LOCAL_TAG), pass) else repo.restore(b.name, pass) }) { restoring = null } }
+    restoring?.let { b -> RestoreSheet(b, { pass -> if (b.name.startsWith(LOCAL_TAG)) repo.restoreLocal(b.name.removePrefix(LOCAL_TAG), pass) else repo.restore(b.name, pass) }, progress = repo.restoreProgress) { restoring = null } }
 }
 
 @Composable
 private fun Field(value: String, hint: String, type: KeyboardType, secret: Boolean, onChange: (String) -> Unit) {
     val c = Rs.colors
+    val reveal = rememberSecretReveal()
     BasicTextField(
         value = value,
         onValueChange = onChange,
         singleLine = true,
         textStyle = RsType.body.copy(color = c.text),
         cursorBrush = SolidColor(c.accent),
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = type),
+        visualTransformation = secretTransformation(secret, reveal),
+        keyboardOptions = secretKeyboard(secret, reveal, KeyboardOptions(keyboardType = type)),
         modifier = Modifier.fillMaxWidth(),
         decorationBox = { inner ->
             Box(Modifier.clip(RoundedCornerShape(14.dp)).background(c.fill).padding(horizontal = 14.dp, vertical = 12.dp)) {
-                if (value.isEmpty()) Text(hint, style = RsType.body, color = c.textTertiary)
-                inner()
+                PasteKeyBox(value, hint, secret, reveal, onChange, inner)
             }
         },
     )
@@ -215,9 +214,11 @@ private val PASSPHRASE_ERRORS = listOf("这份备份加了密，请输入口令"
 
 /** 用某一份云端备份恢复：危险操作，点两次；加密的且本机解不开时要输口令 */
 @Composable
-private fun RestoreSheet(b: app.resound.backup.RemoteBackup, restore: suspend (String?) -> Result<Unit>, title: String? = null, onDismiss: () -> Unit) {
+private fun RestoreSheet(b: app.resound.backup.RemoteBackup, restore: suspend (String?) -> Result<Unit>, title: String? = null,
+                         progress: kotlinx.coroutines.flow.StateFlow<String?>, onDismiss: () -> Unit) {
     val c = Rs.colors
     val scope = rememberCoroutineScope()
+    val stage by progress.collectAsStateWithLifecycle()
     var confirm by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var pass by remember { mutableStateOf("") }
@@ -228,6 +229,7 @@ private fun RestoreSheet(b: app.resound.backup.RemoteBackup, restore: suspend (S
         onDismiss = { if (!busy) onDismiss() }) {
         if (needPass) Field(pass, "备份口令（本机记得的话可以不填）", KeyboardType.Password, secret = true) { pass = it }
         error?.let { Text(it, style = RsType.subhead, color = c.critical) }
+        if (busy) stage?.let { Text(it, style = RsType.subhead, color = c.textSecondary) }
         app.resound.ui.verify.ActionButton(
             when { busy -> "正在恢复…"; confirm -> "确定恢复？再点一次"; else -> "用这份恢复" },
             app.resound.ui.verify.ActionKind.Danger, enabled = !busy,
@@ -423,7 +425,7 @@ private fun LocalBackupSection(repo: BackupRepository, cache: BackupPageCache, l
     fileRestore?.let { uri ->
         val name = uri.lastPathSegment?.substringAfterLast('/') ?: "所选文件"
         RestoreSheet(app.resound.backup.RemoteBackup(name, System.currentTimeMillis(), 0, name.endsWith(".enc")),
-            { pass -> repo.restoreFrom(uri, pass) }, title = "用所选文件恢复") { fileRestore = null }
+            { pass -> repo.restoreFrom(uri, pass) }, title = "用所选文件恢复", progress = repo.restoreProgress) { fileRestore = null }
     }
 }
 
@@ -438,5 +440,92 @@ private fun HistoryRetention(keep: Int, onChange: (Int) -> Unit) {
         }
         Spacer(Modifier.height(6.dp))
         Text("每次成功备份保留一个恢复点，未变化的数据共用。下次备份时按所选数量清理。", style = RsType.caption, color = c.textSecondary)
+    }
+}
+
+@Composable
+private fun MigrationPanel(repo: app.resound.backup.AndroidBackupRepository) {
+    val c = Rs.colors
+    val scope = rememberCoroutineScope()
+    var mode by remember { mutableStateOf("") }
+    var audio by remember { mutableStateOf(true) }
+    var pass by remember { mutableStateOf("") }
+    var repeat by remember { mutableStateOf("") }
+    var source by remember { mutableStateOf<android.net.Uri?>(null) }
+    var preview by remember { mutableStateOf<app.resound.backup.TransferInfo?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    val stage by repo.restoreProgress.collectAsStateWithLifecycle()
+    fun reset() {
+        mode = ""; source = null; preview = null; pass = ""; repeat = ""; message = ""
+    }
+    fun describe(info: app.resound.backup.TransferInfo) =
+        "Echo ${info.version} · ${dateTime(info.time)}\n${formatBytes(info.bytes)} · " +
+            if (info.included) "原录音 ${info.recordings} 段，未找到 ${info.missing} 段" else "未包含日常录音"
+    fun perform(uri: android.net.Uri) {
+        if (busy) return
+        val exporting = mode=="export"
+        busy = true; message = ""
+        scope.launch {
+            try {
+                repo.transfer(uri,pass,if(exporting) audio else null,preview).fold({ info ->
+                    if (exporting) {
+                        reset()
+                        message = "已导出并读回校验通过。\n" + describe(info) + "\n请在卸载前用「导入迁移包」核对预览，无需确认恢复。"
+                    } else if (preview==null) preview = info
+                }, { message = it.message ?: "操作失败，请检查剩余空间。" })
+            } finally { busy = false }
+        }
+    }
+    val create = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri!=null && mode=="export" && pass.isNotBlank()) perform(uri)
+    }
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri!=null) { reset(); source=uri; mode="import" }
+    }
+    RsCard {
+        Text("完整迁移", style=RsType.headline, color=c.text)
+        Text("换手机或重新安装前使用。加密保存记录、声纹、热词、服务密钥和多模型评测。请先暂停收音，文件存到下载目录或外部存储。",style=RsType.caption,color=c.textSecondary)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Pill("导出迁移包",true,Modifier.weight(1f)) { reset(); audio=true; mode="export" }
+            Pill("导入迁移包",false,Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
+        }
+        if (mode.isEmpty() && message.isNotBlank()) Text(message,style=RsType.subhead,color=c.text)
+    }
+    if (mode.isEmpty()) return
+    val exporting = mode=="export"
+    val info = preview
+    app.resound.ui.verify.RsSheet(if(exporting) "导出完整迁移包" else "导入迁移包",
+        "迁移包使用单独的口令。普通 ZIP 请用「从文件恢复」。",
+        onDismiss=if(busy) null else ({ reset() }),fixedHeight=true) {
+        if (busy) {
+            Text(stage ?: "正在处理，请保持页面打开…", color=c.text)
+        } else if (info!=null) {
+            Text(describe(info),style=RsType.headline,color=c.text)
+            Text("确认后会替换当前记录、录音和转写服务配置，并重启 Echo。不会合并。请先单独备份本机数据。",color=c.critical)
+            if (!info.included || info.missing>0) Text("这份迁移包缺少部分或全部日常录音，恢复后无法回听这些片段。",color=c.critical)
+            Pill("确认替换并恢复",true) { source?.let { perform(it) } }
+            Pill("取消，保留现有数据",false) { reset() }
+        } else {
+            if (exporting) {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text("包含本机原录音",Modifier.weight(1f),color=c.text)
+                    app.resound.ui.skills.Toggle(audio) { audio=it }
+                }
+                Text("开启后包含仍保留的录音和声纹试听片段。已确认的夜间片段随记录迁移。忘记口令无法恢复，请另行保管。",style=RsType.caption,color=c.textSecondary)
+            }
+            Text("最多 64 GiB。请留出约两倍文件大小的临时空间，并保持此页打开。",style=RsType.caption,color=c.textSecondary)
+            Field(pass,"迁移口令（8 至 256 位）",KeyboardType.Password,true) { pass=it }
+            if (exporting) Field(repeat,"再输入一次",KeyboardType.Password,true) { repeat=it }
+            if (exporting && repeat.isNotEmpty() && pass!=repeat) Text("两次口令不一致",color=c.critical)
+            app.resound.ui.verify.ActionButton(if(exporting) "选择保存位置" else "验证并预览",
+                app.resound.ui.verify.ActionKind.Primary,enabled=pass.length in 8..256 && pass.isNotBlank() && (!exporting || pass==repeat)) {
+                if (exporting) create.launch("Echo-${java.time.LocalDate.now()}.echo") else source?.let { perform(it) }
+            }
+        }
+        if (message.isNotBlank()) Text(message,color=c.critical)
     }
 }

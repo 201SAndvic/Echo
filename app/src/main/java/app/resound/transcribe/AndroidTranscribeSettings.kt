@@ -59,6 +59,12 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         diagnosticService(source, plan, api)?.let(serviceDiagnostics::observeConclusion) ?: kotlinx.coroutines.flow.flowOf(null)
 
     private val formatPrefs = context.getSharedPreferences("custom-asr-formats", Context.MODE_PRIVATE)
+    internal val formatCache get() = context.cacheDir
+    internal fun formatKey() = "wav-" + keyFingerprint(listOf(customApi.value, customEndpointMode, customEndpoint, customModel).joinToString("|"))
+    internal fun convertFormats() = formatPrefs.getStringSet(formatKey(), emptySet()).orEmpty()
+    internal fun saveFormats(id: String, formats: Set<String>) {
+        if (id == formatKey()) formatPrefs.edit().putStringSet(id, formats).apply()
+    }
     internal fun customFormats(endpoint: String, model: String, mode: CustomEndpointMode) = app.resound.net.CustomAsrFormats(
         ::keyFingerprint,
         { key -> if (formatPrefs.contains(key)) formatPrefs.getLong(key, 0) else null },
@@ -79,6 +85,19 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         _plan.value = on
         refreshReady(); onChanged()
     }
+    private val localPolicies = listOf(TranscribeSource.Doubao, TranscribeSource.Custom).associateWith {
+        MutableStateFlow(prefs.getBoolean("useLocal.${it.name}", true))
+    }
+    fun localPolicy(source: TranscribeSource): StateFlow<Boolean> = localPolicies.getValue(source).asStateFlow()
+    internal fun allowsLocal(source: TranscribeSource) = if (source == TranscribeSource.Custom) !customOnly.value else localPolicies[source]?.value == true
+    fun setLocalPolicy(source: TranscribeSource, enabled: Boolean) {
+        val policy = localPolicies.getValue(source)
+        if (enabled == policy.value) return
+        check(prefs.edit().putBoolean("useLocal.${source.name}", enabled).commit()) { "保存失败，请重试" }
+        policy.value = enabled
+        onChanged()
+    }
+
     private val fallbackEnabled = MutableStateFlow(prefs.getBoolean(DOUBAO_FALLBACK_PREFERENCE, false))
     val doubaoFallback = fallbackEnabled.asStateFlow()
 
@@ -159,7 +178,9 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     internal var hasQueuedOfficialAsr: () -> Boolean = { false }
     internal val queueSource get() = if (cloudAsrEnabled()) TranscribeSource.OfficialCloud else source.value
     internal val queueReady get() = queueSource == TranscribeSource.OfficialCloud || ready.value || hasQueuedOfficialAsr()
-    internal val queueCanRunOffline get() = queueSource.canRunOffline || hasQueuedOfficialAsr()
+    internal val offlineSource get() = queueSource.canRunOffline || hasQueuedOfficialAsr()
+    internal val queueCanRunOffline get() = offlineSource ||
+        (allowsLocal(queueSource) && ready(TranscribeSource.Local))
     private val selectedModel = MutableStateFlow(LocalModel.entries.find { it.name == localPrefs.getString("model", null) } ?: LocalModel.SenseVoice)
     val localModel = selectedModel.asStateFlow()
     fun setLocalModel(value: LocalModel) {
@@ -240,11 +261,26 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         status.update { it.copy(requests = it.requests + (request to value)) }
     }
     internal fun clearLocalStatus(request: Any) {
-        val idle = LocalEngine.status(localFacts())
+        val idle = localIdle(localFacts())
         status.update { it.copy(idle = idle, requests = it.requests - request) }
     }
-    fun setSource(value: TranscribeSource) = preferences.setSource(value)
-    fun setBackend(value: LocalBackend) = preferences.setBackend(value)
+    fun setSource(value: TranscribeSource) {
+        preferences.setSource(value)
+        if (value == TranscribeSource.Local) prepareBundledBackend()
+    }
+    val kirinAuto get() = localPrefs.getBoolean("kirinAuto", true)
+    fun setKirinAuto(enabled: Boolean) {
+        localPrefs.edit().putBoolean("kirinAuto", enabled).apply()
+        prepareBundledBackend()
+    }
+    internal fun localIdle(facts: LocalFacts): String =
+        if (app.resound.transcribe.local.KirinRecognizer.candidate && kirinAuto && facts.cpuReady &&
+            language.value == LocalAsrLanguage.Auto) "自动识别 · HiAI 自检通过后启用，否则使用 CPU"
+        else LocalEngine.status(facts)
+    fun setBackend(value: LocalBackend) {
+        preferences.setBackend(value)
+        prepareBundledBackend()
+    }
     fun saveCustom(endpoint: String, model: String, mode: CustomEndpointMode = endpointMode.value) = customSettings.save(endpoint, model, mode)
     private fun sourceChanged() {
         _hasKey.value = runCatching { readKey().isNotBlank() || headers(source.value.name).any { it.value.isNotBlank() } }.onFailure {
@@ -283,7 +319,7 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
     private fun keyField() = keyFieldFor(source.value)
     private fun refreshLocal(facts: LocalFacts) {
         if (source.value == TranscribeSource.Local) _ready.value = LocalEngine.choose(facts) != null
-        val idle = LocalEngine.status(facts)
+        val idle = localIdle(facts)
         status.update { it.copy(idle = idle) }
     }
     fun refreshReady() {
@@ -311,8 +347,38 @@ class AndroidTranscribeSettings internal constructor(private val context: Contex
         set(value) { preferences.onChanged = value }
     var testKey: suspend (String) -> Result<String> = { Result.failure(AsrException(AsrError.Storage)) }
 
-    init { refreshReady() }
+    init {
+        refreshReady()
+        if (LocalModels.bundled && (source.value == TranscribeSource.Local ||
+                LocalModels.ready(context, LocalModels.singleNpu) || modelReady(LocalBackend.Cpu))) {
+            prepareBundledBackend()
+        }
+    }
 
+    // NPU 任务先准备 CPU。用独立 CPU 任务确保长图准备期间转写也能继续。
+    private fun prepareBundledBackend() {
+        if (!LocalModels.bundled) return
+        runCatching {
+            val facts = localFacts()
+            for (mode in LocalModels.missingBackends(facts)) download(mode, LocalModel.SenseVoice)
+            android.util.Log.i("TaoRoute", "soc=${LocalModels.soc()} selected=${LocalEngine.choose(facts)} auto=${facts.wish == LocalBackend.Npu}")
+        }.onFailure { FailureNotes.record("transcribe/准备内置模型", it) }
+    }
+
+    internal val extra by lazy { ExtraServices(context, this) }
+    @Synchronized internal fun seal(text: String, label: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secret())
+        cipher.updateAAD(label.toByteArray())
+        return Base64.encodeToString(cipher.iv + cipher.doFinal(text.toByteArray()), Base64.NO_WRAP)
+    }
+    @Synchronized internal fun unseal(text: String, label: String): String {
+        val bytes = Base64.decode(text, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, bytes.copyOfRange(0,12)))
+        cipher.updateAAD(label.toByteArray())
+        return cipher.doFinal(bytes.copyOfRange(12,bytes.size)).toString(Charsets.UTF_8)
+    }
     private fun secret(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(ALIAS, null) as? SecretKey)?.let { return it }

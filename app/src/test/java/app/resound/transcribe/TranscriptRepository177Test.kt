@@ -1,13 +1,13 @@
 package app.resound.transcribe
 
+import app.resound.testing.closeTestWork
+import app.resound.testing.startTestWork
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.room.Room
 import androidx.work.*
-import androidx.work.testing.SynchronousExecutor
-import androidx.work.testing.WorkManagerTestInitHelper
 import app.resound.data.*
 import app.resound.platform.ZoneProvider
 import kotlinx.coroutines.*
@@ -50,18 +50,33 @@ class TranscriptRepository177Test {
     @Before fun setup() {
         context = RuntimeEnvironment.getApplication()
         context.getSharedPreferences("transcribe-queue", 0).edit().clear().commit()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        startTestWork(context)
         db = Room.inMemoryDatabaseBuilder(context, CaptureDatabase::class.java).setDriver(androidx.sqlite.driver.AndroidSQLiteDriver()).build()
         dispatcher = StartGate(); scope = CoroutineScope(SupervisorJob() + dispatcher)
     }
     @After fun close() = runBlocking {
         scope.coroutineContext[Job]!!.cancelAndJoin(); db.close()
-        WorkManager.getInstance(context).cancelAllWork().result.get(); WorkManagerTestInitHelper.closeWorkDatabase()
+        closeTestWork()
     }
     private fun fixture(name: String, output: String) {
         val file = File("src/test/resources/repo177/RoomTranscriptRepository/$name.txt")
         assertEquals(file.readText(), output)
     }
+    @Test fun waitingForServiceIsPendingAndSurvivesIgnore() = runBlocking {
+        val settings = Settings().apply { saveKey("test") }
+        val dao = db.transcribe()
+        val repo = RoomTranscriptRepository(context, dao, settings, TranscribeScheduler(context, settings),
+            scope, ZoneProvider { "UTC" }, app.resound.platform.SystemNow, Dispatchers.IO)
+        db.capture().segment(SegmentEntity(1, 1000, 2000, "mic", "audio", 1, "Failed",
+            firstFailedAt = 1000, nextRetryAt = 2000, error = WAITING_FOR_ASR_SERVICE))
+        dispatcher.start()
+        val queue = withTimeout(5000) { repo.queue.first { it.pending == 1 } }
+        assertEquals(0, queue.failed)
+        assertEquals(WAITING_FOR_ASR_SERVICE, queue.lastError)
+        dao.ignoreFailed(System.currentTimeMillis())
+        assertEquals(1, dao.wakeWaitingAsr(System.currentTimeMillis()))
+    }
+
     @Test fun deviceSlicesJoinPhoneWithoutImportLabels() = runBlocking {
         val settings = Settings()
         val repo = RoomTranscriptRepository(context, db.transcribe(), settings, TranscribeScheduler(context, settings),

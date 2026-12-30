@@ -1,11 +1,10 @@
 package app.resound.screentime
 
+import app.resound.testing.closeTestWork
+import app.resound.testing.startTestWork
 import android.app.Application
 import androidx.room.Room
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
-import androidx.work.testing.WorkManagerTestInitHelper
 import app.resound.AppGraph
 import app.resound.data.CaptureDatabase
 import app.resound.data.testSql
@@ -55,20 +54,26 @@ class ScreenTimeMigrationTest {
 
     @After fun close() { db.close(); context.deleteDatabase("screen-time-migration.db") }
 
-    @Test fun migrate34CreatesFourTablesAndUniqueIndex() = runBlocking(Dispatchers.IO) {
+    @Test fun migrate34CreatesFourTablesAndSkipsRepeatedEvents() = runBlocking(Dispatchers.IO) {
         assertEquals(CaptureDatabase.VERSION, db.testSql.version)
         val tables = db.testSql.query("SELECT name FROM sqlite_master WHERE type='table'").use { rows ->
             buildList { if (rows.moveToFirst()) do { add(rows.getString(0)) } while (rows.moveToNext()) }
         }
         for (table in listOf("screen_events", "screen_app_names", "screen_pull_state", "screen_coverage_gaps"))
             assertTrue("缺表 $table", table in tables)
-        val index = db.testSql.query("SELECT sql FROM sqlite_master WHERE type='index' AND name='index_screen_events_at_pkg_type_cls'").use { rows ->
-            if (rows.moveToFirst()) rows.getString(0) else ""
+        val indexes = db.testSql.query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='screen_events'").use { rows ->
+            buildList { if (rows.moveToFirst()) do { add(rows.getString(0)) } while (rows.moveToNext()) }
         }
-        assertTrue("唯一索引缺失", index.contains("UNIQUE") && index.contains("screen_events"))
-        // 冲突忽略：同一（at,pkg,type,cls）只落一行
-        db.screenTime().insertEvents(listOf(ScreenEventRow(at = 5, pkg = "a", cls = "", type = 1),
-            ScreenEventRow(at = 5, pkg = "a", cls = "", type = 1)))
+        assertEquals(listOf("index_screen_events_at"), indexes)
+        // 同一（at,pkg,type,cls）只落一行：同一批里重复、和库里已有的重复都跳过，任一字段不同则保留
+        val row = ScreenEventRow(at = 5, pkg = "a", cls = "", type = 1)
+        db.screenTime().insertEvents(listOf(row, row))
+        db.screenTime().insertEvents(listOf(row, row.copy(type = 2), row.copy(cls = "A"), row.copy(pkg = "b"), row.copy(at = 6)))
+        assertEquals(5, db.screenTime().events(0, 10).size)
+        db.screenTime().insertEvents(db.screenTime().events(0, 10))
+        assertEquals(5, db.screenTime().events(0, 10).size)
+        db.testSql.execSQL("DELETE FROM screen_events")
+        db.screenTime().insertEvents(listOf(row))
         assertEquals(1, db.screenTime().events(0, 10).size)
         // 覆盖指针只增不减；floor 只升不降
         db.screenTime().advanceCoveredUntil(SCREEN_SOURCE, 1_000)
@@ -81,8 +86,7 @@ class ScreenTimeMigrationTest {
 
     /** 总开关打开 → Worker.doWork() → pull() → 假事件源的 RESUMED 出现在 events 且覆盖到注入时钟。 */
     @Test fun workerPullRoutesFakeResumedEventIntoDaoAndAdvancesCoverage() = runBlocking(Dispatchers.IO) {
-        WorkManagerTestInitHelper.initializeTestWorkManager(context,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        startTestWork(context)
         try {
             var permittedChecked = false
             var savedPull = 0L
@@ -103,7 +107,7 @@ class ScreenTimeMigrationTest {
             assertEquals(listOf(clock - 1_000), db.screenTime().events(0, clock).map { it.at })
             assertEquals(clock, db.screenTime().state(SCREEN_SOURCE)?.coveredUntil)
             assertEquals(clock, savedPull)
-        } finally { WorkManagerTestInitHelper.closeWorkDatabase() }
+        } finally { closeTestWork() }
     }
 }
 

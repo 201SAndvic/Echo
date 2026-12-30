@@ -35,13 +35,12 @@ private const val ENOUGH_DAYS = 3
 private const val DOUBLE_TAP_MILLIS = 400L
 
 /** 学到什么程度了：一句大白话，标注后的提示和声纹页共用 */
-internal fun voiceProgress(s: VoiceprintState): String = when {
-    s.ready && s.days >= ENOUGH_DAYS -> "已经很稳，不用再确认了"
-    s.ready -> "已能认出你。换个日子再确认几句，会更准"
-    s.samples == 0 -> "确认几句你说的话，满 $NEED_SECONDS 秒就能认出你"
-    s.seconds >= NEED_SECONDS -> "再确认 ${(NEED_SAMPLES - s.samples).coerceAtLeast(1)} 句你说的话，就能认出你"
-    else -> "你的声音已有 ${s.seconds} 秒，满 $NEED_SECONDS 秒就能认出你"
-}
+internal fun voiceProgress(s: VoiceprintState): String = "有效 ${s.samples} 段 · ${s.seconds} 秒\n" +
+    if (s.ready) "已可尝试识别。不同日子、不同环境的声音更有帮助"
+    else "至少需要 3 段、共 30 秒。还差 " + listOfNotNull(
+        if (s.samples < 3) "${3 - s.samples} 段" else null,
+        if (s.seconds < 30) "${30 - s.seconds} 秒" else null
+    ).joinToString("、")
 
 internal fun voiceFraction(s: VoiceprintState): Float =
     if (s.ready) 1f else minOf(s.samples / NEED_SAMPLES.toFloat(), s.seconds / NEED_SECONDS.toFloat()).coerceIn(0f, 1f)

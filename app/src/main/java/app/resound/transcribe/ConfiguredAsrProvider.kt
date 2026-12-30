@@ -30,7 +30,34 @@ class CustomAsrProvider(
     private val attemptTimeoutMillis: Long = 15 * 60_000L,
     private val hotwords: () -> List<String> = { emptyList() },
 ) : AsrProvider {
-    override suspend fun recognize(audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult =
+    internal var extraService: ExtraService? = null
+    override suspend fun recognize(audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult {
+        if (extraService != null || audio.format !in settings.convertFormats() || audio.format !in setOf("ogg", "m4a"))
+            return sendOriginal(audio, key, beforeAudio)
+        return withContext(Dispatchers.IO) {
+            val cache = settings.formatCache
+            val wav = java.io.File.createTempFile("converted-", ".wav", cache)
+            try {
+                val raw = java.io.File.createTempFile("converted-", ".pcm", cache)
+                try {
+                    AsrAudioReader(cache).decodeForExport(audio.file, raw)
+                    val size = raw.length()
+                    require(size in 1..Int.MAX_VALUE.toLong()-36)
+                    val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .put("RIFF".toByteArray()).putInt(size.toInt()+36).put("WAVEfmt ".toByteArray()).putInt(16)
+                        .putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+                        .put("data".toByteArray()).putInt(size.toInt()).array()
+                    wav.outputStream().use { out -> out.write(header); raw.inputStream().use { it.copyTo(out) } }
+                } finally { raw.delete() }
+                sendOriginal(audio.copy(file = wav, format = "wav"), key, beforeAudio)
+            } finally { wav.delete() }
+        }
+    }
+
+    internal suspend fun probeFormat(format: String, bytes: ByteArray, duration: Long, key: String) =
+        recognize(AudioUpload("demo.$format", format, bytes.size.toLong()) { it(bytes) }, duration, false, key, {}, probe = true)
+
+    private suspend fun sendOriginal(audio: AsrAudio, key: String, beforeAudio: suspend () -> Unit): AsrResult =
         recognize(AudioUpload(audio.file.name, audio.format, audio.file.length()) { consume ->
             audio.file.inputStream().use { input ->
                 val bytes = ByteArray(8192)
@@ -58,13 +85,15 @@ class CustomAsrProvider(
 
     private suspend fun request(upload: AudioUpload, duration: Long, separateSpeakers: Boolean, key: String,
         beforeAudio: suspend () -> Unit, probe: Boolean): AsrResult {
-        val api = settings.customApi.value
-        val speakerFormat = settings.customSpeakerFormat.value
-        val attachPrompt = !probe && settings.customPrompt.value
-        val headers = settings.headers(TranscribeSource.Custom.name)
-        val endpoint = settings.customEndpoint
-        val model = settings.customModel
-        val mode = settings.customEndpointMode
+        if (app.resound.location.PrivacyFence.blocked) throw AsrException(AsrError.Interrupted)
+        val extra = extraService
+        val api = if (extra == null) settings.customApi.value else CustomAsrApi.OpenAi
+        val speakerFormat = if (extra == null) settings.customSpeakerFormat.value else CustomSpeakerFormat.Auto
+        val attachPrompt = !probe && (extra?.attachHotwords ?: settings.customPrompt.value)
+        val headers = if (extra == null) settings.headers(TranscribeSource.Custom.name) else emptyList()
+        val endpoint = extra?.url ?: settings.customEndpoint
+        val model = extra?.model ?: settings.customModel
+        val mode = if (extra == null) settings.customEndpointMode else CustomEndpointMode.Full
         val urls = runCatching { if (api == CustomAsrApi.Qwen) listOf(fullEndpoint(endpoint)) else transcriptionEndpoints(endpoint, mode) }.onFailure {
             FailureNotes.record("transcribe/ConfiguredAsrProvider.kt:19", it)
         }.getOrElse { throw AsrException(AsrError.Protocol) }
@@ -74,21 +103,27 @@ class CustomAsrProvider(
             .readTimeout(12,TimeUnit.MINUTES).callTimeout(attemptTimeoutMillis,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false)
             .followRedirects(false).followSslRedirects(false).build()
         val network = androidNetwork(http)
+        val checkedUpload: suspend () -> Unit = {
+            if (app.resound.location.PrivacyFence.blocked) throw AsrException(AsrError.Interrupted)
+            beforeAudio()
+        }
         return try {
             if (api == CustomAsrApi.Qwen) {
                 qwenRecognize(network, urls.single(), key, headers, upload, duration, model,
-                    if (attachPrompt) hotwords() else emptyList(), beforeAudio, separateSpeakers)
+                    if (attachPrompt) hotwords() else emptyList(), checkedUpload, separateSpeakers)
             } else {
                 val sendHotwords = !probe && (mode == CustomEndpointMode.Auto || attachPrompt)
-                val prompt = if (sendHotwords) Hotwords.customPrompt(hotwords()) else null
+                val words = if (sendHotwords) hotwords() else emptyList()
+                val prompt = Hotwords.customPrompt(words).ifEmpty { null }
                 customRecognize(network, urls, key, headers, upload, duration, model, prompt,
-                    java.util.UUID.randomUUID().toString(), beforeAudio, separateSpeakers,
-                    settings.customFormats(endpoint, model, mode), speakerFormat, if (sendHotwords) hotwords() else emptyList())
+                    java.util.UUID.randomUUID().toString(), checkedUpload, separateSpeakers,
+                    if (extra == null) settings.customFormats(endpoint, model, mode) else null, speakerFormat, words)
             }
         } catch (e: java.io.IOException) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            if (e.isModelServiceTimeout()) throw AsrException(AsrError.Timeout)
-            throw AsrException(AsrError.Network, detail = modelServiceError(endpoint, e, AsrError.Network.human))
+            if (e.isModelServiceTimeout()) throw AsrException(AsrError.Timeout, unsent = e.isModelServiceUnsent())
+            throw AsrException(AsrError.Network, detail = modelServiceError(endpoint, e, AsrError.Network.human),
+                unsent = e.isModelServiceUnsent())
         }
     }
 }

@@ -24,6 +24,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.resound.AppGraph
+import app.resound.capture.CaptureState
+import app.resound.devices.text
 import app.resound.devices.DeviceState
 import app.resound.devices.DeviceStatus
 import app.resound.devices.android.DeviceInputs
@@ -70,17 +73,32 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
     var confirmForget by remember { mutableStateOf(false) }
     var selectableFiles by remember { mutableStateOf<List<RecordingFile>?>(null) }
     var selectedFiles by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var cardFiles by remember { mutableStateOf<DeviceFileList?>(null) }
     var pendingOff by remember { mutableStateOf<LightMode?>(null) }
     var disabled by remember { mutableStateOf(inputs?.disabledReason(d.address)) }
+    val traits = remember(meta?.id) { app.resound.devices.android.DriverCatalog.registered().firstOrNull { it.driver.meta.id == meta?.id } }
+    val syncCard = traits?.autoSync == true
+    val separate = traits?.separateLiveAndFiles == true
+    val preferred by (inputs?.preferredInput ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsStateWithLifecycle()
+    val usingCard = separate && preferred == DeviceInputs.deviceKey(d.address)
+    var pendingFiles by remember(d.address) { mutableStateOf<(() -> Unit)?>(null) }
+    fun fileAction(action: () -> Unit) {
+        if (usingCard) pendingFiles = action else action()
+    }
+    val linked = connected[d.address]?.connection.isLinked()
+    val syncing = manual?.running == true
     val status = connected[d.address]?.status ?: live?.status ?: cached[d.address] ?: previewStatus
     val prefs = remember { context.getSharedPreferences("device-ui", android.content.Context.MODE_PRIVATE) }
 
-    fun run(label: String, block: suspend (DriverConnection) -> Unit) {
+    fun run(label: String, files: Boolean = false, block: suspend (DriverConnection) -> Unit) {
         val target = inputs ?: return
         if (busy != null || manual?.running == true) return
         scope.launch {
             busy = label; error = null; notice = null
-            try { target.withDevice(d.address) { block(it) } }
+            try {
+                if (files) target.withFileDevice(d.address, block)
+                else target.withDevice(d.address, action = block)
+            }
             catch (e: CancellationException) { throw e }
             catch (e: DeviceException) { error = e.code.text() }
             catch (_: Exception) { error = "操作没有完成，稍后再试" }
@@ -96,8 +114,28 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
     }
     // 已经连着（正在收音或补传）时顺手读一次，不额外占用设备；没连着就等用户点“读取”
     LaunchedEffect(d.address, d.status,connected[d.address]?.connection) {
-        if (live == null && (d.status == DeviceStatus.Live || d.status == DeviceStatus.Backfilling ||
+        if (!separate && live == null && (d.status == DeviceStatus.Live || d.status == DeviceStatus.Backfilling ||
                 connected[d.address]?.connection == app.resound.devices.hub.ConnectionState.Connected)) load()
+    }
+    fun deleteFiles(files: List<RecordingFile>) {
+        val target = inputs ?: return
+        if (busy != null || manual?.running == true) return
+        scope.launch {
+            var done = 0
+            busy = "正在删除 1/${files.size}…"; error = null; notice = null
+            try {
+                target.deleteRecordings(d.address, files) { done++; busy = "正在删除 ${(done + 1).coerceAtMost(files.size)}/${files.size}…" }
+                notice = if (done == files.size) "已从卡里删除 $done 段录音" else "已删除 $done 段，另外 ${files.size - done} 段在卡里已经变了，没有动"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                error = (if (done > 0) "已删除 $done 段，后面的没有删。" else "没有删掉。") + when ((e as? DeviceException)?.code) {
+                    ErrorCode.VendorError -> "这款卡没接受删除，请到它原来的 App 里删"
+                    ErrorCode.ProtocolError -> "删完核对时，卡里的录音列表对不上，已经停下。请先到它原来的 App 里看一下"
+                    null -> "请稍后再试"
+                    else -> e.code.text()
+                }
+            } finally { busy = null }
+        }
     }
     fun setLight(mode: LightMode) = run("正在设置灯光…") { conn ->
         val actual = conn.controls.setLight(mode.id)
@@ -122,9 +160,13 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                 ActionButton("重新启用", ActionKind.Primary) { inputs?.enableDriver(d.address); disabled = null; notice = "已重新启用，下次收音时会重新连接" }
             }
             d.lastError?.takeIf { disabled == null }?.let { Text(it, style = RsType.subhead, color = c.warning) }
-            experiences[d.address]?.activity?.let { activity ->
+            if (syncCard && linked && syncing) {
+                Text("已连接 · 正在同步录音", style = RsType.subhead, color = c.good)
+            } else experiences[d.address]?.activity?.let { activity ->
                 Text(activity.text(),style = RsType.subhead,color = c.textSecondary)
-                if (activity == app.resound.devices.DeviceActivity.WaitingForRecording)
+                if (separate && activity == app.resound.devices.DeviceActivity.WaitingForRecording)
+                    Text("设备已暂停或停止，请用卡上的按键恢复录音。",style = RsType.caption,color = c.textTertiary)
+                else if (activity == app.resound.devices.DeviceActivity.WaitingForRecording)
                     Text("请用设备按键开始，或在下方点“开始”。设备暂停不会因重连而自动解除。",style = RsType.caption,color = c.textTertiary)
             }
 
@@ -147,7 +189,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                             tint = if (r == RecordingState.Recording) c.good else c.textSecondary)
                     }
                 }
-                if (connected[d.address]?.connection !in setOf(app.resound.devices.hub.ConnectionState.Connected,app.resound.devices.hub.ConnectionState.Backfilling) && previewStatus == null)
+                if (!linked && previewStatus == null)
                     Text("显示最近成功读取的状态；当前没有保持蓝牙连接，请刷新后再判断。", style = RsType.caption, color = c.textSecondary)
                 if (parts.any { app.resound.devices.deviceReadingFreshness(it.readAtMillis,readingNow) == app.resound.devices.DeviceReadingFreshness.Stale })
                     Text("部分电量读数已超过2分钟，请刷新后再判断；断开时保留的值不代表在线。",style = RsType.caption,color = c.warning)
@@ -155,9 +197,15 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
             } else if (inputs != null) {
                 Text("还没读过这台设备的电量和状态。", style = RsType.subhead, color = c.textTertiary)
             }
-            if (inputs != null || previewInfo != null) {
+            if (syncCard && (syncing || usingCard)) {
+                if (inputs != null && AppGraph.isInputsReady && AppGraph.isDevicesReady) {
+                    val capture by AppGraph.capture.status.collectAsStateWithLifecycle()
+                    val input by AppGraph.inputs.status.collectAsStateWithLifecycle()
+                    Text(syncInputText(capture.state, input.using.name), style = RsType.subhead, color = c.textSecondary)
+                }
+            } else if (inputs != null || previewInfo != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Pill(if (live == null) "连接并读取" else "刷新", filled = live == null) { load() }
+                    Pill(if (!linked && live == null) "连接并读取" else "刷新", filled = !linked && live == null) { load() }
                     busy?.let { Text(it, style = RsType.caption, color = c.textTertiary) }
                 }
             }
@@ -176,7 +224,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                             run("正在暂停…") { conn -> val s = conn.controls.setRecording(RecordingState.Paused); live = live?.copy(status = live!!.status.copy(recording = s)); notice = "设备已确认暂停" }
                         }
                     }
-                    Text("这是设备自己的录音开关；Echo收不收这台设备的声音，在上面“录音输入”里选。", style = RsType.caption, color = c.textTertiary)
+                    Text("这是设备自己的录音开关。要让Echo用它收音，请到「录音管理 → 录音输入」选择。", style = RsType.caption, color = c.textTertiary)
                 }
             }
             // 灯光
@@ -219,26 +267,33 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
             }
             // 离线录音
             if ((inputs != null || previewInfo != null) && meta?.tier == DriverTier.Plugin && (info == null || Capability.Files in info.capabilities)) {
-                ActionButton("选择离线录音",ActionKind.Secondary,enabled = busy == null && manual?.running != true) {
-                    run("正在读取文件列表…") { conn ->
+                if (traits?.pickFiles != false) ActionButton(if (syncCard) "卡里的录音" else "选择离线录音",ActionKind.Secondary,enabled = busy == null && manual?.running != true) {
+                    fileAction { run("正在读取文件列表…", files = true) { conn ->
+                        if (syncCard) {
+                            val files = (conn.files ?: throw DeviceException(ErrorCode.Unsupported))
+                            val listed = files.list().sortedByDescending { it.start.epochMillis }
+                            cardFiles = DeviceFileList(listed, inputs?.syncedRecordings(d.address, listed).orEmpty(), files.caps.delete)
+                            return@run
+                        }
                         conn.controls.refresh()
                         if (conn.status.value.recording != RecordingState.Stopped) throw DeviceException(ErrorCode.StateConflict)
                         selectedFiles = emptySet()
                         selectableFiles = conn.files?.list()?.sortedByDescending { it.start.epochMillis }
                             ?: throw DeviceException(ErrorCode.Unsupported)
-                    }
+                    } }
                 }
-                ActionButton(if (manual?.running == true) "正在检查…" else "立即检查离线录音", ActionKind.Secondary, enabled = busy == null && manual?.running != true) {
+                ActionButton(if (syncCard) { if (manual?.running == true) "正在同步…" else "立即同步" } else if (manual?.running == true) "正在检查…" else "立即检查离线录音",
+                    if (syncCard) ActionKind.Primary else ActionKind.Secondary, enabled = busy == null && manual?.running != true) {
                     error = null; notice = null
-                    inputs?.startSyncDevice(d.address)
+                    fileAction { inputs?.startSyncDevice(d.address) }
                 }
                 if (manual?.running == true) {
-                    Text("离开此页面会继续补传；暂停后可按已保存的进度继续。", style = RsType.caption, color = c.textSecondary)
-                    ActionButton(if (manual.pausing) "正在暂停…" else "暂停补传", ActionKind.Secondary, enabled = !manual.pausing) { inputs?.pauseSyncDevice(d.address) }
+                    Text(if (syncCard) "离开这个页面会继续同步。离得太远断开了，回到附近会接着传。" else "离开此页面会继续补传；暂停后可按已保存的进度继续。", style = RsType.caption, color = c.textSecondary)
+                    ActionButton(if (manual.pausing) "正在暂停…" else if (syncCard) "暂停同步" else "暂停补传", ActionKind.Secondary, enabled = !manual.pausing) { inputs?.pauseSyncDevice(d.address) }
                 } else (manual?.errorCode?.text() ?: manual?.message)?.let { Text(it, style = RsType.caption,
                     color = if (manual?.errorCode != null) c.warning else c.textSecondary) }
             }
-            transfers[d.address]?.let { DeviceSyncDetailView(it) }
+            transfers[d.address]?.let { DeviceSyncDetailView(it, syncCard) }
             networks[d.address]?.let { network ->
                 val message = when (network.phase) {
                     LocalFileNetworkPhase.Idle -> null
@@ -276,19 +331,35 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                     trackColor = c.accentSoft, modifier = Modifier.fillMaxWidth().clip(CircleShape))
             }
             experiences[d.address]?.let { DeviceEventView(it) }
-            if (inputs != null && meta?.tier == DriverTier.Plugin) DeviceArchiveSection(d.address,inputs,status,busy == null && manual?.running != true)
+            if (inputs != null && meta?.tier == DriverTier.Plugin && traits?.archive != false) DeviceArchiveSection(d.address,inputs,status,busy == null && manual?.running != true)
             meta?.let { m ->
                 if (m.stability == Stability.Trial) Text(
                     "试用：这款设备由${if (m.tier == DriverTier.Plugin) "社区" else "公开资料"}适配" + (m.maintainer?.let { "，维护人 $it" } ?: "") + "，可能有不稳定的地方，有问题请反馈。",
                     style = RsType.caption, color = c.textTertiary)
             }
-            Text("要用它录音，到上面“录音输入”里点它。", style = RsType.caption, color = c.textTertiary)
+            Text(when {
+                separate -> "在「录音管理 → 录音输入」选“优先用 ${d.name}”，再开启Echo收音。卡上也会保存录音。结束实时收音后自动尝试同步。想提前取回录音，点“立即同步”。更早的录音可在“卡里的录音”里选择，Echo不会自动删除原件。"
+                syncCard -> "它自己录音，不用在“录音输入”里选。打开Echo时，它在附近就会自动同步。"
+                else -> "要用它录音，到「录音管理 → 录音输入」里选它。"
+            }, style = RsType.caption, color = c.textTertiary)
             ActionButton(if (confirmForget) "确定忘记？再点一次" else "忘记这台设备", ActionKind.Danger, enabled = manual?.running != true) {
                 if (!confirmForget) { confirmForget = true; return@ActionButton }
                 onForget()
             }
-            Text("忘记后不再自动连接；系统蓝牙里的配对不受影响。", style = RsType.caption, color = c.textTertiary)
+            Text(if (meta?.bindingGuide != null) "忘记时会先解除绑定。它不在身边时只删除本机记录，之后要在设备上解绑才能连别的 App。"
+                else "忘记后不再自动连接；系统蓝牙里的配对不受影响。", style = RsType.caption, color = c.textTertiary)
         }
+    }
+    cardFiles?.let { list ->
+        DeviceFilesDialog(list, if (app.resound.AppGraph.isOriginalAudioReady) app.resound.AppGraph.originalAudio.retentionDays.value else null,
+            onSync = { ids -> cardFiles = null; fileAction { inputs?.startSyncDevice(d.address, ids) } },
+            onDelete = { files -> cardFiles = null; fileAction { deleteFiles(files) } }, onDismiss = { cardFiles = null })
+    }
+    pendingFiles?.let { action ->
+        AlertDialog(onDismissRequest = { pendingFiles = null }, title = { Text("暂用手机麦克风？") },
+            text = { Text("操作卡里的文件时，Echo会先切回手机麦克风。操作结束后自动尝试恢复录音卡收音。") },
+            confirmButton = { TextButton(onClick = { pendingFiles = null; action() }) { Text("继续") } },
+            dismissButton = { TextButton(onClick = { pendingFiles = null }) { Text("取消") } })
     }
     selectableFiles?.let { files ->
         AlertDialog(onDismissRequest = { selectableFiles = null },title = { Text("选择离线录音") },
@@ -303,7 +374,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                                     selectedFiles = if(checked) selectedFiles+file.id else selectedFiles-file.id
                                 })
                                 val started = file.start.epochMillis?.let { android.text.format.DateFormat.format("MM-dd HH:mm",it) } ?: "时间未知"
-                                Text("$started · ${(file.durationMillis ?: 0)/1000} 秒 · ${formatBytes(file.bytes ?: 0)}")
+                                Text("$started · ${(file.durationMillis ?: 0)/1000} 秒" + (file.bytes?.let { " · ${formatBytes(it)}" } ?: ""))
                             }
                         }
                     }
@@ -323,6 +394,14 @@ internal data class LiveInfo(
     val settings: List<SettingItem>,
     val status: DeviceStatusModel,
 )
+
+internal fun syncInputText(state: CaptureState, input: String): String = when (state) {
+    CaptureState.Listening, CaptureState.Recording -> "Echo正在用${input}收音"
+    CaptureState.Paused -> "Echo收音已暂停"
+    CaptureState.MicBusy -> "麦克风被占用，Echo正在等待恢复收音"
+    CaptureState.NoPermission -> "缺少权限，Echo未收音"
+    CaptureState.Stopped -> "Echo未开启收音"
+}
 
 internal fun deviceSubtitle(d: DeviceState, meta: DriverMeta?, experience: app.resound.devices.DeviceExperience? = null): String = buildString {
     append(experience?.activity?.text() ?: when (d.status) {
@@ -357,29 +436,6 @@ internal fun agoText(at: Long?): String? {
     at ?: return null
     val m = (System.currentTimeMillis() - at) / 60_000
     return when { m < 1 -> "刚刚"; m < 60 -> "$m 分钟前"; m < 24 * 60 -> "${m / 60} 小时前"; else -> "${m / 1440} 天前" }
-}
-
-/** 设备只报错误码，文字在这里翻译 */
-internal fun ErrorCode.text(): String = when (this) {
-    ErrorCode.Unsupported -> "这台设备不支持这个操作"
-    ErrorCode.BadArgs -> "设备没接受这个设置"
-    ErrorCode.NotBound -> "设备还没和这部手机绑定"
-    ErrorCode.AlreadyBound -> "设备已经绑定了别的手机，请先在旧手机上解绑或重置设备"
-    ErrorCode.BindTimeout -> "绑定超时，请在设备上按键确认后重试"
-    ErrorCode.BusyRetry -> "设备正忙，稍后再试"
-    ErrorCode.NotFound -> "设备里找不到这段录音"
-    ErrorCode.NotConfirmed -> "录音还没确认保存，设备拒绝删除"
-    ErrorCode.ChecksumMismatch -> "传输校验没对上，会自动重传"
-    ErrorCode.StorageFull -> "设备存储已满"
-    ErrorCode.LowBattery -> "设备电量太低"
-    ErrorCode.StateConflict -> "设备当前状态不允许这样做（比如还在录音，要先在设备上停止保存）"
-    ErrorCode.VendorError -> "设备报告了一个错误"
-    ErrorCode.Disconnected -> "设备连接断开了，靠近手机后重试"
-    ErrorCode.Timeout -> "设备没有响应，靠近手机后重试"
-    ErrorCode.ProtocolError -> "设备回的数据看不懂，可能是固件不兼容"
-    ErrorCode.CryptoFailed -> "和设备的加密握手失败"
-    ErrorCode.WriteTooLong -> "命令太长，设备收不下"
-    ErrorCode.PermissionDenied -> "缺少蓝牙权限"
 }
 
 @Composable

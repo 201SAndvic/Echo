@@ -62,6 +62,18 @@ class VoiceprintRepositoryTest {
     }
     private suspend fun action(block: () -> Unit) { block(); withTimeout(5000) { scheduled.receive() } }
 
+    @Test fun pauseAndRestoreIsReversible() = runBlocking {
+        enroll()
+        val check = repository.checks(0L).first().values.first()
+        assertEquals(2, check.count)
+        assertEquals(1f, check.score!!, 0.0001f)
+        action { repository.pauseSamples(0L, listOf(check), true) }
+        val paused = repository.checks(0L).first().values.single { it.paused }
+        assertEquals(2, WindowedVoiceprint.trusted(db.voiceprint().samples()).size)
+        action { repository.pauseSamples(0L, listOf(paused), false) }
+        assertEquals(3, WindowedVoiceprint.trusted(db.voiceprint().samples()).size)
+    }
+
     @Test fun multiplePeopleKeepCorrectionsRenameAndDeleteWithoutLosingAudio() = runBlocking {
         enroll()
         val person = repository.addPerson("同事").getOrThrow()
@@ -86,6 +98,50 @@ class VoiceprintRepositoryTest {
         assertNull(db.voiceprint().line(lines.first().id)!!.speakerName)
         assertTrue(File(other.path).isFile)
         assertEquals(2, db.voiceprint().lines(other.id).size)
+    }
+
+    /** 卡 377：两个人被认成一个人，逐句改开；后台重新认人不改回去 */
+    @Test fun oneLineCanLeaveItsGroupAndStaysCorrected() = runBlocking {
+        enroll()
+        val (segment, lines) = segment()
+        suspend fun names() = db.voiceprint().lines(segment.id).map { it.speakerName }
+        repository.nameAndAssign(lines[1].id, "小王").getOrThrow(); scheduled.receive()
+        assertEquals(listOf("小王", "小王"), names())
+        assertEquals(2, repository.groupSize(lines[0].id))
+        val wang = db.voiceprint().people().single().id
+
+        repository.nameAndAssign(lines[0].id, "我", onlyThis = true).getOrThrow(); scheduled.receive()
+        assertEquals(listOf("我", "小王"), names())
+        repository.run()
+        assertEquals(listOf("我", "小王"), names())
+        assertEquals(1, repository.groupSize(lines[0].id))
+        // 取自另一句的人工样本留着，两句各代表各的人
+        assertEquals(mapOf(lines[0].id to 0L, lines[1].id to wang),
+            db.voiceprint().allSamples().filter { it.segmentId == segment.id }.associate { it.sourceLineId to it.personId })
+
+        // 以后再改原来那组，也不带上已经分出来的这句
+        action { repository.clearIdentity(lines[1].id) }
+        repository.run()
+        assertEquals(listOf("我", null), names())
+    }
+
+    @Test fun leavingDropsTheSampleTakenFromThatLine() = runBlocking {
+        enroll()
+        val (segment, lines) = segment()
+        repository.nameAndAssign(lines[0].id, "小王").getOrThrow(); scheduled.receive()
+        action { repository.clearIdentity(lines[0].id, onlyThis = true) }
+        repository.run()
+        val after = db.voiceprint().lines(segment.id)
+        assertEquals(listOf(null, "小王"), after.map { it.speakerName })
+        assertTrue(after[0].speakerManual)
+        assertTrue(db.voiceprint().allSamples().none { it.segmentId == segment.id })
+    }
+
+    @Test fun oneLineCanBeCorrectedAfterItsAudioIsGone() = runBlocking {
+        val (segment, lines) = segment()
+        File(segment.path).delete()
+        repository.nameAndAssign(lines[0].id, "小王", onlyThis = true).getOrThrow(); scheduled.receive()
+        assertEquals(listOf("小王", null), db.voiceprint().lines(segment.id).map { it.speakerName })
     }
 
     @Test fun expiredAudioStillAllowsManualIdentityWithoutInventingSample() = runBlocking {
@@ -141,10 +197,14 @@ class VoiceprintRepositoryTest {
         enroll()
         val (segment, lines) = segment()
         val (other, _) = segment(start = 10000, seconds = 2)
+        val feedback = mutableListOf<String>()
+        repository.onLearning = { feedback.add(it) }
         action { repository.markMe(lines[0].id) }
+        assertTrue(feedback.single().contains("新增声纹"))
         assertEquals(4, db.voiceprint().samples().size)
         assertEquals(2500, db.voiceprint().samples().last().durationMillis) // 只补所点句子，不再拼整组。
         action { repository.markMe(lines[1].id) }
+        assertTrue(feedback.last().contains("更新同组声纹"))
         assertEquals(4, db.voiceprint().samples().size)
         action { repository.markNotMe(lines[1].id) }
         assertEquals(3, db.voiceprint().samples().size)

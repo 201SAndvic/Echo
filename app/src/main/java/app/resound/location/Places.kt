@@ -121,6 +121,7 @@ class PlaceResolver(
     suspend fun removeManual(row: PlaceRow) = dao.delete(row.cell)
 
     suspend fun resolve(lat: Double, lng: Double): Place? = lock.withLock {
+        if (PrivacyFence.blocked) return@withLock null
         val stored = cached(lat, lng)
         if (stored != null || !settings.lookup.value) return@withLock stored
 

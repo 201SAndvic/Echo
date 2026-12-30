@@ -36,6 +36,17 @@ private class ServiceSlot<T : Any> {
  * 底层实现完成前，界面用 ui/preview 里的假数据开发。
  */
 object AppGraph {
+    internal lateinit var linkProvider: Lazy<app.resound.link.AndroidAgentLink>
+    val agentLink: app.resound.link.AgentLinkService get() = linkProvider.value
+    /** 智能体连接页用；官方服务没装配时为 null */
+    val agentLinkOrNull: app.resound.link.AgentLinkService? get() = if (::linkProvider.isInitialized) linkProvider.value else null
+    /** 用过智能体连接的才有值；没用过的不为它初始化任何东西 */
+    val activeAgentLink: app.resound.link.AgentLinkService? get() =
+        if (::linkProvider.isInitialized && linkProvider.isInitialized()) linkProvider.value else null
+    internal fun handoffLink() {
+        if (::linkProvider.isInitialized && linkProvider.isInitialized()) linkProvider.value.handoff()
+    }
+
     val channel: AppChannel = AppChannel.fromId(BuildConfig.APP_CHANNEL)
 
     lateinit var searchHistory: app.resound.search.SearchHistory
@@ -76,6 +87,8 @@ object AppGraph {
     var officialSettings: app.resound.official.OfficialSettings? = null
     internal val officialSupportId get() = (officialSettings as? app.resound.official.AndroidOfficialSettings)?.supportId
     var officialLlm: app.resound.official.OfficialLlm? = null
+    /** 点数快用完、用完、到账后的提醒；没装官方服务时为 null */
+    var creditAlerts: app.resound.official.CreditAlerts? = null
     /** 支付拉起器（卡 A5 装配）：只有装配了的支付方式才会显示 */
     var paymentLaunchers: Map<app.resound.official.PaymentKind, app.resound.official.PaymentLauncher> = emptyMap()
     /** 渠道包允许的支付方式（来自 AppChannel） */
@@ -172,6 +185,7 @@ object AppGraph {
     lateinit var quietSchedule: app.resound.capture.QuietSchedule
     val isQuietScheduleReady: Boolean get() = ::quietSchedule.isInitialized
 
+    internal var feedback: app.resound.feedback.FeedbackRepository? = null
     lateinit var problemReports: app.resound.diagnostics.ProblemReports
     val isProblemReportsReady: Boolean get() = ::problemReports.isInitialized
 

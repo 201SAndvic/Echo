@@ -49,7 +49,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +78,7 @@ import app.resound.capture.CaptureState
 import app.resound.capture.CaptureStatsRepository
 import app.resound.capture.DayStats
 import app.resound.capture.SetupGuide
+import app.resound.capture.PhoneMicGate
 import app.resound.capture.SetupItem
 import app.resound.capture.WatchdogEvent
 import app.resound.capture.WatchdogEventType
@@ -157,13 +157,32 @@ fun DevicesPage(bottomPadding: androidx.compose.ui.unit.Dp) {
     }
 }
 
-/** 设置首页和录音页上“硬件设备”一行右侧的状态：“TaoEcho 已连接”“未连接”“已添加 2 个” */
+/** 录音卡同步时手机仍可收音。硬件设备入口优先显示实际的设备连接。 */
 @Composable
 fun devicesSummary(): String {
+    val cards = if (app.resound.AppGraph.isDevicesReady)
+        app.resound.AppGraph.devices as? app.resound.devices.android.DeviceInputs else null
+    if (cards != null) {
+        val states by cards.currentDeviceStates.collectAsStateWithLifecycle()
+        val sync by cards.manualSyncStates.collectAsStateWithLifecycle()
+        linkedDeviceSummary(states.values, sync)?.let { return it }
+    }
     if (!app.resound.AppGraph.isInputsReady) return "未连接"
     val status by app.resound.AppGraph.inputs.status.collectAsStateWithLifecycle()
     val using = status.using
     return if (using.kind != app.resound.audio.InputKind.Phone) "${using.name} 已连接" else "未连接"
+}
+
+internal fun linkedDeviceSummary(devices: Collection<app.resound.devices.hub.HubDevice>,
+                                sync: Map<String, app.resound.devices.android.ManualSyncState>): String? {
+    val linked = devices.filter { it.connection.isLinked() }
+    if (linked.any { it.connection == app.resound.devices.hub.ConnectionState.Backfilling || sync[it.platformHandle]?.running == true })
+        return "已连接 · 正在同步"
+    return when (linked.size) {
+        0 -> null
+        1 -> "${linked.single().displayName} 已连接"
+        else -> "已连接 ${linked.size} 台"
+    }
 }
 
 /** 高级与诊断：整理要求（提示词）、每日统计、守护记录、麦克风占用、导出 */
@@ -308,7 +327,9 @@ private fun StatusCard(capture: CaptureController) {
             Dot(dotColor, 9.dp)
             Spacer(Modifier.width(8.dp))
             AnimatedContent(
-                targetState = status.quietName?.let { "${it}中" } ?: stateTitle(status.state),
+                targetState = if (status.busyDetail == PhoneMicGate.DETAIL) PhoneMicGate.DETAIL
+                    else if (status.busyDetail == app.resound.audio.CaptureHealth.ZERO_PCM) "麦克风没有声音"
+                    else status.quietName?.let { "${it}中" } ?: stateTitle(status.state),
                 transitionSpec = {
                     (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { -it / 2 } + fadeOut())
                 },
@@ -360,10 +381,12 @@ private fun stateTitle(state: CaptureState) = when (state) {
 
 private fun stateDetail(state: CaptureState, elapsed: Long, pausedUntil: Long?, busyDetail: String?) = when (state) {
     CaptureState.Stopped -> "点“开始聆听”后，有人说话才会录"
-    CaptureState.Listening -> "安静中 · 已持续 ${formatDuration(elapsed)}"
+    CaptureState.Listening -> "波形显示环境音量，检测到人声才保存录音"
     CaptureState.Recording -> "检测到人声 · 本段 ${formatDuration(elapsed, seconds = true)}"
     CaptureState.Paused -> resumeAt(pausedUntil)?.let { "将在 ${formatUpcoming(it)} 自动恢复" } ?: "手动暂停中"
-    CaptureState.MicBusy -> busyDetail?.let { "$it，结束后自动恢复" } ?: "通话或其他 App 在用麦克风，结束后自动恢复"
+    CaptureState.MicBusy -> if (busyDetail == PhoneMicGate.DETAIL) "打开系统麦克风后，按当前收音计划恢复"
+        else if (busyDetail == app.resound.audio.CaptureHealth.ZERO_PCM) "持续收到静音，正在重试。请检查系统麦克风开关和录音输入。"
+        else busyDetail?.let { "$it，结束后自动恢复" } ?: "通话或其他 App 在用麦克风，结束后自动恢复"
     CaptureState.NoPermission -> "需要麦克风和通知权限"
 }
 
@@ -394,11 +417,11 @@ private fun StatsGrid(day: DayStats?) {
         Triple("录音片段", day?.let { "${it.segmentCount} 段" } ?: "—", null),
         Triple("服务在跑", day?.let { formatDuration(it.runningMillis) } ?: "—", null),
         Triple(
-            "被关掉 / 已恢复",
+            "中断 / 服务恢复",
             day?.let { "${it.killedCount} / ${it.recoveredCount}" } ?: "—",
             day?.let { if (it.killedCount > it.recoveredCount) c.critical else if (it.killedCount > 0) c.warning else c.good },
         ),
-        Triple("漏录时长", day?.let { formatDuration(it.gapMillis) } ?: "—", day?.let { if (it.gapMillis > 0) c.warning else null }),
+        Triple("中断时长上限", day?.let { formatDuration(it.gapMillis) } ?: "—", day?.let { if (it.gapMillis > 0) c.warning else null }),
         Triple("${appDisplayName}自身耗电（估算）", day?.appPowerPerHour?.let { String.format(Locale.CHINA, "约 %.1f%%/时", it) } ?: "数据不足", null),
     )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -476,14 +499,20 @@ private fun humanDetail(raw: String?): String? {
         "controller" -> "在 App 里开启"
         "system-sticky" -> "系统自动重新拉起"
         "notification" -> "从通知栏恢复"
+        "foreground-recovery" -> "回到应用后恢复"
+        "recovery-notice" -> "打开中断提醒后恢复"
         "pause-timer", "alarm" -> "暂停到点自动恢复"
         "watchdog" -> "定时检查发现后拉起"
         else -> null
     }
     if (raw.contains("PACKAGE_REPLACED") || raw.contains("BOOT_COMPLETED")) return "安卓不允许后台自己开麦克风，打开${appDisplayName}或点通知即可恢复"
     Regex("约 (\\d+)ms").find(raw)?.let { m ->
-        val sec = m.groupValues[1].toLong() / 1000
-        return "中断约 " + if (sec >= 60) "${sec / 60} 分 ${sec % 60} 秒" else "$sec 秒"
+        val millis = m.groupValues[1].toLongOrNull() ?: return null
+        val sec = millis / 1000 + if (millis % 1000 > 0) 1 else 0
+        val duration = if (sec >= 60) "${sec / 60} 分 ${sec % 60} 秒" else "$sec 秒"
+        if (!raw.contains("上界估计")) return "中断约 $duration"
+        val cause = app.resound.diagnostics.CaptureExit.entries.find { raw.endsWith("退出原因=" + it.name) }
+        return listOfNotNull(cause?.label, "心跳缺口上限约 $duration", cause?.advice).joinToString(" · ")
     }
     return raw
 }
@@ -492,15 +521,21 @@ private fun humanDetail(raw: String?): String? {
  * 把连续的“麦克风被占用 / 释放”合并成一条（按时间倒序的列表），
  * 例如“麦克风让给别的应用 · 13:32–14:14 共 9 次”，避免几百条刷屏。
  */
-private fun compactEvents(events: List<WatchdogEvent>): List<WatchdogEvent> {
-    val micTypes = setOf(WatchdogEventType.MicBusy, WatchdogEventType.MicReleased)
+private fun WatchdogEvent.micIssue(): String? = when {
+    detail == PhoneMicGate.DETAIL -> "等待麦克风开启"
+    detail?.startsWith(app.resound.audio.CaptureHealth.ZERO_PCM) == true -> "麦克风没有声音"
+    else -> null
+}
+
+internal fun compactEvents(events: List<WatchdogEvent>): List<WatchdogEvent> {
+    fun canGroup(e: WatchdogEvent) = e.type == WatchdogEventType.MicReleased || (e.type == WatchdogEventType.MicBusy && e.micIssue() == null)
     val out = mutableListOf<WatchdogEvent>()
     var i = 0
     while (i < events.size) {
         val e = events[i]
-        if (e.type !in micTypes) { out += e; i++; continue }
+        if (!canGroup(e)) { out += e; i++; continue }
         var j = i
-        while (j < events.size && events[j].type in micTypes) j++
+        while (j < events.size && canGroup(events[j])) j++
         val run = events.subList(i, j)
         val times = run.count { it.type == WatchdogEventType.MicBusy }
         if (run.size <= 2) out += run
@@ -517,7 +552,7 @@ private fun compactEvents(events: List<WatchdogEvent>): List<WatchdogEvent> {
 @Composable
 private fun AllEventsSheet(events: List<WatchdogEvent>, onClose: () -> Unit) {
     val c = Rs.colors
-    ModalBottomSheet(
+    StableBottomSheet(
         onDismissRequest = onClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = c.background,
@@ -548,15 +583,15 @@ private fun EventRow(e: WatchdogEvent, last: Boolean) {
     val (title, color) = when (e.type) {
         WatchdogEventType.ServiceStarted -> "开始聆听" to c.good
         WatchdogEventType.ServiceStopped -> "停止" to c.textTertiary
-        WatchdogEventType.Killed -> "被系统关掉" to c.critical
-        WatchdogEventType.Recovered -> "自动恢复" to c.good
+        WatchdogEventType.Killed -> "收音中断" to c.critical
+        WatchdogEventType.Recovered -> "服务已恢复" to c.good
         WatchdogEventType.Paused -> "暂停" to c.warning
         WatchdogEventType.Resumed -> "恢复" to c.good
-        WatchdogEventType.MicBusy -> "麦克风让给别的应用" to c.warning
-        WatchdogEventType.MicReleased -> "收回麦克风" to c.good
+        WatchdogEventType.MicBusy -> (e.micIssue() ?: "麦克风让给别的应用") to c.warning
+        WatchdogEventType.MicReleased -> "麦克风恢复可用" to c.good
         WatchdogEventType.InputSwitched -> "录音输入切换" to c.accent
         WatchdogEventType.BootRestart ->
-            (if (e.detail?.contains("PACKAGE_REPLACED") == true) "App 升级后待恢复" else "开机后待恢复") to c.warning
+            (if (e.detail?.contains("PACKAGE_REPLACED") == true) "App 升级后待恢复" else "等待恢复收音") to c.warning
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.Top) {
         Text(formatClock(e.at), style = RsType.subhead, color = c.textSecondary, modifier = Modifier.widthIn(min = 48.dp))
@@ -578,11 +613,25 @@ private fun SetupSection(setup: SetupGuide) {
     val c = Rs.colors
     var version by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { version++ }
+    val context = LocalContext.current
+    androidx.compose.runtime.DisposableEffect(context) {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context, intent: Intent) { version++ }
+        }
+        val registered = runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(context, receiver,
+                android.content.IntentFilter(android.media.AudioManager.ACTION_MICROPHONE_MUTE_CHANGED),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.isSuccess
+        onDispose { if (registered) context.unregisterReceiver(receiver) }
+    }
     val items = remember(version) { setup.items() }
     val doneCount = items.count { it.done == true }
     Section("后台设置", trailing = {
         Text("$doneCount / ${items.size} 已完成", style = RsType.caption, color = if (doneCount == items.size) c.good else c.accent)
     }) {
+        Text("系统权限会自动复查。自启动、厂商省电策略和最近任务锁定等手动确认项，请在系统更新或清理后重新核对。",
+            style = RsType.caption, color = c.textSecondary, modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
         // 卓易通里的设置要对卓易通本身做，先说清楚，免得在Echo的设置里找半天
         val container = (LocalContext.current.applicationContext as? app.resound.ResoundApp)?.pipelineDiagnostics?.system ==
             app.resound.scheduling.BackgroundSystem.Type.Container
@@ -656,16 +705,16 @@ private fun MarkRangeSection() {
             }
         }
     }
-    Section("打点“记一下”") {
+    Section("标记范围") {
         RsCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
-            Text("录音时在通知栏、长按图标或桌面小组件点“记一下”，回放时点“📍记一下”。打点前后这段会整理得更细、附上关键原话，原声也按重点保留。",
+            Text("聆听、专题和回放时都能点“标记”，也可以长按一句原话来标记。整理时会重点关注标记前后的内容。",
                 style = RsType.caption, color = c.textSecondary)
             Spacer(Modifier.height(14.dp))
             Choices("往前包含", range.beforeMillis) { settings.setRange(it, range.afterMillis) }
             Spacer(Modifier.height(14.dp))
             Choices("往后包含", range.afterMillis) { settings.setRange(range.beforeMillis, it) }
             Spacer(Modifier.height(10.dp))
-            Text("只影响之后新打的点。", style = RsType.caption, color = c.textTertiary)
+            Text("只影响新标记，已有标记的范围不变。", style = RsType.caption, color = c.textTertiary)
         }
     }
 }
@@ -699,9 +748,12 @@ private fun ExportRow(stats: CaptureStatsRepository) {
     // 问题记录已包含这里的运行诊断，只留一个按钮，免得用户分不清两份记录。
     if (app.resound.AppGraph.isProblemReportsReady) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            app.resound.ui.settings.ExportProblemPill()
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (app.resound.AppGraph.feedback != null) Pill("去问题反馈", filled = true) { app.resound.ui.settings.FeedbackNav.open() }
+                app.resound.ui.settings.ExportProblemPill()
+            }
             Spacer(Modifier.height(8.dp))
-            Text("遇到闪退或功能不对，导出发给开发。只含运行情况和出错位置，不含原话、待办和密钥。",
+            Text("遇到问题可以直接去问题反馈，问题记录会自动附上；也可以导出发给开发。只含运行情况和出错位置，不含原话、待办和密钥。",
                 style = RsType.caption, color = c.textTertiary, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
         }
         return

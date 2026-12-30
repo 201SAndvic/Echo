@@ -67,7 +67,7 @@ fun VoiceprintCard(repo: VoiceprintRepository) {
             }
         }
         // 认出“我”要拿别人的声音作对照；点“不是我”就会留下不具名的对照，不用给每个人起名。
-        Text("不用给每个人起名。想记住某个人时，在原话里长按那个人说的一句，选“是谁说的”。", style = RsType.caption, color = c.textTertiary,
+        Text("长按原话选“是谁说的”。选一段只有一个人说话的清晰录音，最好超过 3 秒。同一录音里同一组只留一份样本。手机会拿这些声音做对比，达到门槛也可能认错。", style = RsType.caption, color = c.textTertiary,
             modifier = Modifier.padding(horizontal = 4.dp))
         Spacer(Modifier.height(10.dp))
         SpeakerGestureCard(people)
@@ -182,8 +182,8 @@ internal fun personColor(person: VoiceprintPerson): Color {
 }
 
 internal fun personStatus(p: VoiceprintPerson): String = when {
-    p.ready -> "已能认出 · ${p.samples} 段 · ${minutes(p.seconds)}"
-    p.samples > 0 -> "学习中 · ${p.samples} 段，还需多一些声音"
+    p.ready -> "可尝试识别 · 有效 ${p.samples} 段 · ${p.seconds} 秒"
+    p.samples > 0 -> "有效 ${p.samples} 段 · ${p.seconds} 秒，需至少 3 段共 30 秒"
     else -> "还没有声音"
 }
 

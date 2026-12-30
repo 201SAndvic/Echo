@@ -866,7 +866,7 @@ internal fun ItemRow(item: MemoryItem, checkable: Boolean, onToggle: () -> Unit,
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CategoryChip(item.category, item.kind)
-                // 卡 296：已经由涛声写进手机日历的，标一个小“日历”；加入、撤销时淡入淡出
+                // 卡 296：已经由Echo写进手机日历的，标一个小“日历”；加入、撤销时淡入淡出
                 val inCalendar = app.resound.calendar.CalendarLinks.all(androidx.compose.ui.platform.LocalContext.current).containsKey(item.id)
                 androidx.compose.animation.AnimatedVisibility(inCalendar && !done,
                     enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = 0.6f),

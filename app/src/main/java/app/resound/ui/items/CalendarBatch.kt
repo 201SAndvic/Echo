@@ -63,7 +63,7 @@ import kotlinx.datetime.toKotlinLocalDate
 
 /**
  * 卡 296：待办批量加入手机日历。多选栏的“加入日历”和周视图的“排进日历”都打开这个面板。
- * 用户只做一件事：看一眼清单，点“加入 N 条”。写到哪个日历由涛声挑（可改），没定日子的可以当场定，跳过的写明原因；
+ * 用户只做一件事：看一眼清单，点“加入 N 条”。写到哪个日历由Echo挑（可改），没定日子的可以当场定，跳过的写明原因；
  * 加完能一键撤销。只往日历里加，之后待办再改，日历里那条不跟着变。
  */
 @Composable
@@ -204,7 +204,7 @@ internal fun CalendarBatchSheet(items: List<MemoryItem>, title: String, subtitle
                 announce(context, added, chosenEntries.size - added.size, cal.name)
             }
         }
-        Text("只往日历里加：之后在涛声里改时间、完成或删除，日历里那条不跟着变。", style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(start = 4.dp))
+        Text("只往日历里加：之后在Echo里改时间、完成或删除，日历里那条不跟着变。", style = RsType.caption, color = c.textTertiary, modifier = Modifier.padding(start = 4.dp))
     }
 }
 
@@ -311,8 +311,8 @@ private fun NoCalendarCard(onCreate: () -> Unit) {
     val c = Rs.colors
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(c.card).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("手机上还没有能写入的日历", style = RsType.body.copy(fontWeight = FontWeight.Medium), color = c.text)
-        Text("可以在日历 App 里登录账号；或者在本机新建一个“涛声”日历（不跟账号同步）。", style = RsType.caption, color = c.textSecondary)
-        Text("新建“涛声”日历", style = RsType.subhead.copy(fontWeight = FontWeight.Medium), color = c.accent,
+        Text("可以在日历 App 里登录账号；或者在本机新建一个“Echo”日历（不跟账号同步）。", style = RsType.caption, color = c.textSecondary)
+        Text("新建“Echo”日历", style = RsType.subhead.copy(fontWeight = FontWeight.Medium), color = c.accent,
             modifier = Modifier.clip(CircleShape).background(c.accentSoft).springClick(onCreate).padding(horizontal = 14.dp, vertical = 7.dp))
     }
 }

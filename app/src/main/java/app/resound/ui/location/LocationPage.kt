@@ -154,6 +154,69 @@ fun LocationPage(repo: LocationRepository, bottom: Dp) {
                 }
             }
         }
+        val fence = app.resound.location.PrivacyFence
+        val s by fence.state.collectAsStateWithLifecycle()
+        var radius by remember { mutableStateOf("200") }
+        var confirm by remember { mutableStateOf(false) }
+        fun change(update: (app.resound.location.FenceState) -> app.resound.location.FenceState) {
+            fence.configure(update)
+            repo.tracker.stop()
+            refreshNow()
+        }
+        RsCard {
+            Text("隐私区域 · 体验", style = RsType.headline, color = c.text)
+            Text("在要保护的地点添加围栏。开启后约每 15 秒请求定位，更耗电。定位有误差和延迟，不能保证一进门就停录。", style = RsType.caption, color = c.textSecondary)
+            if (enabled) {
+                Text("半径（米，100 到 5000）", style = RsType.caption, color = c.textSecondary)
+                EditField(radius, "200") { radius = it.filter(Char::isDigit).take(4) }
+                val currentFix by repo.tracker.currentFix.collectAsStateWithLifecycle()
+                val fix = currentFix ?: latest
+                val meters = radius.toIntOrNull() ?: 0
+                if (fix != null && System.currentTimeMillis() - fix.at in 0L..90000L && fix.accuracy <= 150 && meters in 100..5000) {
+                    Text("＋ 添加当前位置 · 误差约 ${fix.accuracy.toInt()} 米", color = c.accent,
+                        modifier = Modifier.springClick {
+                            if (System.currentTimeMillis() - fix.at in 0L..90000L)
+                                change { it.copy(zones = (it.zones + app.resound.location.Zone(fix.lat,fix.lng,meters)).distinct()) }
+                        }.padding(vertical = 10.dp))
+                } else Text("刷新当前位置", color = c.accent, modifier = Modifier.springClick { repo.tracker.fixNow(true) }.padding(vertical = 10.dp))
+            } else Text("先打开上方的位置记录。", color = c.textSecondary)
+            s.zones.forEachIndexed { i, zone ->
+                val center = "%.4f, %.4f".format(zone.lat,zone.lng)
+                Text("区域 ${i+1} · ${zone.radius} 米 · $center",color=c.textSecondary,style=RsType.caption)
+                Text("移除区域 ${i+1}", color = c.accent, modifier = Modifier.springClick {
+                    change { it.copy(zones = it.zones - zone) }
+                }.padding(vertical = 8.dp))
+            }
+            if (s.zones.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("启用围栏", modifier = Modifier.weight(1f), color = c.text)
+                    Toggle(s.enabled) { on -> if (!on || enabled) change { it.copy(enabled = on) } }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("进入后暂停收音", modifier = Modifier.weight(1f), color = c.text)
+                    Toggle(s.stop) { on -> change { it.copy(stop = on) } }
+                }
+                listOf(true,false).forEach { entry ->
+                    val seconds = if (entry) s.enter else s.exit
+                    Text((if (entry) "进入延迟" else "离开延迟") + " · $seconds 秒 ›", color = c.accent,
+                        modifier = Modifier.springClick {
+                            val next = when(seconds) { 0 -> 30; 30 -> 60; 60 -> 120; else -> 0 }
+                            change { if (entry) it.copy(enter = next) else it.copy(exit = next) }
+                        }.padding(vertical = 10.dp))
+                }
+            }
+            Text("关闭停录时，区域内只用手机转写。若同时开启仅自定义，录音先排队。定位不明时按区域内处理。为防摘要和备份夹带私密内容，触发后全局暂停自定义转写、联网整理、推送和备份，离开只恢复收音。手动解除后历史内容也可能外发。", color = c.textSecondary, style = RsType.caption)
+            Text(when {
+                s.enabled && s.unknown -> "等待可靠定位"
+                s.inside -> "区域内"
+                s.enabled -> "区域外或等待确认"
+                else -> "围栏未启用"
+            } + if (s.blocked) " · 已限制外发" else "", color = c.text)
+            if (s.locked && (!s.enabled || (!s.inside && !s.unknown))) {
+                Text(if (confirm) "确认允许历史内容外发" else "解除外发限制", color = c.critical,
+                    modifier = Modifier.springClick { if (confirm) fence.release(); confirm = !confirm }.padding(vertical = 10.dp))
+            }
+        }
         val tripEnabled by repo.settings.tripEnabled.collectAsStateWithLifecycle()
         val askActivity = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             repo.refreshTrip()
@@ -346,15 +409,15 @@ private fun PlaceSettings(repo: LocationRepository, lookup: Boolean, hasKey: Boo
             }
             if (editing) {
                 Spacer(Modifier.height(8.dp))
+                val reveal = app.resound.ui.settings.rememberSecretReveal()
                 androidx.compose.foundation.text.BasicTextField(
                     value = key, onValueChange = { key = it.trim() }, singleLine = true,
                     textStyle = RsType.body.copy(color = c.text), cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
-                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    visualTransformation = app.resound.ui.settings.secretTransformation(true, reveal),
                     modifier = Modifier.fillMaxWidth(),
                     decorationBox = { inner ->
                         Box(Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp)).background(c.fill).padding(horizontal = 14.dp, vertical = 12.dp)) {
-                            if (key.isEmpty()) Text("粘贴高德 Web 服务 Key", style = RsType.body, color = c.textTertiary)
-                            inner()
+                            app.resound.ui.settings.PasteKeyBox(key, "粘贴高德 Web 服务 Key", true, reveal, { key = it }, inner)
                         }
                     },
                 )

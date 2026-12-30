@@ -46,7 +46,7 @@ class DoubaoFallbackTest {
             beforeAudio()
             return when (source) {
                 TranscribeSource.Doubao -> { assertEquals("doubao-key", key); doubao() }
-                TranscribeSource.Custom -> { assertEquals("custom-key", key); custom() }
+                TranscribeSource.Custom -> { assertEquals("custom-key", key); beforeAudio(); custom() }
                 else -> error("来源错误")
             }
         }

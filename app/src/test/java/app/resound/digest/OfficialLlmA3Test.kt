@@ -1,5 +1,6 @@
 package app.resound.digest
 
+import app.resound.testing.cancelAndWait
 import android.app.Application
 import androidx.room.Room
 import androidx.sqlite.driver.AndroidSQLiteDriver
@@ -39,7 +40,6 @@ import app.resound.transcribe.TranscribeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -105,7 +105,11 @@ class OfficialLlmA3Test {
         }
         private val discovery = OfficialDiscovery(emptyList(), { error("意外发现") }, { _, _ -> false }, { null }, {}, config)
         val official = OfficialClient(discovery, requests, Dispatchers.Unconfined, 10) { 0L }
-        val llm = OfficialLlm(official, requests, settings, Dispatchers.Unconfined, { 1000L }) { "ask-id" }
+        val gate = app.resound.official.CreditGate(official.wallet, {}, object : app.resound.official.CreditGateStore {
+            override fun load(): String? = null
+            override fun save(value: String) {}
+        }) { 1000L }
+        val llm = OfficialLlm(official, requests, settings, Dispatchers.Unconfined, { 1000L }, credits = gate) { "ask-id" }
         val client = LlmClient(http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val labels = request.headers("X-TS-Strategy")
@@ -290,7 +294,7 @@ class OfficialLlmA3Test {
                 }
             }
         } finally {
-            scope.cancel()
+            scope.cancelAndWait()
             AppGraph.strategyProvider = oldProvider
             AppGraph.prompts = oldPrompts ?: prompts
         }
@@ -314,10 +318,30 @@ class OfficialLlmA3Test {
         assertEquals(4, runs.map { it.getString("id") }.distinct().size)
     }
 
+    /** 卡 369：点数用完后自动任务不再反复请求，直接用自己的备用模型；用户亲手点的照常发 */
+    @Test fun autoRequestsStopAfterCreditsRunOutButManualOnesStillTry() = runBlocking {
+        val f = Fixture()
+        f.selectOfficial()
+        f.settings.consentProcessors("p1")
+        val auto = app.resound.official.LedgerRun("0123456789abcdef", null, app.resound.official.RunAction.Auto)
+        f.code = OfficialError.InsufficientCredits
+        repeat(3) { kotlinx.coroutines.withContext(auto) { f.run() } }
+        assertEquals("只有第一次真的发出去", 1, f.sent.size)
+        assertEquals("每次都由备用模型接着整理", 3, f.seen.count { it != OfficialLlmProvider.ID })
+        f.byokFails = true
+        try { kotlinx.coroutines.withContext(auto) { f.run() }; fail() } catch (e: LlmException) { assertEquals(OUT_OF_CREDITS, e.detail) }
+        f.code = null
+        f.run()
+        assertEquals("亲手点的照常请求", 2, f.sent.size)
+        assertNull(f.gate.state.value.digestStop)
+        kotlinx.coroutines.withContext(auto) { f.run() }
+        assertEquals("成功过一次，自动任务也恢复", 3, f.sent.size)
+    }
+
     @Test fun officialWirePurposeForEveryCallSite() = runBlocking {
         val expected = mapOf("合并事件" to "digest", "回顾" to "review", "夜里周报" to "review", "技能" to "skill",
             "重做技能" to "skill", "导入纪要" to "topic", "技能生成" to "draft", "专题整理" to "topic",
-            "手动待办" to "todo", "寻物" to "things", "问答推荐" to "ask")
+            "手动待办" to "todo", "寻物" to "things", "微信问题识别" to "ask", "问答推荐" to "ask")
         val f = Fixture()
         f.selectOfficial()
         f.settings.consentProcessors("p1")
