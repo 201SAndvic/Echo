@@ -16,7 +16,10 @@ import java.util.concurrent.TimeUnit
 
 class CaptureWatchdog(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        inspect(applicationContext as ResoundApp, early = TASK_REMOVED in tags)
+        val app = applicationContext as ResoundApp
+        if (app.store.prefs.getBoolean("enabled", false)) BackgroundTrace.inspected(app, CaptureService.alive)
+        val taskRemoved = TASK_REMOVED in tags
+        inspect(app, early = taskRemoved, taskRemoved = taskRemoved)
         return Result.success()
     }
     companion object {
@@ -25,8 +28,8 @@ class CaptureWatchdog(context: Context, params: WorkerParameters) : CoroutineWor
         /** 这是补充检查。厂商直接结束进程时可能没有移除任务回调，仍保留周期巡检。 */
         internal fun afterTaskRemoved(context: Context) {
             val check = OneTimeWorkRequestBuilder<CaptureWatchdog>()
-                .setInitialDelay(90, TimeUnit.SECONDS).addTag(TASK_REMOVED).build()
-            WorkManager.getInstance(context).enqueueUniqueWork(TASK_REMOVED, ExistingWorkPolicy.KEEP, check)
+                .setInitialDelay(30, TimeUnit.SECONDS).addTag(TASK_REMOVED).build()
+            WorkManager.getInstance(context).enqueueUniqueWork(TASK_REMOVED, ExistingWorkPolicy.REPLACE, check)
         }
 
         internal fun processStarted(app: ResoundApp) {
@@ -56,11 +59,15 @@ class CaptureWatchdog(context: Context, params: WorkerParameters) : CoroutineWor
             return overdue()
         }
 
-        private suspend fun inspect(app: ResoundApp, early: Boolean) {
+        private suspend fun inspect(app: ResoundApp, early: Boolean, taskRemoved: Boolean = false) {
             val prefs = app.store.prefs
             val wasAlive = CaptureService.alive
             if (!needsAlert(early, wasAlive, { CaptureService.probeHeartbeat() }) {
-                prefs.getBoolean("enabled", false) && overdue(prefs.getLong("heartbeat", 0), System.currentTimeMillis(), early)
+                prefs.getBoolean("enabled", false) && (
+                    // 划走后的巡检已给系统留出重启时间。服务不在时，旧心跳再新也不能说明仍在收音。
+                    (taskRemoved && !CaptureService.alive) ||
+                        overdue(prefs.getLong("heartbeat", 0), System.currentTimeMillis(), early)
+                )
             }) return
             val alive = CaptureService.alive
             if (alive && (!wasAlive || app.controller.status.value.isSpeakerPause)) return

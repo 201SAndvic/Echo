@@ -52,7 +52,7 @@ class AndroidSetupGuide(private val context: Context) : SetupGuide {
             if (!huawei) null else SetupItem("huawei_sleep_network", "休眠时保持网络连接", "设置 → 电池 → 更多电池设置；部分系统版本已取消此开关，设置后请手动确认。", manual("huawei_sleep_network")),
             if (!container) null else SetupItem("anco_host", "给卓易通本身也改成手动管理", "请在鸿蒙系统设置里检查卓易通，而不是Echo；HarmonyOS 5及以上部分版本已取消启动管理，找不到时不要照搬旧版路径。设置后请手动确认。", manual("anco_host")),
             *vendorSetupItems(vendor, context.appName, ::manual).toTypedArray(),
-            SetupItem("lock", "最近任务锁定", "打开最近任务，长按${context.appName}卡片并点锁定（不同手机叫法略有不同）；设置后请手动确认。", manual("lock")))
+            SetupItem("lock", "最近任务锁定", "打开最近任务，长按${context.appName}卡片并点锁定。要持续收音，请用主页键或返回桌面手势离开，清理时保留这张卡片。若收音通知消失，重新打开应用可恢复。", manual("lock")))
     }
     override fun open(key: String) {
         if (key == "lock") return // 最近任务锁定只有操作说明，没有可靠直达页面。

@@ -43,9 +43,32 @@ internal class ShortSpeech private constructor(
             archiveHash = "dc518d7f607de51a540ca823e447064696a58a40f59844f58a13e71076301081",
             fallbackUrls = emptyList()
         )
-        check(dir.usableSpace + archive.length() >= bundle.archiveBytes + bytes + 80_000_000) { "space" }
+        check(dir.usableSpace + archive.length() >= bundle.archiveBytes + (if (LocalModels.dualNpu.modelHash == QnnPool.DUAL_HASH) QnnPool.DUAL_BYTES else bytes) + 80_000_000) { "space" }
         downloadModelFile(bundle, archive, status)
         status("正在校验短句模型…")
+        val dual = LocalModels.dualNpu
+        if (dual.modelHash == QnnPool.DUAL_HASH) {
+            val target = LocalModels.directory(context, dual)
+            check(target.isDirectory || target.mkdirs())
+            val tmp = File(target, "dual.part")
+            try {
+                tmp.delete()
+                java.util.zip.ZipFile(archive).use { zip ->
+                    zip.getInputStream(requireNotNull(zip.getEntry("pool.tsw"))).use { pool ->
+                        QnnPool.restore(pool, cpu, tmp, 8650, 0, dual.modelBytes, dual.modelHash)
+                    }
+                }
+                check(tmp.length() == dual.modelBytes && LocalModels.hash(tmp) == dual.modelHash)
+                currentCoroutineContext().ensureActive()
+                File(dir, "tokens.txt").copyTo(File(target, "tokens.txt"), overwrite = true)
+                check(tmp.renameTo(File(target, dual.modelName)))
+                ModelVerification.record(target, dual)
+                archive.delete()
+            } finally {
+                tmp.delete()
+            }
+            return
+        }
         val file = File(dir, bundle.modelName)
         val part = File(dir, file.name + ".part")
         try {

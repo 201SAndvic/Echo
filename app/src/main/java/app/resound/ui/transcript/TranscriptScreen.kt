@@ -106,8 +106,12 @@ import app.resound.ui.settings.CustomModelForm
 import app.resound.ui.settings.SettingsInput
 import app.resound.transcribe.AndroidTranscribeSettings
 import app.resound.transcribe.TranscribeSource
+import app.resound.BuildConfig
+import app.resound.transcribe.local.LocalAsrConnection
+import app.resound.transcribe.local.LocalAsrLanguage
 import app.resound.transcribe.local.LocalBackend
 import app.resound.transcribe.local.LocalModel
+import app.resound.transcribe.local.candidateFactory
 import app.resound.transcribe.local.LocalModels
 import app.resound.transcribe.TranscribeSettings
 import app.resound.transcribe.MIN_INTERVAL
@@ -699,9 +703,15 @@ internal fun LocalModelOptions(settings: AndroidTranscribeSettings) {
     val backend by settings.backend.collectAsStateWithLifecycle()
     val language by settings.language.collectAsStateWithLifecycle()
     val actual by settings.localStatus.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val connection = remember(context) { LocalAsrConnection.get(context) }
+    val lastEngine by connection.lastEngine.collectAsStateWithLifecycle()
     val supported = LocalModels.npuSupported()
     Text("本地转写模型", style = RsType.body, color = c.text)
     Text("在手机上离线识别。点「下载」获取模型，点「选用」切换。", style = RsType.caption, color = c.textSecondary)
+    lastEngine?.let {
+        Text("最近一段 · $it", style = RsType.subhead, color = c.accent)
+    }
     LocalModel.entries.forEach { model ->
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -720,8 +730,20 @@ internal fun LocalModelOptions(settings: AndroidTranscribeSettings) {
     Spacer(Modifier.height(12.dp))
     Text("下载来源 · ${LocalModels.releaseSource}", style = RsType.caption, color = c.textTertiary)
     if (selected == LocalModel.SenseVoice) {
-        LocalLanguageChoice(language, settings::setLanguage)
+        val languageHint = if (BuildConfig.VOX_CPU) {
+            val eligible = candidateFactory?.select(LocalAsrLanguage.Chinese, null) != null
+            voxModelHint(language, eligible)
+        } else null
+        LocalLanguageChoice(language, languageHint, settings::setLanguage)
         if (supported) Choice(LocalBackend.entries.toList(), backend, { it.title }, onSelect = settings::setBackend)
+    }
+    if (selected == LocalModel.SenseVoice && app.resound.transcribe.local.KirinRecognizer.candidate) {
+        Choice(LocalBackend.entries.toList(), if (settings.kirinAuto) LocalBackend.Npu else LocalBackend.Cpu,
+            { if (it == LocalBackend.Npu) "自动（试用 HiAI）" else it.title }) {
+            settings.setKirinAuto(it == LocalBackend.Npu)
+        }
+        Text("自动语言模式下，用内置语音检查麒麟加速。检查失败、指定语言或超出长度时使用 CPU。",
+            style=RsType.caption,color=c.textSecondary)
     }
     Text(actual, style = RsType.caption, color = c.accent)
 }
@@ -736,7 +758,10 @@ private fun ShortModelRow(settings: AndroidTranscribeSettings) {
     val work by remember(context) {
         LocalModels.downloadActive(context, LocalModels.SHORT_WORK)
     }.collectAsStateWithLifecycle(null)
-    val installed = remember(revision, work) { profile.ready(LocalModels.directory(context, base), base) }
+    val installed = remember(revision, work) {
+        if (BuildConfig.QNN_DUAL) LocalModels.dualReady(context)
+        else profile.ready(LocalModels.directory(context, base), base)
+    }
     val prerequisites = remember(revision, work) {
         settings.modelReady(LocalBackend.Cpu) && settings.modelReady(LocalBackend.Npu)
     }
@@ -745,12 +770,14 @@ private fun ShortModelRow(settings: AndroidTranscribeSettings) {
     }
     Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 8.dp)) {
-            Text("NPU 短句加速", style = RsType.subhead, color = c.text)
+            Text(if (BuildConfig.QNN_DUAL) "NPU 短句加速与按段省电" else "NPU 短句加速", style = RsType.subhead, color = c.text)
             Text(when {
+                installed && BuildConfig.QNN_DUAL -> "使用 NPU 时自动按段调节算力"
                 installed -> "已就绪，长录音仍使用原模型"
                 !prerequisites -> "先下载上面的 CPU 和 NPU 模型"
                 work != null -> downloadLine(status.orEmpty(), work)
                 status != null && status.contains("失败") -> status
+                BuildConfig.QNN_DUAL && profile.ready(LocalModels.directory(context, base), base) -> "旧版短句加速已就绪。下载新版后自动按段省电，约 202 MB"
                 else -> "可选，从 ModelScope 下载约 202 MB，需预留 650 MB"
             }, style = RsType.caption, color = c.textSecondary)
         }
@@ -1266,7 +1293,7 @@ fun SpeakerLines(lines: List<TranscriptLine>, playlist: List<TranscriptLine> = l
                                     // 卡 211：人工改过的句子末尾标一下
                                     if (line.edited) withStyle(androidx.compose.ui.text.SpanStyle(color = c.textTertiary, fontSize = RsType.caption.fontSize)) { append("  已修正") }
                                 }
-                                Text(shown, style = RsType.body, color = if (now) c.accent else c.text, modifier = Modifier.fillMaxWidth()
+                                TranscriptBody(line.id, shown, color = if (now) c.accent else c.text, modifier = Modifier.fillMaxWidth()
                                     .bringIntoViewRequester(seen).clip(RoundedCornerShape(8.dp)).background(bg).combinedClickable(
                                     interactionSource = remember(line.id) { MutableInteractionSource() }, indication = null,
                                     onClick = { tap(line) }, onLongClick = { menuFor = line.id },

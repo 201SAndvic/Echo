@@ -68,6 +68,12 @@ internal object NpuModels {
 }
 
 object LocalModels {
+    val npu: ModelSpec get() = if (bundled) dualNpu else singleNpu
+
+    fun dualReady(context: Context): Boolean =
+        dualNpu.modelHash == QnnPool.DUAL_HASH && ready(context, dualNpu)
+
+
     const val bundled = app.resound.BuildConfig.BUNDLED_ASR
     const val xDecoder = "decoder-epoch-99-avg-1.onnx"
     const val xJoiner = "joiner-epoch-99-avg-1.int8.onnx"
@@ -85,7 +91,7 @@ object LocalModels {
         "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e", "model.int8.onnx",239233841,"c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51")
     /** 本机芯片对应的 NPU 模型；芯片不在表里时给 SM8650 的（只作占位，npuSupported() 为假时不会下载或使用） */
     internal val singleNpu: ModelSpec by lazy { (NpuModels.forSoc(soc()) ?: NpuModels.forSoc("SM8650")!!).spec() }
-    val npu: ModelSpec by lazy {
+    val dualNpu: ModelSpec by lazy {
         if (app.resound.BuildConfig.QNN_DUAL && NpuModels.normalize(soc()) == "SM8650")
             singleNpu.copy(id = "sense-sm8650-dual-v1", modelName = "dual.bin",
                 modelBytes = QnnPool.DUAL_BYTES, modelHash = QnnPool.DUAL_HASH)

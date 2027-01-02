@@ -74,6 +74,14 @@ bash tools/qnn8/dual/build.sh "$DEPS" "$QAIRT/include/QNN" "$DUAL"
 ./gradlew --offline -PofflineModels="$MODELS" -PlocalAsrValidation -PdualNative="$DUAL" :app:assembleDebug :app:assembleDebugAndroidTest
 ```
 
+SM8650 双图在执行每张图时申请 NOM，图执行结束即释放。查看 TaoDual 日志中的 `power=NOM` 或 `power=default`。前者代表驱动接受请求，实际频率仍受系统调度和温控影响。设备不提供接口或拒绝配置时，保留系统默认调度。可用下列命令在主机检查请求、失败和释放过程。
+
+```sh
+c++ -std=c++17 -I"$QAIRT/include/QNN" -I"$QAIRT/include/QNN/System" \
+  tools/qnn8/dual/nominal_test.cc -o "$DUAL/nominal_test"
+"$DUAL/nominal_test"
+```
+
 采样版使用 `./gradlew -Pprofileable -PdualNative="$DUAL" :app:assembleRelease`，与已安装版本核对签名后才可覆盖。Release 不传原生库目录时使用原有加载器。
 
 独立 Debug 验证包沿用上面的 BundledDeviceTest。SM8650 上先验证短句，再用 10 秒 PCM 核对服务 PID、模型累计加载数保持不变。查看 TaoDual 日志，确认同一进程只打印一次加载、先后完成 graph=133 和 graph=500。仅出现安装成功或有转写文本不足以证明两张图均已执行。其余五种骁龙只在内置离线模型的独立验证包中尝试对应的短图。
@@ -123,14 +131,3 @@ python3 tools/qnn8/device_matrix.py --serial "$SERIAL" --cases "$CASES" --power 
 - SM8650 上核对同一进程的 `driverSignals`、两张图执行次数和加载次数。其他五种骁龙核对各自的 Stub、CDSP FastRPC 打开同代 Skel 的日志、sherpa QNN 记录及短图命中。系统过滤日志时标记待核实。单独看到库名不足以证明执行成功。
 - HiAI 接口返回、CPU 回退和驱动是否真正调度 NPU 分开判断。无适配驱动的设备检查是否稳定选择 CPU。自动分块沿用原有停顿边界，额外切分只在 `ShortPauseDeviceTest` 显式开启。
 - `--power` 仅用于拔电、无线调试的真机。按基准、自动、自动、基准的顺序跑四轮，保持亮度、温度和后台负载相近。从模型安装后到整批识别完成读取整机电量计，单位为微安时。充电、电量计不可用、数值反升或没有可辨变化时返回空值。不同机型分别比较，不用模拟器或 CPU 毫秒推算续航。
-
-## 可选的环境音加速
-
-在仓库根目录执行，使用 Python 3.11 以上版本。第四个参数是与 [stage.py](../env-sound/htp/stage.py) 中 SHA-256 一致的资源包。权重和厂商库均由本地构建环境提供。
-
-```sh
-bash tools/qnn8/dual/build.sh "$DEPS" "$QAIRT/include/QNN" "$NATIVE" "$ENV_HTP_ZIP"
-./gradlew --offline -PofflineModels="$MODELS" -PdualNative="$NATIVE" -PkirinNative="$KIRIN_NATIVE" :app:assembleRelease
-```
-
-不传第四个参数时请使用新的输出目录，环境音继续走 CPU。环境音的 CPU 模型和类别表仍按原流程准备。检查 release 的 BuildConfig.ENV_HTP、APK 内 assets/env-htp/ 及 libtaosheng_dual.so 的 EnvHtpNative 入口。用真机核实独立进程执行与失败回退，验证边界见 [交付说明](../../docs/任务卡/070-环境音NPU实验-交付说明.md)。

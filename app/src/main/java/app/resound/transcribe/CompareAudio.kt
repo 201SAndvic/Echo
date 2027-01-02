@@ -9,11 +9,36 @@ import org.json.JSONObject
 internal fun holdPrivateUpload(blocked: Boolean, customOnly: Boolean, source: TranscribeSource?) =
     blocked && customOnly && source == TranscribeSource.Custom
 
-internal class Take(val name: String, val source: TranscribeSource, val response: AsrResult?, val failure: Exception?) {
+/** 短促的真实叠词保留。仅当短片段中同一段文字持续循环时过滤。 */
+internal fun AsrResult.usableTranscript(): AsrResult {
+    val valid = sentences.filter { line ->
+        val text = line.text
+        if (text.indices.none { Character.isLetterOrDigit(text.codePointAt(it)) }) return@filter false
+        val duration = (line.endMillis - line.startMillis).coerceAtLeast(1000)
+        if (text.length < 96 || text.length * 1000L <= duration * 25) return@filter true
+        val compact = text.filter { it.isLetterOrDigit() }.lowercase()
+        if (compact.length < 80) return@filter true
+        (1..minOf(32, compact.length / 10)).none { period ->
+            var run = 0
+            for (i in period until compact.length) {
+                run = if (compact[i] == compact[i - period]) run + 1 else 0
+                if (run >= maxOf(72, period * 9)) return@none true
+            }
+            false
+        }
+    }
+    return if (valid.size == sentences.size) this else copy(sentences = valid)
+}
+
+internal class Take(val name: String, val source: TranscribeSource, private val raw: AsrResult?, val failure: Exception?) {
+    val response = raw?.usableTranscript()
+
     fun json() = JSONObject().put("name", name).put("error", if (failure == null) "" else
         (failure as? AsrException)?.type?.human ?: "未完成").put("lines",JSONArray().apply {
-            response?.sentences?.forEach { put(JSONObject().put("s",it.startMillis).put("e",it.endMillis).put("t",it.text)) }
-        })
+            raw?.sentences?.forEach { put(JSONObject().put("s",it.startMillis).put("e",it.endMillis).put("t",it.text)) }
+        }).apply {
+            if (raw !== response) put("filtered", true)
+        }
 }
 internal suspend fun takeResult(name: String, source: TranscribeSource, retry: Boolean, run: suspend () -> AsrResult): Take {
     var again = retry
@@ -32,10 +57,10 @@ internal suspend fun compareAudio(settings: AndroidTranscribeSettings, segment: 
     selected: TranscribeSource, primary: suspend () -> AsrResult, local: (suspend () -> AsrResult)?,
     network: () -> Boolean, exists: suspend () -> Boolean, alternate: (TranscribeSource) -> Unit): AsrResult = supervisorScope {
     val store = settings.extra
-    if (!store.parallel.value) return@supervisorScope primary()
+    if (!store.parallel.value) return@supervisorScope primary().usableTranscript()
     val extras = runCatching { store.list() }.getOrDefault(emptyList()).filter { it.enabled &&
         !(selected == TranscribeSource.Custom && it.url == settings.customEndpoint && it.model == settings.customModel) }
-    if (extras.isEmpty() && local == null) return@supervisorScope primary()
+    if (extras.isEmpty() && local == null) return@supervisorScope primary().usableTranscript()
     val jobs = mutableListOf(async {
         takeResult(if (selected == TranscribeSource.Local) "本地 · " + settings.localModel.value.title else "主服务 · " + settings.customModel,selected,false,primary)
     })

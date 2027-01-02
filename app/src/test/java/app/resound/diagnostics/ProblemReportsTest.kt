@@ -119,7 +119,7 @@ class ProblemReportsTest {
                 """[{"id":"test","name":"测试","model":"test","baseUrl":"https://example.com/v1?key=$key","headers":{"X-Private-Header":"private-header-value"}}]""").commit()
             writeSizedFile(context.noBackupFilesDir, "voiceprint-samples/sample", 100)
             val file = reports.export()
-            assertTrue(file.canonicalPath.startsWith(context.cacheDir.canonicalPath + "/"))
+            assertTrue(file.canonicalPath.startsWith(context.cacheDir.canonicalPath + File.separator))
             val text = file.readText()
             for (output in listOf(copy, text)) {
                 listOf("TS-7K3M-9QXA", "E-4F2K9A7C", localRef, LlmError.TooSlow.human).forEach {
@@ -180,6 +180,25 @@ class ProblemReportsTest {
         assertEquals(20, limited.lines().count { "原因=内存不足(3)" in it })
         assertTrue("心跳缺口 1700000000000" in limited)
         assertTrue("当前尚未恢复的心跳缺口 1700000000000" in limited)
+    }
+
+    @Test fun truncatedReportKeepsRecoveryQueueAndPushStatusWithoutPrivateText() {
+        val report = buildString {
+            appendLine("版本名=测试\n其他运行日志")
+            appendLine("服务重启=1700000000000 最近守护提醒请求=无记录")
+            appendLine("转写队列 pending=12 lastRunAt=1700000000001")
+            repeat(2400) { appendLine("流水线 重复的统计记录") }
+            appendLine("推送诊断")
+            appendLine("类型=LocalFolder 文本模式=Off 范围天数=7 上次结果=已推送")
+            appendLine("最近 30 次推送日志")
+            appendLine("1700000000002 原话=私密样例")
+            appendLine("文件夹导入失败（最近 30 条）")
+        }
+        val result = limitProblemReport(scrubProblemReport(report))
+        assertTrue(result.toByteArray().size <= 65536)
+        assertTrue("服务重启=1700000000000" in result && "pending=12" in result)
+        assertTrue("范围天数=7 上次结果=已推送" in result && "1700000000002" in result)
+        assertFalse("私密样例" in result)
     }
 
     @Test fun localStorageSortsBySizeAndOnlyShowsDirectoryNamesAndDatabaseFiles() {

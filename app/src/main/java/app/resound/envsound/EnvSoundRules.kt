@@ -1,6 +1,6 @@
 package app.resound.envsound
 
-/** 整段证据用于过滤，间隙证据用于环境音标签和特别声音。 */
+/** 过滤只用整段证据。Tiny 标签需要与原声对齐的清晰间隙。 */
 object EnvSoundRules {
     const val speechLimit = .2f
     const val humanLimit = .05f
@@ -30,9 +30,46 @@ object EnvSoundRules {
     internal val storedNames = wholeNames + listOf("Subway, metro, underground", "Rail transport")
 
     data class Decision(val verdict: SegmentVerdict, val reason: String?, val tags: Set<EnvTag>, val sounds: Set<SpecialSound>, val skip: Boolean, val hold: Boolean)
-    fun decide(evidence: EnvSoundEvidence, settings: EnvSoundSettings, me: Boolean): Decision =
-        decide(evidence.whole, settings, me,
-            evidence.gaps.takeIf { !evidence.gapFailed && evidence.usedGapSamples >= EnvSoundGaps.MIN_SAMPLES } ?: emptyMap())
+    fun decide(evidence: EnvSoundEvidence, settings: EnvSoundSettings, me: Boolean, mayFilter: Boolean = true): Decision {
+        val gaps = evidence.gaps.takeIf { !evidence.gapFailed && evidence.usedGapSamples >= EnvSoundGaps.MIN_SAMPLES }
+            ?: emptyMap()
+        val scene = evidence.tiny
+        if (scene == null) {
+            // 兼容旧证据。导入和外放仍保留原有分类，只取消拦截动作。
+            val previous = decide(evidence.whole, settings, me, gaps)
+            return if (mayFilter) previous else previous.copy(skip = false, hold = false)
+        }
+        val enabled = settings.enabled && mayFilter && !me
+        // 照常记录只落背景提示。Media 会被后续查询排除，不能用于这一档。
+        val media = enabled && scene.media && scene.confirmed && settings.media != MediaMode.Keep
+        val music = enabled && !scene.media && scene.musicOnly
+        val label = tinyLabels(if (evidence.audibleMs?.isEmpty() == false) gaps else emptyMap(), settings, media)
+        val verdict = when {
+            media -> SegmentVerdict.Media
+            music -> SegmentVerdict.Skippable
+            else -> SegmentVerdict.Keep
+        }
+        val reason = when {
+            media -> "疑似影视"
+            music -> "音乐"
+            settings.enabled && scene.media -> MEDIA_BACKGROUND
+            else -> null
+        }
+        return Decision(verdict, reason, label.tags, label.sounds,
+            media && settings.media == MediaMode.SkipTranscribe,
+            music || media && settings.media == MediaMode.NoDigest)
+    }
+
+    // 仅接受经过 TinyAudibility 的候选，旧模型阈值不适用于这些分数。
+    private fun tinyLabels(gaps: Map<String, Float>, settings: EnvSoundSettings, media: Boolean): Labels {
+        fun hit(rule: Pair<Float, List<String>>) = rule.second.any { key ->
+            gaps[key]?.let { it in .90f..1f } == true
+        }
+        return Labels(
+            if (settings.enabled && settings.tags) tags.filterValues(::hit).keys else emptySet(),
+            if (settings.enabled && settings.specialSounds && !media) sounds.filterValues(::hit).keys else emptySet(),
+        )
+    }
 
     fun decide(scores: Map<String, Float>, settings: EnvSoundSettings, me: Boolean, gapScores: Map<String, Float> = emptyMap()): Decision {
         fun max(names: List<String>) = names.maxOfOrNull { scores[it] ?: 0f } ?: 0f

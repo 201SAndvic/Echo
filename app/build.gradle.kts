@@ -22,11 +22,46 @@ fun strategyKey(property: String): String {
 val offlineRoot = providers.gradleProperty("offlineModels")
     .orElse(providers.environmentVariable("TAOSHENG_OFFLINE_MODELS")).orNull
 val bundleModels = offlineRoot != null
+// 评测包可显式指定测试引擎。完整版只接受独立构建的 CPU 资产。
+val voxProbe = providers.gradleProperty("voxNative").orNull
+val voxCpu = providers.gradleProperty("voxCpuNative")
+    .orElse(providers.environmentVariable("TAOSHENG_VOX_CPU_NATIVE")).orNull
+val validating = project.hasProperty("localAsrValidation")
+val voxDebug = validating && (voxProbe != null || voxCpu != null)
+val voxRelease = !validating && voxCpu != null
+require(voxProbe == null || (voxCpu == null && validating))
+require(!voxDebug || (bundleModels && !project.hasProperty("deviceProbe") && !storeBuild))
 
 android {
     namespace = "app.resound"
     sourceSets.getByName("test").java.srcDir("../tools/ask-smoke/kotlin")
     sourceSets.getByName("main").java.srcDir("vendor/tinypinyin/java")
+    for ((variant, enabled) in listOf("debug" to voxDebug, "release" to voxRelease)) {
+        val target = sourceSets.getByName(variant)
+        if (!enabled) {
+            target.java.srcDir("src/standardAsr/java")
+            continue
+        }
+        val root = rootProject.file(requireNotNull(voxCpu ?: voxProbe))
+        val assets = root.resolve("assets/vox-asr")
+        val required = setOf("encoder.mnn", "decoder.mnn", "joiner.mnn", "tokens.txt",
+            "LICENSE", "NOTICE", "SDK-LICENSE", "SDK-NOTICE", "mnn-sherpa-third-party.txt")
+        require(required.all { assets.resolve(it).isFile })
+        require(root.resolve("jni/arm64-v8a/libtaosheng_vox.so").isFile)
+        if (voxCpu != null) {
+            require(root.resolve("engine.txt").readText().trim() == "cpu-dot-v1")
+            require(assets.list()?.toSet() == required + "FlatBuffers-LICENSE")
+            require(root.resolve("assets").list()?.toSet() == setOf("vox-asr"))
+            require(root.resolve("jni/arm64-v8a").list()?.toSet() == setOf("libtaosheng_vox.so"))
+        }
+        target.java.srcDir("src/voxProbe/java")
+        target.jniLibs.srcDir(root.resolve("jni"))
+        target.assets.srcDir(root.resolve("assets"))
+    }
+    if (voxDebug) {
+        sourceSets.getByName("testDebug").java.srcDir("src/voxProbe/test")
+        sourceSets.getByName("androidTestDebug").java.srcDir("src/voxProbe/androidTest")
+    }
     // 仅独立验证包包含本地生成的公开模型差量。
     val qnn8Assets = providers.gradleProperty("qnn8Assets").orNull
     if (qnn8Assets != null) {
@@ -34,7 +69,8 @@ android {
         sourceSets.getByName("debug").assets.srcDir(qnn8Assets)
     }
     val dualRoot = providers.gradleProperty("dualNative").orNull
-    val envHtp = dualRoot?.let { rootProject.file(it).resolve("assets/env-htp/env.pool").isFile } == true
+    // 兼容旧版双图制品目录，只打包 SenseVoice 所需资源，排除旧环境音模型。
+    androidResources { ignoreAssetsPatterns.add("env-htp") }
     val dualRelease = dualRoot != null && !project.hasProperty("localAsrValidation")
     if (dualRoot != null) {
         require(qnn8Assets == null && (dualRelease || (bundleModels && project.hasProperty("localAsrValidation"))))
@@ -79,8 +115,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 158
-        versionName = "2026.12.30-r4" + (providers.gradleProperty("previewNumber").orNull?.let {
+        versionCode = 160
+        versionName = "2027.01.02-r2" + (providers.gradleProperty("previewNumber").orNull?.let {
             require(it.matches(Regex("[1-9][0-9]*"))) { "previewNumber 必须为正整数" }
             "-preview.$it"
         } ?: "")
@@ -115,16 +151,17 @@ android {
 
     buildTypes {
         debug {
+            if (voxDebug) applicationIdSuffix = ".vox"
+            buildConfigField("boolean", "VOX_CPU", (voxDebug && voxCpu != null).toString())
             buildConfigField("boolean", "KIRIN_HIAI", kirinValidation.toString())
-            buildConfigField("boolean", "ENV_HTP", (envHtp && !dualRelease).toString())
             buildConfigField("boolean", "QNN_DUAL", (dualRoot != null && !dualRelease).toString())
             buildConfigField("boolean", "BUNDLED_ASR", bundleModels.toString())
             buildConfigField("boolean", "QNN_SHORT", (bundleModels || qnn8Assets != null).toString())
             buildConfigField("String", "STRATEGY_PUBLIC_KEY", strategyKey("strategyDebugPublicKey"))
         }
         release {
+            buildConfigField("boolean", "VOX_CPU", voxRelease.toString())
             buildConfigField("boolean", "KIRIN_HIAI", (kirinRoot != null && dualRelease).toString())
-            buildConfigField("boolean", "ENV_HTP", (envHtp && dualRelease).toString())
             buildConfigField("boolean", "QNN_DUAL", dualRelease.toString())
             buildConfigField("boolean", "BUNDLED_ASR", bundleModels.toString())
             buildConfigField("boolean", "QNN_SHORT", bundleModels.toString())

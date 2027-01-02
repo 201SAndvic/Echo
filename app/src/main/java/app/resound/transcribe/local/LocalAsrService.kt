@@ -11,6 +11,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.*
 import app.resound.transcribe.AsrAudioReader
+import app.resound.transcribe.AsrPart
 import app.resound.voiceprint.LocalSpeakerDiarizer
 import com.k2fsa.sherpa.onnx.*
 import kotlinx.coroutines.*
@@ -18,6 +19,21 @@ import kotlinx.coroutines.channels.Channel
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+/** 一个分人请求对应一次进度，保留首帧和完成帧，合并密集的跨进程通知。 */
+internal class DiarizationProgress {
+    private var lastPercent = -1
+    private var lastAt = 0L
+
+    fun shouldSend(done: Int, total: Int, now: Long): Boolean {
+        val percent = (done * 100L / total.coerceAtLeast(1)).toInt()
+        if (percent == lastPercent) return false
+        if (lastPercent >= 0 && done < total && now - lastAt < 200L) return false
+        lastPercent = percent
+        lastAt = now
+        return true
+    }
+}
 
 /** 单消费者队列 + 会话模型；忙时排队，空闲解绑由客户端控制。 */
 class LocalAsrService : Service() {
@@ -35,6 +51,9 @@ class LocalAsrService : Service() {
     private var dual: DualRecognizer? = null
     private var dualFailed = false
     private var cpuParallelFailed = false
+    private var candidate: AsrCandidate? = null
+    private var candidateKey: String? = null
+    private val failedCandidates = mutableSetOf<String>()
     private var family = ""
     private var shortKey = ""
     private var dropShort = false
@@ -205,7 +224,19 @@ class LocalAsrService : Service() {
             val backend=LocalBackend.valueOf(request.data.getString("backend")!!)
             val language=LocalAsrLanguage.fromCode(request.data.getString("language"))
             val selectedModel = LocalModel.valueOf(request.data.getString("model") ?: LocalModel.SenseVoice.name)
-            val spec = LocalModels.spec(backend, selectedModel)
+            val spec = if (backend == LocalBackend.Npu && request.data.getBoolean("allowShort") &&
+                LocalModels.dualReady(this)) LocalModels.dualNpu else LocalModels.spec(backend, selectedModel)
+            val trial = request.data.getString("candidate")
+                ?.takeIf { selectedModel == LocalModel.SenseVoice && candidateFactory != null && backend == LocalBackend.Cpu }
+                ?.takeUnless { it in failedCandidates }
+            if (candidateKey != trial) {
+                candidate?.close()
+                candidate = null
+                candidateKey = trial
+            }
+            var candidateChunks = 0
+            var candidateFallbacks = 0
+            var acceleratorRuns = 0
             val speakerSpec=LocalModels.speakers
             val speakerFile=File(LocalModels.directory(this,speakerSpec),speakerSpec.modelName)
             val speakers=separateSpeakers && (request.data.getInt("speakerCount", -1) == 2 || LocalModels.speakersEnabled(this))
@@ -218,7 +249,8 @@ class LocalAsrService : Service() {
             // 同一段录音切换对照组时，不能复用另一组的断点。
             val balance = spec.modelHash == QnnPool.DUAL_HASH && request.data.getBoolean("allowPause")
             val progressKey=LocalResumeKey(segment,pcm.size,pcm.fingerprint(),
-                backend.name + ":" + localRecognizerKey(spec,LocalModels.directory(this,spec),language),language.code,
+                (trial?.let { "$it:" } ?: "") + backend.name + ":" +
+                    localRecognizerKey(spec,LocalModels.directory(this,spec),language),language.code,
                 separateSpeakers,request.data.getInt("speakerCount",-1),request.data.getString("hotwords") ?: "",
                 "${packageManager.getPackageInfo(packageName,0).longVersionCode}:${speakerFile.length()}:${speakerFile.lastModified()}",speakers,
                 format = if (balance) 2 else 1)
@@ -228,8 +260,17 @@ class LocalAsrService : Service() {
                     val speech = request.data.getByteArray("vadFrames")?.let {
                         SharedSpeech(request.data.getString("vadPcm").orEmpty(), it).ranges(pcm.size, progressKey.fingerprint)
                     }
-                    diarizer.turns(pcm, request.data.getInt("speakerCount",-1), speech) { done,total ->
-                        send(request,2){putInt("done",done);putInt("total",total);putString("phase","区分说话人")}
+                    // 原生引擎会启动多个工作线程，在本地识别进程内读取累计 CPU 增量。
+                    val progress = DiarizationProgress()
+                    val cpuStart = Process.getElapsedCpuTime()
+                    try {
+                        diarizer.turns(pcm, request.data.getInt("speakerCount",-1), speech) { done,total ->
+                            if (progress.shouldSend(done,total,SystemClock.elapsedRealtime()) && request.id !in cancelled) {
+                                send(request,2){putInt("done",done);putInt("total",total);putString("phase","区分说话人")}
+                            }
+                        }
+                    } finally {
+                        if (speakers) times[AsrPart.DiarizeCpu.name] = Process.getElapsedCpuTime() - cpuStart
                     }
                 }
                 speakerDecision=if(separateSpeakers)diarizer.lastDecision else "关闭"
@@ -255,7 +296,7 @@ class LocalAsrService : Service() {
             send(request,8){putString("reason","resume-start");putString("segment",segment);putInt("total",chunks.size);putInt("done",progress.decoded.size)}
             val resumedChunks = progress.decoded.size
             var completedChunks = resumedChunks
-            fun commit(index: Int, decoded: OfflineRecognizerResult, usedKirin: Boolean) {
+            fun commit(index: Int, decoded: OfflineRecognizerResult, usedKirin: Boolean, usedVox: Boolean = false, usedDual: Boolean = false) {
                 check(index == completedChunks)
                 val chunk = chunks[index]
                 val tokens = if (selectedModel == LocalModel.XAsr) alignedXAsrTokens(decoded.text, decoded.tokens) else decoded.tokens.toList()
@@ -264,7 +305,13 @@ class LocalAsrService : Service() {
                 files.append(segment, index, value)
                 completedChunks++
                 replay(value,chunk)
-                send(request,2){putInt("done",index+1);putInt("total",chunks.size);putBoolean("kirin",usedKirin)}
+                send(request, 2) {
+                    putInt("done", index + 1)
+                    putInt("total", chunks.size)
+                    putBoolean("kirin", usedKirin)
+                    putBoolean("vox", usedVox)
+                    putBoolean("dualPower", usedDual)
+                }
             }
             var lanes = 1
             var finalLanes = 1
@@ -273,7 +320,7 @@ class LocalAsrService : Service() {
             val ecoThread = backend == LocalBackend.Cpu && limit > 1 &&
                 (Runtime.getRuntime().availableProcessors() <= 2 || getSystemService(ActivityManager::class.java).isLowRamDevice ||
                     getSystemService(PowerManager::class.java).isPowerSaveMode)
-            if (backend == LocalBackend.Cpu && limit > 1 && !cpuParallelFailed && remaining >= 4 &&
+            if (trial == null && backend == LocalBackend.Cpu && limit > 1 && !cpuParallelFailed && remaining >= 4 &&
                 !request.data.getBoolean("allowShort")) {
                 val frames = IntArray(remaining) { i ->
                     val c = chunks[i + resumedChunks]
@@ -332,6 +379,7 @@ class LocalAsrService : Service() {
                     if (backend == LocalBackend.Npu) qnnSingle++
                     return value
                 }
+                var usedDual = false
                 suspend fun sharedDecode(): OfflineRecognizerResult {
                     val frames = senseVoiceFrames(samples)
                     require(frames <= 500)
@@ -383,7 +431,10 @@ class LocalAsrService : Service() {
                                 retries++
                                 android.util.Log.w("TaoDual", "fallback to single", it)
                             }, base = { null })
-                            if (result != null) return result
+                            if (result != null) {
+                                usedDual = true
+                                return result
+                            }
                         } finally { send(request,9) { putBoolean("active",false) } }
                     }
                     // 共享上下文异常或服务重连后才准备独立长图，绝不把双图交给单图加载器。
@@ -394,6 +445,7 @@ class LocalAsrService : Service() {
                     return decode(single)
                 }
                 var usedKirin = false
+                var usedVox = false
                 suspend fun kirinOrCpu(): OfflineRecognizerResult {
                     for (graph in KirinPolicy.graphs(senseVoiceFrames(samples),language)) {
                         currentCoroutineContext().ensureActive()
@@ -412,7 +464,39 @@ class LocalAsrService : Service() {
                     android.util.Log.i("TaoKirin", "backend=CPU frames=${senseVoiceFrames(samples)}")
                     return decode(spec)
                 }
-                val decoded = if (backend == LocalBackend.Cpu && request.data.getBoolean("allowShort") &&
+                suspend fun trialOrCpu(key: String): OfflineRecognizerResult {
+                    if (key !in failedCandidates) {
+                        send(request,9) { putBoolean("active",true); putBoolean("candidate",true) }
+                        try {
+                            val engine = candidate ?: timed("ModelLoad") {
+                                release(true)
+                                release(false)
+                                requireNotNull(candidateFactory).open(this@LocalAsrService,key)
+                                    .also { candidate=it; loads++ }
+                            }
+                            val value = timed("Recognize") { engine.decode(pcmBlock) }
+                            acceleratorRuns += engine.acceleratorRuns
+                            candidateChunks++
+                            usedVox = true
+                            return value
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            if (e !is Exception && e !is LinkageError) throw e
+                            failedCandidates.add(key)
+                            candidate?.close()
+                            candidate = null
+                            android.util.Log.w("LocalTrial","fallback: ${e.javaClass.simpleName}")
+                        } finally {
+                            send(request,9) { putBoolean("active",false) }
+                        }
+                    }
+                    // 失败的块未写入进度，复用同一份完整 PCM，后续块不反复试错。
+                    candidateFallbacks++
+                    return decode(spec)
+                }
+                val decoded = if (trial != null) trialOrCpu(trial)
+                else if (backend == LocalBackend.Cpu && request.data.getBoolean("allowShort") &&
                     KirinRecognizer.candidate) kirinOrCpu()
                 else if (spec.modelHash == QnnPool.DUAL_HASH) sharedDecode()
                 else if (backend == LocalBackend.Npu && request.data.getBoolean("allowShort")) {
@@ -431,7 +515,7 @@ class LocalAsrService : Service() {
                         android.util.Log.w("ShortSpeech","fallback: ${it.javaClass.simpleName}")
                     }, base = { null }) ?: decode(spec)
                 } else decode(spec)
-                commit(index, decoded, usedKirin)
+                commit(index, decoded, usedKirin, usedVox, usedDual)
             }
             if(request.id in cancelled)return
             val result=sentences.result()
@@ -448,6 +532,13 @@ class LocalAsrService : Service() {
                     putInt("cpuLanes", lanes)
                     putInt("finalLanes", finalLanes)
                     if (backend == LocalBackend.Cpu) putInt("cpuThreads", recognizers[false]?.config?.modelConfig?.numThreads ?: 0)
+                }
+                if (trial != null) {
+                    putString("candidate", trial)
+                    putInt("candidateChunks", candidateChunks)
+                    putInt("candidateFallbacks", candidateFallbacks)
+                    putInt("acceleratorRuns", acceleratorRuns)
+                    if (candidateChunks > 0 && candidateFallbacks == 0) putInt("cpuThreads",1)
                 }
                 putInt("shortChunks", shortChunks);putInt("shortRetries", retries)
                 putInt("htpShort", htpShort);putInt("htpLong", htpLong)

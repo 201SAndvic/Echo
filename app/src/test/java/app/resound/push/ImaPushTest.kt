@@ -52,7 +52,7 @@ class ImaPushTest {
     /** 假的 ima 笔记接口：记下每篇笔记的内容；recent 是最近修改的那一页，search 决定按标题能搜到什么。 */
     private class Ima(private val notebookPrefs: SharedPreferences? = null) : AutoCloseable {
         val notes = mutableMapOf<String, String>()
-        val folders = mutableMapOf("0" to page("note_folder_infos", JSONArray().put(folder("f1", "涛声"))))
+        val folders = mutableMapOf("0" to page("note_folder_infos", JSONArray().put(folder("f1", "Echo"))))
         val folderNotes = mutableMapOf<Pair<String, String>, JSONObject>()
         var staleFolder: String? = null
         var recent = JSONArray()
@@ -61,6 +61,8 @@ class ImaPushTest {
         var refuseAppend: String? = null
         var silentAfterWrite: String? = null
         var refuseImport: String? = null
+        var importLimit = Int.MAX_VALUE
+        var stopAfter = Int.MAX_VALUE
         var refuseAuth = false
         var refuseAll: String? = null
         var overrideResponse: Pair<String, MockResponse>? = null
@@ -76,6 +78,10 @@ class ImaPushTest {
                 fun refuse(msg: String, code: Int = 210006) = MockResponse().setResponseCode(200).setBody(JSONObject().put("code", code).put("msg", msg).toString())
                 if (refuseAuth) return MockResponse().setResponseCode(401).setBody(JSONObject().put("code", 200002).put("msg", "skill auth failed").toString())
                 refuseAll?.let { return refuse(it) }
+                if (path == "import_doc") {
+                    if (body.getString("content").toByteArray().size > importLimit) return refuse("content size exceed", 210003)
+                    if (notes.size == stopAfter) return refuse("限频", 210003)
+                }
                 return when (path) {
                     silentAfterWrite -> {
                         // 内容已经写进去，但回复没有送回来
@@ -117,6 +123,36 @@ class ImaPushTest {
                 JSONObject().put(field, rows).put("is_end", next == null).put("next_cursor", next)
             fun folder(id: String, name: String, type: Int = 0, status: Int = 0): JSONObject =
                 JSONObject().put("folder_id", id).put("name", name).put("folder_type", type).put("status", status)
+        }
+    }
+
+    @Test fun oversizeResumesAfterFirstPieceWithoutRepeatingIt() = runBlocking {
+        Ima(prefs()).use { f ->
+            val text = "测试中文🌊".repeat(600)
+            f.importLimit = 1450
+            f.stopAfter = 1
+            assertTrue(f.transport.send(channel, ima, daily(text)).isFailure)
+            assertEquals(1, f.notes.size)
+            f.stopAfter = Int.MAX_VALUE
+            val retry = daily(text)
+            f.newTransport().send(channel, ima, retry).getOrThrow()
+            assertEquals(text, f.notes.values.joinToString("") { it.substringAfter("\n\n") })
+            assertEquals("n1", retry.memory!!.getString("imaNoteId"))
+            val count = f.calls.size
+            f.newTransport().send(channel, ima, daily(text)).getOrThrow()
+            assertEquals(count, f.calls.size)
+        }
+    }
+
+    @Test fun fullExistingNoteSpillsOnlyNewContent() = runBlocking {
+        Ima(prefs()).use { f ->
+            val addition = "新增一段\n".repeat(80)
+            f.refuseAppend = "content size exceed"
+            val change = daily("历史内容", addition, "old")
+            f.transport.send(channel, ima, change).getOrThrow()
+            assertEquals(addition, f.notes.values.joinToString("") { it.substringAfter("\n\n") })
+            assertEquals("old", change.memory!!.getString("imaNoteId"))
+            assertEquals(1, f.calls.count { it.first == "append_doc" })
         }
     }
 
@@ -248,7 +284,7 @@ class ImaPushTest {
         for (chunked in listOf(false, true)) {
             Ima().use { f ->
                 f.overrideResponse = "list_note" to if (chunked) MockResponse().setChunkedBody(Buffer().writeUtf8(body), 8192) else MockResponse().setBody(body)
-                val problem = recordedFailure(f, daily(append = "追加正文"), "ima 返回的笔记列表太大，涛声没能读完", "P1")
+                val problem = recordedFailure(f, daily(append = "追加正文"), "ima 返回的笔记列表太大，Echo没能读完", "P1")
                 assertEquals("ima/list_note", problem.getString("endpoint"))
                 assertEquals(if (chunked) cap + 1 else body.length, problem.getInt("bytes"))
                 assertEquals(chunked, problem.getBoolean("atLeast"))
@@ -261,7 +297,7 @@ class ImaPushTest {
         Ima().use { f ->
             val body = """{"code":0,"data":{"private":"不应出现在问题记录里的正文"}"""
             f.overrideResponse = "append_doc" to MockResponse().setBody(body)
-            val problem = recordedFailure(f, daily(append = "新增", noteId = "existing"), "ima 追加笔记后的回复格式异常，涛声没能读懂", "P2")
+            val problem = recordedFailure(f, daily(append = "新增", noteId = "existing"), "ima 追加笔记后的回复格式异常，Echo没能读懂", "P2")
             assertEquals("ima/append_doc", problem.getString("endpoint"))
             assertEquals(body.toByteArray(Charsets.UTF_8).size, problem.getInt("bytes"))
             assertEquals(listOf("append_doc"), f.calls.map { it.first })
@@ -372,7 +408,7 @@ class ImaPushTest {
         Ima(prefs()).use { f ->
             f.transport.send(channel, ima, message).getOrThrow()
             f.staleFolder = "f1"
-            f.folders["0"] = Ima.page("note_folder_infos", JSONArray().put(Ima.folder("f2", "涛声")))
+            f.folders["0"] = Ima.page("note_folder_infos", JSONArray().put(Ima.folder("f2", "Echo")))
             f.transport.send(channel, ima, message).getOrThrow()
             assertEquals(listOf("import_doc", "list_notebook", "import_doc"), f.calls.drop(2).map { it.first })
             assertEquals("f2", f.calls.last().second.getString("folder_id"))

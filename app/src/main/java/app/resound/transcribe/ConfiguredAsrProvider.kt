@@ -73,7 +73,7 @@ class CustomAsrProvider(
     /** 议题 #113：测试发一段真实人声，全零静音会被部分网关当成坏请求拒掉。 */
     internal suspend fun testConnection(key: String, sample: ByteArray): AsrResult =
         recognize(AudioUpload(TEST_SAMPLE, "wav", sample.size.toLong()) { it(sample) },
-            TestSample.durationMillis(sample), false, key, {}, probe = true)
+            TestSample.durationMillis(sample), false, key, {}, probe = true).usableTranscript()
 
     private suspend fun recognize(upload: AudioUpload, duration: Long, separateSpeakers: Boolean, key: String,
         beforeAudio: suspend () -> Unit, probe: Boolean = false): AsrResult = withContext(Dispatchers.IO) {

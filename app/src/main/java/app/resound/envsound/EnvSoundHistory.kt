@@ -61,13 +61,16 @@ internal class EnvSoundHistory(
 
 internal fun compactEnvHistoryRow(row: EnvSoundRow, settings: EnvSoundSettings): EnvSoundRow? {
     val whole = try { JSONObject(row.scores) } catch (_: JSONException) { return null }
+    // Tiny 已压缩。不要从旧峰值重建标签，也不改动原先保存的开关选择和时间。
+    if (whole.has("_tiny")) return null
     val gap = whole.optJSONObject("_gap075")
     val gapScores = gap?.optJSONObject("scores")
     val labels = if (gap?.optString("status") == "ready" && gapScores != null) {
         val scores = gapScores.keys().asSequence().mapNotNull { name ->
             (gapScores.opt(name) as? Number)?.let { name to it.toFloat() }
         }.toMap()
-        EnvSoundRules.labels(scores, settings, row.verdict == SegmentVerdict.Media.name)
+        val media = row.verdict == SegmentVerdict.Media.name
+        EnvSoundRules.labels(scores, settings, media)
     } else null
     compactScores(whole)
     if (gapScores != null) compactScores(gapScores)

@@ -39,7 +39,9 @@ App 的离线历史日志以 GitHub Releases 的正式发布说明为准。运�
 
 GitHub 直装版默认自动检查更新，可在「设置 → 版本更新」关闭或手动检查。正式发布使用 `vYYYY.MM.DD` 标签和同版本的 `Echo-YYYY.MM.DD.apk`，同日修订加 `-r2` 等后缀。应用直接读取 Echo 的 GitHub Release，下载后验证文件大小、SHA-256、包名、版本和签名。应用商店版继续由商店更新。
 
-本地分支基于上游 `main` 的 `c6cbc139`。Android 应用 ID 为 `app.echo.memory`，可与上游安装包并存。支持 Android 10 及以上的 ARM64 手机。使用 JDK 21 和 Android SDK 36。
+环境音识别需在环境音或夜间设置中主动下载约 1.9 MB 的模型，识别在本机进行。带 NPU 按段省电功能的构建步骤见[本机转写构建说明](docs/Echo本机转写构建.md)。
+
+本地分支基于上游 `main` 的 `c4adcb65`。Android 应用 ID 为 `app.echo.memory`，可与上游安装包并存。支持 Android 10 及以上的 ARM64 手机。使用 JDK 21 和 Android SDK 36。
 
 ```powershell
 .\gradlew.bat :app:assembleRelease

@@ -1,6 +1,10 @@
 package app.resound.ui.transcript
 
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.*
 import app.resound.AppGraph
 import app.resound.transcribe.*
@@ -11,6 +15,21 @@ import org.json.JSONObject
 internal fun takeText(row: JSONObject): String {
     val lines = row.getJSONArray("lines")
     return (0 until lines.length()).joinToString("") { lines.getJSONObject(it).getString("t") }
+}
+
+@Composable
+internal fun TranscriptBody(id: Any, content: AnnotatedString, color: Color, modifier: Modifier = Modifier) {
+    var expanded by remember(id, content.text) { mutableStateOf(false) }
+    var overflow by remember(id, content.text) { mutableStateOf(false) }
+    Text(content, style = RsType.body, color = color, modifier = modifier,
+        maxLines = if (expanded) Int.MAX_VALUE else 6,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { if (!expanded) overflow = it.hasVisualOverflow })
+    if (expanded || overflow) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text(if (expanded) "收起" else "展开全文", color = Rs.colors.accent)
+        }
+    }
 }
 
 @Composable
@@ -47,7 +66,11 @@ internal fun ComparisonView(seg: SegmentTranscript) {
         for (i in 0 until rows.length()) {
             val row = rows.getJSONObject(i)
             Text(row.getString("name"),style=RsType.caption,color=Rs.colors.accent)
-            Text(takeText(row).ifBlank { row.optString("error").ifBlank { "未识别到文字" } },style=RsType.body,color=Rs.colors.text)
+            if (row.optBoolean("filtered")) {
+                Text("已跳过纯标点或异常重复的句子，以下为原文", style = RsType.caption, color = Rs.colors.textSecondary)
+            }
+            val text = takeText(row).ifBlank { row.optString("error").ifBlank { "未识别到文字" } }
+            TranscriptBody(seg.segmentId to i, AnnotatedString(text), Rs.colors.text)
             document.optJSONArray("scores")?.optJSONObject(i)?.let { score ->
                 Text(if (score.has("errors")) Totals(1,score.getLong("errors"),score.getLong("length")).summary()
                     else "本段未评分",style=RsType.caption,color=Rs.colors.textSecondary)
